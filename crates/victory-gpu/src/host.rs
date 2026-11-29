@@ -5227,15 +5227,14 @@ impl Host {
                     // Transition every touched card buffer back to `COMMON` so
                     // `sync` folds into the main `ExecuteCommandLists` call ahead
                     // of `card_steps` and title lists with full cache coherency.
-                    let mut seen_common = Vec::with_capacity(dirty.len());
+                    let mut seen_common: ByCopy<()> = ByCopy::default();
                     let mut to_common = Vec::with_capacity(dirty.len());
                     for ((shadow, _), state) in dirty.iter().zip(states) {
                         if let Some(was) = state
                             && was != D3D12_RESOURCE_STATE_COMMON
                         {
-                            let raw = shadow.buffer.as_raw();
-                            if !seen_common.contains(&raw) {
-                                seen_common.push(raw);
+                            let raw = shadow.buffer.as_raw() as usize;
+                            if seen_common.insert(raw, ()).is_none() {
                                 to_common.push(transition(&shadow.buffer, was, D3D12_RESOURCE_STATE_COMMON));
                             }
                         }
@@ -5435,13 +5434,12 @@ impl Host {
                     // What the submission's shaders (and `sync`'s rehash) wrote,
                     // first: barrier only the compared buffers and their hash
                     // buffers rather than stalling every UAV on the GPU.
-                    let mut seen_uavs: Vec<usize> = Vec::with_capacity(compare_runs.len() * 2);
+                    let mut seen_uavs: ByCopy<()> = ByCopy::default();
                     let mut barriers: Vec<D3D12_RESOURCE_BARRIER> = Vec::with_capacity(compare_runs.len() * 2);
                     for (shadow, before, ..) in &compare_runs {
                         for res in [&shadow.buffer, before] {
                             let raw = res.as_raw() as usize;
-                            if !seen_uavs.contains(&raw) {
-                                seen_uavs.push(raw);
+                            if seen_uavs.insert(raw, ()).is_none() {
                                 barriers.push(D3D12_RESOURCE_BARRIER {
                                     Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
                                     Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
@@ -9555,6 +9553,7 @@ struct Batch {
     /// [`Batch::refresh_front`]'s walk over the steps.
     ranges: Vec<(usize, usize)>,
     touches: Vec<Touch>,
+    front_group: FrontSpansGroup,
 }
 
 thread_local! {
@@ -9612,48 +9611,77 @@ fn refresh_front() -> bool {
     ahead_of_writes() && (joins_asked().0 > 1 || *ON.get_or_init(|| crate::switch::on("VICTORY_REFRESH_FRONT")))
 }
 
+#[derive(Default)]
+struct FrontSpansGroup {
+    at: ByCopy<usize>,
+    spans: Vec<(usize, CopyIntervals)>,
+    given: Vec<u32>,
+    part: u32,
+    last: usize,
+}
+
+impl FrontSpansGroup {
+    fn reset(&mut self) {
+        self.at.clear();
+        self.spans.clear();
+        self.given.clear();
+        self.part = 1;
+        self.last = usize::MAX;
+    }
+
+    #[inline]
+    fn refresh(&mut self, copy: usize, from: usize, to: usize) {
+        let i = if self.spans.get(self.last).is_some_and(|s| s.0 == copy) {
+            self.last
+        } else {
+            *self.at.entry(copy).or_insert_with(|| {
+                self.spans.push((copy, CopyIntervals::default()));
+                self.given.push(0);
+                self.spans.len() - 1
+            })
+        };
+        self.last = i;
+        if self.given[i] != self.part {
+            self.spans[i].1.add(from, to);
+        }
+    }
+
+    #[inline]
+    fn write(&mut self, copy: usize) {
+        let i = *self.at.entry(copy).or_insert_with(|| {
+            self.spans.push((copy, CopyIntervals::default()));
+            self.given.push(0);
+            self.spans.len() - 1
+        });
+        self.given[i] = self.part;
+    }
+
+    #[inline]
+    fn next_part(&mut self) {
+        self.part += 1;
+    }
+}
+
 /// Per copy what is refreshed in front of a submission's steps, as
 /// [`written_spans`]'s but of all copies, up to the copy's first write by
 /// shaders in each part of the submission (`Touch::Part`: another begins).
 /// What a part refreshes of a copy it has given to its shaders stays where it
 /// stands: around what they write. What a later part refreshes is the
 /// title's bytes of before either.
+#[cfg(test)]
 fn front_spans_grouped(steps: impl Iterator<Item = Touch>) -> Vec<(usize, CopyIntervals)> {
-    let mut at: ByCopy<usize> = ByCopy::default();
-    let mut spans: Vec<(usize, CopyIntervals)> = Vec::new();
-    let mut given: Vec<u32> = Vec::new();
-    let (mut part, mut last) = (1, usize::MAX);
+    let mut group = FrontSpansGroup::default();
+    group.reset();
     for step in steps {
         match step {
-            Touch::Refresh(copy, from, to) => {
-                let i = if spans.get(last).is_some_and(|s| s.0 == copy) {
-                    last
-                } else {
-                    *at.entry(copy).or_insert_with(|| {
-                        spans.push((copy, CopyIntervals::default()));
-                        given.push(0);
-                        spans.len() - 1
-                    })
-                };
-                last = i;
-                if given[i] != part {
-                    spans[i].1.add(from, to);
-                }
-            }
-            Touch::Write(copy) => {
-                let i = *at.entry(copy).or_insert_with(|| {
-                    spans.push((copy, CopyIntervals::default()));
-                    given.push(0);
-                    spans.len() - 1
-                });
-                given[i] = part;
-            }
-            Touch::Part => part += 1,
+            Touch::Refresh(copy, from, to) => group.refresh(copy, from, to),
+            Touch::Write(copy) => group.write(copy),
+            Touch::Part => group.next_part(),
             Touch::Title | Touch::Nothing => {}
         }
     }
-    spans.retain(|s| s.1.has_first);
-    spans
+    group.spans.retain(|s| s.1.has_first);
+    group.spans
 }
 
 #[cfg(test)]
@@ -9835,6 +9863,7 @@ impl Batch {
         self.spans_at.clear();
         self.ranges.clear();
         self.touches.clear();
+        self.front_group.reset();
         SPARE_BATCH.set(Some(self));
     }
 
@@ -10225,24 +10254,24 @@ impl Batch {
         }
         let mut due = Vec::new();
         let wide_tex = wide_textures();
-        self.touches.clear();
+        self.front_group.reset();
         for (n, list) in runs.iter().enumerate() {
             if parts.contains(&n) {
-                self.touches.push(Touch::Part);
+                self.front_group.next_part();
             }
             let deferred = list.deferred();
             if deferred.has_valid_summary() {
                 for (shadow, ivs) in &deferred.pure_refreshes {
                     let key = std::sync::Arc::as_ptr(shadow) as usize;
                     for (from, to) in ivs.iter() {
-                        self.touches.push(Touch::Refresh(key, from, to));
+                        self.front_group.refresh(key, from, to);
                     }
                 }
                 if wide_tex || deferred.has_gpu_write_step {
                     for &idx in &deferred.non_refresh_indices {
                         match &deferred.copies[idx as usize] {
                             Step::GpuWrite(shadow, ..) => {
-                                self.touches.push(Touch::Write(std::sync::Arc::as_ptr(shadow) as usize));
+                                self.front_group.write(std::sync::Arc::as_ptr(shadow) as usize);
                             }
                             Step::Texture(staging) if wide_tex => {
                                 if self.staging_due(staging) {
@@ -10258,9 +10287,9 @@ impl Batch {
             for step in &deferred.copies {
                 match step {
                     Step::Refresh(shadow, at, len) => {
-                        self.touches.push(Touch::Refresh(std::sync::Arc::as_ptr(shadow) as usize, *at, *at + *len));
+                        self.front_group.refresh(std::sync::Arc::as_ptr(shadow) as usize, *at, *at + *len);
                     }
-                    Step::GpuWrite(shadow, ..) => self.touches.push(Touch::Write(std::sync::Arc::as_ptr(shadow) as usize)),
+                    Step::GpuWrite(shadow, ..) => self.front_group.write(std::sync::Arc::as_ptr(shadow) as usize),
                     Step::Texture(staging) if wide_tex => {
                         if self.staging_due(staging) {
                             due.push(staging.clone());
@@ -10270,9 +10299,11 @@ impl Batch {
                 }
             }
         }
-        let found = front_spans_grouped(self.touches.drain(..));
         self.front_spans.clear();
-        for (key, ivs) in found {
+        for (key, ivs) in self.front_group.spans.drain(..) {
+            if !ivs.has_first {
+                continue;
+            }
             if let Some(&at) = self.spans_at.get(&key)
                 && let Some((shadow, _)) = self.spans.get(at)
             {
@@ -10336,7 +10367,7 @@ impl Batch {
             }
             true
         };
-        if wide_refresh() && (big.len() >= 2 || small.len() >= 96) {
+        if wide_refresh() && ((!big.is_empty() && small.len() >= 32) || big.len() >= 2 || small.len() >= 64) {
             small_pre_filtered = true;
             let shared_spans = std::sync::Arc::new(std::mem::take(&mut self.front_spans));
             let big_plans: std::sync::Arc<Vec<Mutex<Option<Vec<(usize, usize, u8)>>>>> =
@@ -10490,7 +10521,7 @@ impl Batch {
             };
         let small_chunks = small.len().div_ceil(SMALL_CHUNK);
         let total_jobs = due.len() + slices.len() + small_chunks;
-        if due.is_empty() && slices.len() + small.len() < 16 {
+        if due.is_empty() && slices.len() <= 1 && small.len() < 8 {
             for &(si, from, to, mode) in &slices {
                 self.front_spans[si].0.run_update_slice(from, to, mode);
             }

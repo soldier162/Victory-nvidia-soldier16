@@ -67,9 +67,9 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_ALLOCATOR_TRIM", "1"),
     ("VICTORY_CARD_BUFFERS_MIN_KB", "64"),
     ("VICTORY_CARD_UAV_MIN_KB", "64"),
-    ("VICTORY_CARD_BUFFERS_MB", "1792"),
-    ("VICTORY_WINDOWS_BAR_MB", "896"),
-    ("VICTORY_CARD_WINDOWS_MB", "384"),
+    ("VICTORY_CARD_BUFFERS_MB", "1536"),
+    ("VICTORY_WINDOWS_BAR_MB", "640"),
+    ("VICTORY_CARD_WINDOWS_MB", "256"),
     ("VICTORY_INDIRECT_WINDOW", "1"),
     ("VICTORY_INDIRECT_BATCH", "2"),
     ("VICTORY_INDIRECT_MERGE", "1"),
@@ -149,7 +149,7 @@ pub(crate) struct Play {
     #[arg(long, default_value = "1440", value_parser = RESOLUTIONS)]
     res: String,
     /// DLSS in place of the title's upscaling (needs NVIDIA's files).
-    #[arg(long, default_value = "balanced", value_parser = DLSS_MODES)]
+    #[arg(long, default_value = "quality", value_parser = DLSS_MODES)]
     dlss: String,
     /// DLSS frame generation on from the start: frames shown for each one
     /// rendered, 2 to 6. Without it, it is ready and the F1 menu switches it.
@@ -316,9 +316,10 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
             set("VICTORY_FRAMEGEN", "1");
             set("VICTORY_FRAMEGEN_X", &x.to_string());
             // Frame generation takes 1.5 to 2 GB of the card's memory, which the layer
-            // otherwise fills with textures: on from the start it is left above a fifth of the
-            // budget; ready but off, 82% keeps ~1.8 GB headroom for GDDR7 shader buffers/windows.
-            set("VICTORY_TEXTURE_ROOM_PERCENT", if framegen { "78" } else { "82" });
+            // otherwise fills with textures: on from the start it is left above a quarter of
+            // the budget; ready but off (with Streamline's ~900 MB swap-chain proxy), 78% keeps
+            // safe VRAM headroom for GDDR7 shader buffers/windows and DLSS Quality.
+            set("VICTORY_TEXTURE_ROOM_PERCENT", if framegen { "74" } else { "78" });
         }
     }
     // AMD FSR 3 frame generation, made ready as DLSS frame generation is: auto, the layer uses
@@ -336,7 +337,7 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
         let x = *framegen_x.get_or_insert(if framegen { times } else { 0 });
         set("VICTORY_FRAMEGEN_X", &x.to_string());
         if !s.contains_key("VICTORY_TEXTURE_ROOM_PERCENT") {
-            s.insert("VICTORY_TEXTURE_ROOM_PERCENT".to_owned(), if framegen { "78" } else { "82" }.to_owned());
+            s.insert("VICTORY_TEXTURE_ROOM_PERCENT".to_owned(), if framegen { "74" } else { "78" }.to_owned());
         }
     }
     let mut set = |k: &str, v: &str| drop(s.insert(k.to_owned(), v.to_owned()));
@@ -348,10 +349,13 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
     }
     for (k, v) in menu.iter().filter(|(k, _)| !k.starts_with("VICTORY_MENU_")) {
         if v.is_empty() {
-            // `VICTORY_MENU_FRAMEGEN=2..6` enables frame generation; only keep
-            // `VICTORY_FRAMEGEN` when `framegen` is actively requested, while allowing
-            // `VICTORY_FRAMEGEN=` to skip the 1 GB proxy swap chain when FG is off.
-            if matches!(k.as_str(), "VICTORY_FRAMEGEN" | "VICTORY_FSR_FRAMEGEN") && framegen {
+            // `VICTORY_MENU_FRAMEGEN` controls FG in the menu; never let a stale empty
+            // `VICTORY_FRAMEGEN=` line in `victory-settings.txt` strip Streamline's
+            // Reflex/SwapChain proxy (without which NVIDIA throttles `Present()` to ~19 FPS).
+            if matches!(k.as_str(), "VICTORY_FRAMEGEN" | "VICTORY_FSR_FRAMEGEN")
+                && dlss_on
+                && (framegen || !o.no_framegen_ready)
+            {
                 continue;
             }
             s.remove(k);
@@ -362,11 +366,11 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
     // Frame generation takes 1.5 to 2 GB of VRAM: scale the FG-off card buffer and ReBAR
     // window budgets down when active unless overridden via `--set` (or customized).
     if dlss_on && framegen {
-        if s.get("VICTORY_CARD_BUFFERS_MB").map(String::as_str) == Some("1792") {
-            s.insert("VICTORY_CARD_BUFFERS_MB".to_owned(), "1152".to_owned());
+        if s.get("VICTORY_CARD_BUFFERS_MB").map(String::as_str) == Some("1536") {
+            s.insert("VICTORY_CARD_BUFFERS_MB".to_owned(), "1024".to_owned());
         }
-        if s.get("VICTORY_WINDOWS_BAR_MB").map(String::as_str) == Some("896") {
-            s.insert("VICTORY_WINDOWS_BAR_MB".to_owned(), "448".to_owned());
+        if s.get("VICTORY_WINDOWS_BAR_MB").map(String::as_str) == Some("640") {
+            s.insert("VICTORY_WINDOWS_BAR_MB".to_owned(), "384".to_owned());
         }
     }
     for (k, v) in o.more.iter().filter_map(|m| m.split_once('=')) {
@@ -973,7 +977,7 @@ mod tests {
             exe: None,
             series_s: false,
             res: "1440".to_owned(),
-            dlss: "balanced".to_owned(),
+            dlss: "quality".to_owned(),
             framegen: None,
             no_framegen_ready: false,
             fg_type: "auto".to_owned(),
@@ -1024,7 +1028,7 @@ mod tests {
         let plain = Line::try_parse_from(["x"]).unwrap().play;
         assert_eq!(
             restart_args(&plain, exe),
-            r"play 'C:\Games\GTA VI''s\game_scarlett_master.exe' --res '1440' --dlss 'balanced' --fg-type 'auto' --fps 1000"
+            r"play 'C:\Games\GTA VI''s\game_scarlett_master.exe' --res '1440' --dlss 'quality' --fg-type 'auto' --fps 1000"
         );
     }
 
@@ -1038,14 +1042,14 @@ mod tests {
         }
         let get = |k: &str| s.get(k).map(String::as_str);
         assert_eq!(get("VICTORY_NATIVE_1440P"), Some("1"));
-        assert_eq!((get("VICTORY_DLSS"), get("VICTORY_DLSS_MODE")), (Some("1"), Some("balanced")));
+        assert_eq!((get("VICTORY_DLSS"), get("VICTORY_DLSS_MODE")), (Some("1"), Some("quality")));
         assert_eq!(get("VICTORY_STREAMLINE_DIR"), Some(r"C:\nvidia"));
-        // frame generation ready, off, with a little memory held back for it
+        // frame generation ready, off, with memory held back for Streamline's swap-chain proxy
         assert_eq!((get("VICTORY_FRAMEGEN"), get("VICTORY_FRAMEGEN_X")), (Some("1"), Some("0")));
-        assert_eq!(get("VICTORY_TEXTURE_ROOM_PERCENT"), Some("82"));
+        assert_eq!(get("VICTORY_TEXTURE_ROOM_PERCENT"), Some("78"));
         assert_eq!(get("VICTORY_FRAME_INTERVAL_US"), Some("1000"));
         assert_eq!(get("VICTORY_FRAME_INTERVAL_MS"), Some("0"));
-        assert_eq!((get("VICTORY_MENU_DLSS"), get("VICTORY_MENU_FRAMEGEN")), (Some("balanced"), Some("0")));
+        assert_eq!((get("VICTORY_MENU_DLSS"), get("VICTORY_MENU_FRAMEGEN")), (Some("quality"), Some("0")));
         assert_eq!((get("VICTORY_MENU_CONSOLE"), get("VICTORY_MENU_FPS")), (Some("series-x"), Some("1000")));
     }
 
@@ -1090,14 +1094,19 @@ mod tests {
         // the Series S profile has no picture size of its own
         assert_eq!(get("VICTORY_NATIVE_1440P"), None);
         assert_eq!((get("VICTORY_DLSS_MODE"), get("VICTORY_FRAMEGEN_X")), (Some("performance"), Some("6")));
-        assert_eq!(get("VICTORY_TEXTURE_ROOM_PERCENT"), Some("78"));
-        assert_eq!((get("VICTORY_CARD_BUFFERS_MB"), get("VICTORY_WINDOWS_BAR_MB")), (Some("1152"), Some("448")));
+        assert_eq!(get("VICTORY_TEXTURE_ROOM_PERCENT"), Some("74"));
+        assert_eq!((get("VICTORY_CARD_BUFFERS_MB"), get("VICTORY_WINDOWS_BAR_MB")), (Some("1024"), Some("384")));
         assert_eq!(get("VICTORY_FRAME_INTERVAL_US"), Some("16667"));
         assert_eq!(get("VICTORY_FRAME_INTERVAL_MS"), Some("16.667"));
         // a switch with a value is set, an empty one unset; the menu's own choices are not switches
         assert_eq!((get("VICTORY_AMBIENT"), get("VICTORY_EARLY_DEPTH")), (Some("0.5"), None));
         assert_eq!(get("VICTORY_BVH_BUILDER"), None);
         assert_eq!(get("VICTORY_MENU_FRAMEGEN"), Some("6"));
+        // Stale empty `VICTORY_FRAMEGEN=` in settings file must not strip the SwapChain proxy when FG is ready-off.
+        let stale_fg = parse_menu("VICTORY_MENU_FRAMEGEN=0\r\nVICTORY_FRAMEGEN=\r\nVICTORY_FSR_FRAMEGEN=\r\n");
+        let (s_fg, _) = settings(&options(), &stale_fg, Some(Path::new("x")));
+        assert_eq!(s_fg.get("VICTORY_FRAMEGEN").map(String::as_str), Some("1"));
+        assert_eq!(s_fg.get("VICTORY_FRAMEGEN_X").map(String::as_str), Some("0"));
     }
 
     #[test]
