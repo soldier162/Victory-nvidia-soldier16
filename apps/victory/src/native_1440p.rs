@@ -25,16 +25,37 @@ fn same(bytes: &[u8], hash: &str) -> bool {
 
 pub(super) const RETAIL_BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
 pub(super) const WIDTH: u32 = 2560;
+pub(super) const ULTRAWIDE_WIDTH: u32 = 3440;
 pub(super) const HEIGHT: u32 = 1440;
 const SDR_MODE: u32 = 0x0615_c100;
 const STOCK_SDR_MODE: &str = "abfb5438d8153b6a0b8d08f33f4f0066e5383925b55aacc5f669131f3f51d4cf";
 const SCANOUT_RESERVATION: u32 = 0x0247_ad4a;
+/// Series X render-target tile pool size (`mov esi, 0x2c60` = 11,360 64-KiB
+/// tiles = 710 MiB, sized for stock 2560x1440 internal scene targets; 3440x1440
+/// native DLAA asks for 0x3538 tiles = 851.5 MiB and traps at +0x2473e88
+/// without expanding this pool).
+const TILE_POOL_RESERVATION: u32 = 0x01d4_88b1;
+const TILE_POOL_PFN_ARRAY: u32 = 0x075e_aee0;
+const TILE_POOL_PFN_REFS: [(u32, u8); 4] = [
+    (0x05eb_278d, 0x05),
+    (0x0247_3fa1, 0x1d),
+    (0x0247_4079, 0x1d),
+    (0x0247_40ec, 0x1d),
+];
 const TEMPORAL_SCALE: u32 = 0x028f_1e7e;
 const UI_VIEWPORT_LOAD: u32 = 0x0580_48d4;
 
-/// Patches `image` for a 2560x1440 output; the scene is drawn at 2560x1440,
-/// or at 1920x1080 with `render_1080p`. Returns the scene's size.
-pub(super) fn prepare(image: &mut PreparedImage, render_1080p: bool) -> Result<(u32, u32)> {
+/// Patches `image` for a `width`x`height` SDR output (2560x1440 or 3440x1440);
+/// the scene is drawn at `width`x`height`, or at 1920x1080 with `render_1080p`.
+/// Returns the scene's size and, if the render-target tile pool had to grow
+/// past stock 2560x1440's `0x2c60` tiles, the expanded tile count so the
+/// static BSS PFN array can be redirected after mapping.
+pub(super) fn prepare_size(
+    image: &mut PreparedImage,
+    width: u32,
+    height: u32,
+    render_1080p: bool,
+) -> Result<((u32, u32), Option<u32>)> {
     ensure!(
         image.original_hash.to_hex().as_str() == RETAIL_BUILD,
         "1440p output is only known for the retail build {RETAIL_BUILD}"
@@ -42,32 +63,58 @@ pub(super) fn prepare(image: &mut PreparedImage, render_1080p: bool) -> Result<(
 
     let mode = field::<16>(image, SDR_MODE)?;
     ensure!(same(&mode[..], STOCK_SDR_MODE), "unexpected Series X SDR mode");
-    mode[..4].copy_from_slice(&WIDTH.to_le_bytes());
-    mode[4..8].copy_from_slice(&HEIGHT.to_le_bytes());
+    mode[..4].copy_from_slice(&width.to_le_bytes());
+    mode[4..8].copy_from_slice(&height.to_le_bytes());
 
     // Two 64 KiB-aligned, tiled RGBA8 scanout buffers. The reservation is
     // rounded to 2 MiB, matching the title's allocation check.
     let texture = Texture::new(&TextureDesc {
         dimension: Dimension::Tex2d,
-        width: WIDTH,
-        height: HEIGHT,
+        width,
+        height,
         depth_or_array: 1,
         mips: 1,
         format: 28,
         samples: 1,
         swizzle: Swizzle::SW_64KB_D_X,
     })
-    .map_err(|error| anyhow::anyhow!("1440p scanout layout: {error:?}"))?;
+    .map_err(|error| anyhow::anyhow!("{width}x{height} scanout layout: {error:?}"))?;
     let pool_size =
         u32::try_from((texture.size.next_multiple_of(64 * 1024) * 2).next_multiple_of(2 << 20))?;
     let reservation = field::<5>(image, SCANOUT_RESERVATION)?;
     ensure!(*reservation == [0xb9, 0, 0, 0, 4], "unexpected Series X scanout reservation");
     reservation[1..].copy_from_slice(&pool_size.to_le_bytes());
 
+    let expanded_tiles = if u64::from(width) * u64::from(height) > u64::from(WIDTH) * u64::from(HEIGHT) {
+        for &(rva, modrm) in &TILE_POOL_PFN_REFS {
+            let insn = *field::<7>(image, rva)?;
+            let disp = i32::from_le_bytes(insn[3..].try_into().unwrap());
+            ensure!(
+                insn[..3] == [0x4c, 0x8d, modrm]
+                    && rva.wrapping_add(7).wrapping_add_signed(disp) == TILE_POOL_PFN_ARRAY,
+                "unexpected render-target PFN array reference at {rva:#x}"
+            );
+        }
+        let tile_pool = field::<5>(image, TILE_POOL_RESERVATION)?;
+        ensure!(
+            *tile_pool == [0xbe, 0x60, 0x2c, 0, 0],
+            "unexpected Series X render-target tile pool reservation"
+        );
+        let scaled_tiles = ((0x2c60_u64 * u64::from(width) * u64::from(height))
+            .div_ceil(u64::from(WIDTH) * u64::from(HEIGHT))
+            + 0x0800)
+            .next_multiple_of(0x100)
+            .min(0x7000) as u32;
+        tile_pool[1..].copy_from_slice(&scaled_tiles.to_le_bytes());
+        Some(scaled_tiles)
+    } else {
+        None
+    };
+
     let scale = field::<4>(image, TEMPORAL_SCALE)?;
     ensure!(*scale == (2.0f32 / 3.0).to_le_bytes(), "unexpected Series X temporal scene scale");
-    let (render_width, render_height) = if render_1080p { (1920, 1080) } else { (WIDTH, HEIGHT) };
-    *scale = (render_width as f32 / WIDTH as f32).to_le_bytes();
+    let (render_width, render_height) = if render_1080p { (1920, 1080) } else { (width, height) };
+    *scale = (render_width as f32 / width as f32).to_le_bytes();
 
     // Settings lays out its preview panels with a viewport setter of its
     // own that loads the legacy UI size (3840x2160) even when a 1440p UI
@@ -79,7 +126,81 @@ pub(super) fn prepare(image: &mut PreparedImage, render_1080p: bool) -> Result<(
     );
     let displacement = (SDR_MODE as i32) - (UI_VIEWPORT_LOAD as i32 + 8);
     viewport[4..].copy_from_slice(&displacement.to_le_bytes());
-    Ok((render_width, render_height))
+    Ok(((render_width, render_height), expanded_tiles))
+}
+
+/// Allocates a `tiles`-entry PFN buffer within RIP-relative reach of `base`
+/// and redirects all four `lea` sites of the static `.data` PFN array
+/// (`0x075eaee0`, sized for `0x2c60` entries only) to it so expanding the
+/// render-target tile pool never overflows adjacent BSS globals.
+///
+/// # Safety
+/// `base..base + size` must be the freshly mapped retail image before any
+/// title code runs.
+#[cfg(windows)]
+pub(super) unsafe fn redirect_tile_pool_pfns(base: usize, size: usize, tiles: u32) -> Result<()> {
+    use std::ffi::c_void;
+    const MEM_COMMIT: u32 = 0x1000;
+    const MEM_RESERVE: u32 = 0x2000;
+    const PAGE_READWRITE: u32 = 0x04;
+    const PAGE_EXECUTE_READWRITE: u32 = 0x40;
+    const GRANULE: usize = 0x1_0000;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn VirtualAlloc(addr: *const c_void, size: usize, alloc_type: u32, protect: u32) -> *mut c_void;
+        fn VirtualProtect(addr: *const c_void, size: usize, new_protect: u32, old_protect: *mut u32) -> i32;
+        fn FlushInstructionCache(process: *mut c_void, addr: *const c_void, size: usize) -> i32;
+        fn GetCurrentProcess() -> *mut c_void;
+    }
+
+    let alloc_bytes = (tiles as usize * 8).next_multiple_of(GRANULE);
+    let above = (base + size).next_multiple_of(GRANULE);
+    let mut buf: *mut c_void = std::ptr::null_mut();
+    for k in 0..(1usize << 14) {
+        for hint in [
+            base.checked_sub(k * GRANULE + alloc_bytes),
+            Some(above + k * GRANULE),
+        ] {
+            let Some(hint) = hint else { continue };
+            // SAFETY: probing free address space near the mapped image.
+            let p = unsafe { VirtualAlloc(hint as *const c_void, alloc_bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) };
+            if !p.is_null() {
+                buf = p;
+                break;
+            }
+        }
+        if !buf.is_null() {
+            break;
+        }
+    }
+    ensure!(!buf.is_null(), "no free memory within rel32 reach for expanded render-target PFN table");
+    let target = buf as usize;
+
+    for &(rva, modrm) in &TILE_POOL_PFN_REFS {
+        let at = base + rva as usize;
+        let new_disp = i32::try_from(target as isize - (at + 7) as isize)
+            .context("expanded PFN table out of RIP-relative range")?;
+        let mut old = 0u32;
+        // SAFETY: `at..at + 7` lies inside the mapped `.text` section before execution starts.
+        unsafe {
+            ensure!(
+                VirtualProtect(at as *const c_void, 7, PAGE_EXECUTE_READWRITE, &mut old) != 0,
+                "VirtualProtect failed for PFN table redirect at {rva:#x}"
+            );
+            let insn = std::slice::from_raw_parts_mut(at as *mut u8, 7);
+            ensure!(insn[..3] == [0x4c, 0x8d, modrm], "unexpected opcode at {rva:#x}");
+            insn[3..].copy_from_slice(&new_disp.to_le_bytes());
+            let _ = VirtualProtect(at as *const c_void, 7, old, &mut old);
+            let _ = FlushInstructionCache(GetCurrentProcess(), at as *const c_void, 7);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+pub(super) fn prepare(image: &mut PreparedImage, render_1080p: bool) -> Result<(u32, u32)> {
+    Ok(prepare_size(image, WIDTH, HEIGHT, render_1080p)?.0)
 }
 
 /// The title's renderer selection: `mov eax, 6; cmovne eax, ecx` (the
@@ -168,19 +289,32 @@ mod tests {
             return;
         };
         let bytes = std::fs::read(path).unwrap();
-        for (render_1080p, scene) in [(false, (2560, 1440)), (true, (1920, 1080))] {
+        for (width, render_1080p, scene) in [
+            (WIDTH, false, (2560, 1440)),
+            (WIDTH, true, (1920, 1080)),
+            (ULTRAWIDE_WIDTH, false, (3440, 1440)),
+        ] {
             let mut image = victory_loader::prepare(&bytes).unwrap();
-            assert_eq!(prepare(&mut image, render_1080p).unwrap(), scene);
+            let (got_scene, expanded) = prepare_size(&mut image, width, HEIGHT, render_1080p).unwrap();
+            assert_eq!(got_scene, scene);
+            assert_eq!(expanded.is_some(), width > WIDTH);
             let mode = *field::<16>(&mut image, SDR_MODE).unwrap();
-            assert_eq!(mode[..4], WIDTH.to_le_bytes());
+            assert_eq!(mode[..4], width.to_le_bytes());
             assert_eq!(mode[4..8], HEIGHT.to_le_bytes());
             let scale = f32::from_le_bytes(*field::<4>(&mut image, TEMPORAL_SCALE).unwrap());
-            assert_eq!((WIDTH as f32 * scale) as u32, scene.0);
+            assert_eq!((width as f32 * scale) as u32, scene.0);
             let load = *field::<8>(&mut image, UI_VIEWPORT_LOAD).unwrap();
             let disp = i32::from_le_bytes(load[4..].try_into().unwrap());
             assert_eq!(UI_VIEWPORT_LOAD.wrapping_add(8).wrapping_add_signed(disp), SDR_MODE);
+            let tile_pool = *field::<5>(&mut image, TILE_POOL_RESERVATION).unwrap();
+            let tiles = u32::from_le_bytes(tile_pool[1..].try_into().unwrap());
+            if width > WIDTH {
+                assert!(tiles > 0x3538, "tiles={tiles:#x}");
+            } else {
+                assert_eq!(tiles, 0x2c60);
+            }
             // Patched once, the image is no longer the stock one: refused.
-            assert!(prepare(&mut image, render_1080p).is_err());
+            assert!(prepare_size(&mut image, width, HEIGHT, render_1080p).is_err());
         }
     }
 

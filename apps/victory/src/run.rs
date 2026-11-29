@@ -161,40 +161,53 @@ pub fn run(
         None => println!("build          unknown ({hash})"),
     }
 
-    // A 1440p output instead of the Series X's 4K one (`native_1440p`): the
-    // patched image goes to a folder of its own, beside the stock one.
+    // A 2560x1440 or 3440x1440 (21:9 ultrawide) output instead of the Series X's
+    // 4K one (`native_1440p`): each patched image goes to a folder of its own.
     let render_1080p = std::env::var("VICTORY_RENDER_1080P").as_deref() == Ok("1");
-    let native_1440p = render_1080p || std::env::var("VICTORY_NATIVE_1440P").as_deref() == Ok("1");
+    let native_3440 = std::env::var("VICTORY_NATIVE_3440_1440").as_deref() == Ok("1");
+    let native_1440p =
+        native_3440 || render_1080p || std::env::var("VICTORY_NATIVE_1440P").as_deref() == Ok("1");
+    let mut expanded_tile_pool: Option<u32> = None;
     let images = if native_1440p {
-        anyhow::ensure!(matches!(console, Console::SeriesX), "1440p output needs the Series X profile");
+        let (out_w, out_h, tag) = if native_3440 {
+            (native_1440p::ULTRAWIDE_WIDTH, native_1440p::HEIGHT, "native-3440x1440")
+        } else {
+            (native_1440p::WIDTH, native_1440p::HEIGHT, "native-1440p")
+        };
+        anyhow::ensure!(matches!(console, Console::SeriesX), "{out_w}x{out_h} output needs the Series X profile");
         if upscaler.is_some() && render_1080p {
             println!("display        VICTORY_RENDER_1080P is left out: VICTORY_DLSS_MODE sets the scene's size");
         }
-        let (w, h) = native_1440p::prepare(&mut prepared, render_1080p && upscaler.is_none())
+        let use_1080p = render_1080p && !native_3440 && upscaler.is_none();
+        let ((w, h), expanded) = native_1440p::prepare_size(&mut prepared, out_w, out_h, use_1080p)
             .map_err(|e| if victory_game::identify(&hash).is_some() { e } else { e.context(changed_copy(exe)) })?;
+        expanded_tile_pool = expanded;
         // SAFETY: nothing else runs yet; the title and the display mode list
         // read these later.
         unsafe {
-            std::env::set_var("VICTORY_DISPLAY_MODE", format!("{}x{}", native_1440p::WIDTH, native_1440p::HEIGHT));
+            std::env::set_var("VICTORY_DISPLAY_MODE", format!("{out_w}x{out_h}"));
             std::env::set_var("VICTORY_NATIVE_1440P", "1");
         }
         match upscaler.map(|mode| (mode, native_1440p::prepare_upscaler(&mut prepared, mode))) {
             Some((mode, Ok(()))) => {
-                let [rw, rh] = mode.render_size([native_1440p::WIDTH, native_1440p::HEIGHT]);
+                let [rw, rh] = mode.render_size([out_w, out_h]);
                 println!(
-                    "display        {}x{} SDR, scene {rw}x{rh} through the title's FidelityFX path ({})",
-                    native_1440p::WIDTH,
-                    native_1440p::HEIGHT,
+                    "display        {out_w}x{out_h} SDR, scene {rw}x{rh} through the title's FidelityFX path ({})",
                     mode.name()
                 );
-                cfg.cache_subdir(&format!("images/native-1440p-upscaler-{}-sdr", mode.name()))?
+                cfg.cache_subdir(&format!("images/{tag}-upscaler-{}-sdr", mode.name()))?
             }
             other => {
                 if let Some((_, Err(e))) = other {
                     println!("upscaling      the title's FidelityFX path was not patched in: {e:#}");
                 }
-                println!("display        {}x{} SDR, scene {w}x{h}", native_1440p::WIDTH, native_1440p::HEIGHT);
-                cfg.cache_subdir(if render_1080p { "images/1080p-to-1440p-sdr" } else { "images/native-1440p-sdr" })?
+                println!("display        {out_w}x{out_h} SDR, scene {w}x{h}");
+                let subdir = if use_1080p {
+                    "images/1080p-to-1440p-sdr".to_owned()
+                } else {
+                    format!("images/{tag}-sdr")
+                };
+                cfg.cache_subdir(&subdir)?
             }
         }
     } else if let Some(mode) = upscaler {
@@ -213,6 +226,16 @@ pub fn run(
     };
     victory_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
     let image = victory_loader::load(&prepared, &images)?;
+    if execute && let Some(tiles) = expanded_tile_pool {
+        // SAFETY: `image` was just mapped and no title code has run yet.
+        unsafe {
+            native_1440p::redirect_tile_pool_pfns(
+                image.base(),
+                image.info().size_of_image as usize,
+                tiles,
+            )?;
+        }
+    }
     // The program is mapped from the copy `load` wrote: the file's bytes
     // and their patched copy are not read again, and were held for the
     // whole run (two blocks of 114.7 MB each for the title, in

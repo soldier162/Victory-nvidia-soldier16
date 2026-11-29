@@ -382,6 +382,29 @@ mod tests {
         // Series S: a 1280x720 scene for a 1920x1080 output is quality.
         let s = |mode: u32| optimal_1440p(mode).map(|[w, h]| [w * 3 / 4, h * 3 / 4]);
         assert_eq!(pick_mode([1280, 720], [1920, 1080], s), Some(abi::DLSS_MAX_QUALITY));
+        // Native 3440x1440 (21:9 ultrawide): DLAA renders 3440x1440 -> 3440x1440,
+        // and every scaled mode matches NGX's rounded optimal render sizes.
+        let uw = [3440, 1440];
+        let optimal_uw = |mode: u32| -> Option<[u32; 2]> {
+            Some(match mode {
+                abi::DLSS_DLAA => [3440, 1440],
+                abi::DLSS_MAX_QUALITY => [2293, 960],
+                abi::DLSS_BALANCED => [1995, 835],
+                abi::DLSS_MAX_PERFORMANCE => [1720, 720],
+                abi::DLSS_ULTRA_PERFORMANCE => [1147, 480],
+                _ => return None,
+            })
+        };
+        assert_eq!(Mode::Dlaa.render_size(uw), [3440, 1440]);
+        for (mode, sl) in [
+            (Mode::Dlaa, abi::DLSS_DLAA),
+            (Mode::Quality, abi::DLSS_MAX_QUALITY),
+            (Mode::Balanced, abi::DLSS_BALANCED),
+            (Mode::Performance, abi::DLSS_MAX_PERFORMANCE),
+            (Mode::UltraPerformance, abi::DLSS_ULTRA_PERFORMANCE),
+        ] {
+            assert_eq!(pick_mode(mode.render_size(uw), uw, optimal_uw), Some(sl));
+        }
         // A size between modes takes the next larger one.
         assert_eq!(pick_mode([1600, 900], out, optimal_1440p), Some(abi::DLSS_MAX_QUALITY));
         // Nothing for a render larger than the output, or empty.

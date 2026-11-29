@@ -67,8 +67,8 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_ALLOCATOR_TRIM", "1"),
     ("VICTORY_CARD_BUFFERS_MIN_KB", "64"),
     ("VICTORY_CARD_UAV_MIN_KB", "64"),
-    ("VICTORY_CARD_BUFFERS_MB", "1536"),
-    ("VICTORY_WINDOWS_BAR_MB", "640"),
+    ("VICTORY_CARD_BUFFERS_MB", "1280"),
+    ("VICTORY_WINDOWS_BAR_MB", "512"),
     ("VICTORY_CARD_WINDOWS_MB", "256"),
     ("VICTORY_INDIRECT_WINDOW", "1"),
     ("VICTORY_INDIRECT_BATCH", "2"),
@@ -133,7 +133,7 @@ const KEPT: &[&str] = &[
 
 const FG_TYPES: [&str; 3] = ["auto", "dlss", "fsr"];
 
-const RESOLUTIONS: [&str; 3] = ["1440", "1080to1440", "4k"];
+const RESOLUTIONS: [&str; 4] = ["3440", "1440", "1080to1440", "4k"];
 const DLSS_MODES: [&str; 5] = ["off", "dlaa", "quality", "balanced", "performance"];
 
 #[derive(clap::Args, Clone, Debug)]
@@ -144,12 +144,13 @@ pub(crate) struct Play {
     /// The Series S profile (1280x720 inside: faster, softer).
     #[arg(long)]
     series_s: bool,
-    /// 1440: output and scene 2560x1440; 1080to1440: scene 1920x1080
-    /// upscaled by the title; 4k: the stock 3840x2160 output.
-    #[arg(long, default_value = "1440", value_parser = RESOLUTIONS)]
+    /// 3440: native 3440x1440 (21:9 ultrawide); 1440: output and scene
+    /// 2560x1440; 1080to1440: scene 1920x1080 upscaled by the title; 4k: the
+    /// stock 3840x2160 output.
+    #[arg(long, default_value = "3440", value_parser = RESOLUTIONS)]
     res: String,
     /// DLSS in place of the title's upscaling (needs NVIDIA's files).
-    #[arg(long, default_value = "quality", value_parser = DLSS_MODES)]
+    #[arg(long, default_value = "dlaa", value_parser = DLSS_MODES)]
     dlss: String,
     /// DLSS frame generation on from the start: frames shown for each one
     /// rendered, 2 to 6. Without it, it is ready and the F1 menu switches it.
@@ -294,11 +295,25 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
     let mut set = |k: &str, v: &str| drop(s.insert(k.to_owned(), v.to_owned()));
     if !series_s {
         match res {
+            "3440" => set("VICTORY_NATIVE_3440_1440", "1"),
             "1440" => set("VICTORY_NATIVE_1440P", "1"),
             "1080to1440" => set("VICTORY_RENDER_1080P", "1"),
             _ => {}
         }
     }
+    let texture_room = if !series_s && res == "3440" {
+        if matches!(dlss, "dlaa" | "off") {
+            if framegen { "66" } else { "70" }
+        } else if framegen {
+            "71"
+        } else {
+            "75"
+        }
+    } else if framegen {
+        "74"
+    } else {
+        "78"
+    };
     let (mut dlss_on, mut framegen_x) = (false, None);
     if dlss != "off"
         && let Some(dir) = streamline
@@ -315,11 +330,7 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
         if let Some(x) = framegen_x {
             set("VICTORY_FRAMEGEN", "1");
             set("VICTORY_FRAMEGEN_X", &x.to_string());
-            // Frame generation takes 1.5 to 2 GB of the card's memory, which the layer
-            // otherwise fills with textures: on from the start it is left above a quarter of
-            // the budget; ready but off (with Streamline's ~900 MB swap-chain proxy), 78% keeps
-            // safe VRAM headroom for GDDR7 shader buffers/windows and DLSS Quality.
-            set("VICTORY_TEXTURE_ROOM_PERCENT", if framegen { "74" } else { "78" });
+            set("VICTORY_TEXTURE_ROOM_PERCENT", texture_room);
         }
     }
     // AMD FSR 3 frame generation, made ready as DLSS frame generation is: auto, the layer uses
@@ -337,7 +348,7 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
         let x = *framegen_x.get_or_insert(if framegen { times } else { 0 });
         set("VICTORY_FRAMEGEN_X", &x.to_string());
         if !s.contains_key("VICTORY_TEXTURE_ROOM_PERCENT") {
-            s.insert("VICTORY_TEXTURE_ROOM_PERCENT".to_owned(), if framegen { "74" } else { "78" }.to_owned());
+            s.insert("VICTORY_TEXTURE_ROOM_PERCENT".to_owned(), texture_room.to_owned());
         }
     }
     let mut set = |k: &str, v: &str| drop(s.insert(k.to_owned(), v.to_owned()));
@@ -366,10 +377,10 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
     // Frame generation takes 1.5 to 2 GB of VRAM: scale the FG-off card buffer and ReBAR
     // window budgets down when active unless overridden via `--set` (or customized).
     if dlss_on && framegen {
-        if s.get("VICTORY_CARD_BUFFERS_MB").map(String::as_str) == Some("1536") {
+        if matches!(s.get("VICTORY_CARD_BUFFERS_MB").map(String::as_str), Some("1280" | "1536")) {
             s.insert("VICTORY_CARD_BUFFERS_MB".to_owned(), "1024".to_owned());
         }
-        if s.get("VICTORY_WINDOWS_BAR_MB").map(String::as_str) == Some("640") {
+        if matches!(s.get("VICTORY_WINDOWS_BAR_MB").map(String::as_str), Some("512" | "640")) {
             s.insert("VICTORY_WINDOWS_BAR_MB".to_owned(), "384".to_owned());
         }
     }
@@ -976,8 +987,8 @@ mod tests {
         Play {
             exe: None,
             series_s: false,
-            res: "1440".to_owned(),
-            dlss: "quality".to_owned(),
+            res: "3440".to_owned(),
+            dlss: "dlaa".to_owned(),
             framegen: None,
             no_framegen_ready: false,
             fg_type: "auto".to_owned(),
@@ -1004,7 +1015,7 @@ mod tests {
         let args = restart_args(&o, exe);
         assert_eq!(
             args,
-            r"play 'C:\Games\GTA VI''s\game_scarlett_master.exe' --series-s --res '1440' --dlss 'performance' --framegen 2 --fg-type 'dlss' --fps 1000 --set 'VICTORY_MFG_UNLOCKER=1' --set 'VICTORY_X=a b'"
+            r"play 'C:\Games\GTA VI''s\game_scarlett_master.exe' --series-s --res '3440' --dlss 'performance' --framegen 2 --fg-type 'dlss' --fps 1000 --set 'VICTORY_MFG_UNLOCKER=1' --set 'VICTORY_X=a b'"
         );
         // Read back as PowerShell reads it: the same options again, and no preload.
         let mut words: Vec<String> = Vec::new();
@@ -1028,7 +1039,7 @@ mod tests {
         let plain = Line::try_parse_from(["x"]).unwrap().play;
         assert_eq!(
             restart_args(&plain, exe),
-            r"play 'C:\Games\GTA VI''s\game_scarlett_master.exe' --res '1440' --dlss 'quality' --fg-type 'auto' --fps 1000"
+            r"play 'C:\Games\GTA VI''s\game_scarlett_master.exe' --res '3440' --dlss 'dlaa' --fg-type 'auto' --fps 1000"
         );
     }
 
@@ -1041,16 +1052,24 @@ mod tests {
             assert_eq!(s.get(*k).map(String::as_str), Some(*v), "{k}");
         }
         let get = |k: &str| s.get(k).map(String::as_str);
-        assert_eq!(get("VICTORY_NATIVE_1440P"), Some("1"));
-        assert_eq!((get("VICTORY_DLSS"), get("VICTORY_DLSS_MODE")), (Some("1"), Some("quality")));
+        assert_eq!(get("VICTORY_NATIVE_3440_1440"), Some("1"));
+        assert_eq!(get("VICTORY_NATIVE_1440P"), None);
+        assert_eq!((get("VICTORY_DLSS"), get("VICTORY_DLSS_MODE")), (Some("1"), Some("dlaa")));
         assert_eq!(get("VICTORY_STREAMLINE_DIR"), Some(r"C:\nvidia"));
-        // frame generation ready, off, with memory held back for Streamline's swap-chain proxy
+        // frame generation ready, off, with memory held back for 3440x1440 native targets + Streamline proxy
         assert_eq!((get("VICTORY_FRAMEGEN"), get("VICTORY_FRAMEGEN_X")), (Some("1"), Some("0")));
-        assert_eq!(get("VICTORY_TEXTURE_ROOM_PERCENT"), Some("78"));
+        assert_eq!(get("VICTORY_TEXTURE_ROOM_PERCENT"), Some("70"));
         assert_eq!(get("VICTORY_FRAME_INTERVAL_US"), Some("1000"));
         assert_eq!(get("VICTORY_FRAME_INTERVAL_MS"), Some("0"));
-        assert_eq!((get("VICTORY_MENU_DLSS"), get("VICTORY_MENU_FRAMEGEN")), (Some("quality"), Some("0")));
+        assert_eq!((get("VICTORY_MENU_DLSS"), get("VICTORY_MENU_FRAMEGEN")), (Some("dlaa"), Some("0")));
+        assert_eq!(get("VICTORY_MENU_RES"), Some("3440"));
         assert_eq!((get("VICTORY_MENU_CONSOLE"), get("VICTORY_MENU_FPS")), (Some("series-x"), Some("1000")));
+
+        let mut q1440 = options();
+        (q1440.res, q1440.dlss) = ("1440".to_owned(), "quality".to_owned());
+        let (s1440, _) = settings(&q1440, &[], Some(dir));
+        assert_eq!(s1440.get("VICTORY_NATIVE_1440P").map(String::as_str), Some("1"));
+        assert_eq!(s1440.get("VICTORY_TEXTURE_ROOM_PERCENT").map(String::as_str), Some("78"));
     }
 
     #[test]

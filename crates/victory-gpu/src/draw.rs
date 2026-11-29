@@ -4979,24 +4979,33 @@ impl State {
         crate::pipeline::host_pipeline(self.pipeline as This).is_some_and(|p| p.rects)
     }
 
-    /// With a 1440p output (`VICTORY_NATIVE_1440P=1`, set by the runner when
-    /// it patches the image for it): the frontend's last triangle is drawn
-    /// in output pixels, but some screens project it against the legacy
-    /// 3840x2160 canvas; for that draw the viewport is the canvas, so that
-    /// the projection lands on the 2560x1440 target. The scissor and target
-    /// stay 1440p. From DexNom's fork (`State::native_frontend_viewport`,
-    /// GPL-3.0-or-later).
+    /// With a patched 1440p / 3440x1440 output (`VICTORY_NATIVE_1440P=1`, set
+    /// by the runner when it patches the image for it): the frontend's last
+    /// triangle is drawn in output pixels, but some screens project it against
+    /// the legacy 3840x2160 canvas; for that draw the viewport is the canvas,
+    /// so that the projection lands on the output target. The scissor and
+    /// target stay at the output size. From DexNom's fork
+    /// (`State::native_frontend_viewport`, GPL-3.0-or-later).
     fn native_frontend_viewport(&self) -> Option<D3D12_VIEWPORT> {
-        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if !*ENABLED.get_or_init(|| std::env::var("VICTORY_NATIVE_1440P").as_deref() == Ok("1"))
-            || self.depth != 0
-        {
+        static TARGET: std::sync::OnceLock<Option<(f32, f32)>> = std::sync::OnceLock::new();
+        let &(target_w, target_h) = TARGET
+            .get_or_init(|| {
+                if std::env::var("VICTORY_NATIVE_1440P").as_deref() != Ok("1") {
+                    return None;
+                }
+                let (w, h) = crate::dxgi::display_size();
+                (w <= 3840 && h <= 2160 && (w, h) != (3840, 2160)).then_some((w as f32, h as f32))
+            })
+            .as_ref()?;
+        if self.depth != 0 {
             return None;
         }
         let [viewport] = self.viewports.as_slice() else {
             return None;
         };
-        if (viewport.TopLeftX, viewport.TopLeftY, viewport.Width, viewport.Height) != (0.0, 0.0, 2560.0, 1440.0) {
+        if (viewport.TopLeftX, viewport.TopLeftY, viewport.Width, viewport.Height)
+            != (0.0, 0.0, target_w, target_h)
+        {
             return None;
         }
         let pipeline = crate::pipeline::host_pipeline(self.pipeline as This)?;
