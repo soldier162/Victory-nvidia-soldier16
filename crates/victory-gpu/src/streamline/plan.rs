@@ -80,15 +80,20 @@ impl Mode {
     }
 }
 
+/// Default DLSS 2nd-Gen Transformer preset (`sl::DLSSPreset::ePresetL = 12`):
+/// delivers a sharper, more stable image with less ghosting than Presets J/K.
+pub const PRESET_L: u32 = 12;
+
 /// `VICTORY_DLSS_PRESET`: the DLSS model for every mode (`sl::DLSSPreset`).
 pub fn preset(name: &str) -> Option<u32> {
     Some(match name.trim().to_ascii_lowercase().as_str() {
-        "" | "default" => 0,
+        "" => PRESET_L,
+        "default" | "auto" => 0,
         "e" => 5,
         "f" => 6,
         "j" => 10,
         "k" => 11,
-        "l" => 12,
+        "l" => PRESET_L,
         "m" => 13,
         _ => return None,
     })
@@ -511,5 +516,16 @@ mod tests {
         assert_eq!(pair(Some("1")), [1.0, 1.0]);
         assert_eq!(pair(Some("1,2,3")), [1.0, 1.0]);
         assert_eq!(pair(Some("x,1")), [1.0, 1.0]);
+    }
+
+    #[test]
+    fn dlss_preset_defaults_to_second_gen_transformer_preset_l() {
+        assert_eq!(preset(""), Some(PRESET_L));
+        assert_eq!(preset("l"), Some(12));
+        assert_eq!(preset("L"), Some(12));
+        assert_eq!(preset("m"), Some(13));
+        assert_eq!(preset("k"), Some(11));
+        assert_eq!(preset("default"), Some(0));
+        assert_eq!(preset("auto"), Some(0));
     }
 }

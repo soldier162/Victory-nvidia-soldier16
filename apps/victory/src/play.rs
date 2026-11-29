@@ -87,6 +87,7 @@ const SETTINGS: &[(&str, &str)] = &[
     // The title's page-mapping copies kept without Windows views
     ("VICTORY_SOFT_VIEWS", "copies"),
     // Textures
+    ("VICTORY_DLSS_PRESET", "l"),
     ("VICTORY_TEXTURE_POOL", "1"),
     ("VICTORY_RIPE_BLOCKS", "0"),
     ("VICTORY_TEXTURE_NO_WAIT", "1"),

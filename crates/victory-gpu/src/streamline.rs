@@ -108,8 +108,8 @@ impl Asked {
         };
         let preset = match var("VICTORY_DLSS_PRESET") {
             Some(name) => plan::preset(&name)
-                .ok_or_else(|| format!("VICTORY_DLSS_PRESET={name}: not one of default, e, f, j, k, l, m"))?,
-            None => 0,
+                .ok_or_else(|| format!("VICTORY_DLSS_PRESET={name}: not one of default, auto, e, f, j, k, l, m"))?,
+            None => plan::PRESET_L,
         };
         Ok(Asked {
             dlss: on("VICTORY_DLSS"),
