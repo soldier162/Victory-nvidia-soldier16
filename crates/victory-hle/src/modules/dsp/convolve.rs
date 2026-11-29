@@ -82,10 +82,71 @@ pub(super) struct Convolver {
     /// The last `parts` input spectra, a ring; `head` is the newest.
     x_re: Vec<f32>,
     x_im: Vec<f32>,
+    /// Whether each ring slot holds silence, so empty partitions skip all 1024 complex FMAs.
+    x_silent: Vec<bool>,
     head: usize,
     /// Input blocks in a row that were silent: once the ring holds only
     /// silence, the output is silence without any arithmetic.
     quiet: usize,
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn mac_bins_avx2(
+    yr: &mut [f32; B],
+    yi: &mut [f32; B],
+    xr: &[f32; B],
+    xi: &[f32; B],
+    hr: &[f32; B],
+    hi: &[f32; B],
+) {
+    use std::arch::x86_64::{
+        _mm256_fmadd_ps, _mm256_fnmadd_ps, _mm256_loadu_ps, _mm256_storeu_ps,
+    };
+    let mut bin = 0;
+    while bin < B {
+        // SAFETY: `B == 1024` is a multiple of 8 and all slices have exact length `B`.
+        unsafe {
+            let yr_v = _mm256_loadu_ps(yr.as_ptr().add(bin));
+            let yi_v = _mm256_loadu_ps(yi.as_ptr().add(bin));
+            let xr_v = _mm256_loadu_ps(xr.as_ptr().add(bin));
+            let xi_v = _mm256_loadu_ps(xi.as_ptr().add(bin));
+            let hr_v = _mm256_loadu_ps(hr.as_ptr().add(bin));
+            let hi_v = _mm256_loadu_ps(hi.as_ptr().add(bin));
+            let nr = _mm256_fnmadd_ps(xi_v, hi_v, _mm256_fmadd_ps(xr_v, hr_v, yr_v));
+            let ni = _mm256_fmadd_ps(xi_v, hr_v, _mm256_fmadd_ps(xr_v, hi_v, yi_v));
+            _mm256_storeu_ps(yr.as_mut_ptr().add(bin), nr);
+            _mm256_storeu_ps(yi.as_mut_ptr().add(bin), ni);
+        }
+        bin += 8;
+    }
+}
+
+#[inline]
+fn mac_bins(
+    yr: &mut [f32; B],
+    yi: &mut [f32; B],
+    xr: &[f32; B],
+    xi: &[f32; B],
+    hr: &[f32; B],
+    hi: &[f32; B],
+) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        static HAS_AVX2_FMA: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *HAS_AVX2_FMA.get_or_init(|| {
+            std::arch::is_x86_feature_detected!("avx2")
+                && std::arch::is_x86_feature_detected!("fma")
+        }) {
+            // SAFETY: runtime feature check confirmed AVX2 and FMA support.
+            unsafe { mac_bins_avx2(yr, yi, xr, xi, hr, hi) };
+            return;
+        }
+    }
+    for bin in 0..B {
+        yr[bin] += xr[bin] * hr[bin] - xi[bin] * hi[bin];
+        yi[bin] += xr[bin] * hi[bin] + xi[bin] * hr[bin];
+    }
 }
 
 impl Convolver {
@@ -120,6 +181,7 @@ impl Convolver {
             parts,
             x_re: vec![0f32; parts * B],
             x_im: vec![0f32; parts * B],
+            x_silent: vec![true; parts],
             head: 0,
             quiet: usize::MAX,
         })
@@ -130,6 +192,7 @@ impl Convolver {
         let silent = input.iter().all(|&v| v == 0.0 || !v.is_finite());
         self.quiet = if silent { self.quiet.saturating_add(1) } else { 0 };
         self.head = (self.head + 1) % self.parts;
+        self.x_silent[self.head] = silent;
         let slot = self.head * B;
         if silent {
             self.x_re[slot..slot + B].fill(0.0);
@@ -151,14 +214,21 @@ impl Convolver {
         // sum over k of X[t-k] * H[k]
         let mut yr = [0f32; N];
         let mut yi = [0f32; N];
-        for k in 0..self.parts {
-            let x = ((self.head + self.parts - k) % self.parts) * B;
-            let h = k * B;
-            let (xr, xi) = (&self.x_re[x..x + B], &self.x_im[x..x + B]);
-            let (hr, hi) = (&self.h_re[h..h + B], &self.h_im[h..h + B]);
-            for bin in 0..B {
-                yr[bin] += xr[bin] * hr[bin] - xi[bin] * hi[bin];
-                yi[bin] += xr[bin] * hi[bin] + xi[bin] * hr[bin];
+        {
+            let yr_lo: &mut [f32; B] = (&mut yr[..B]).try_into().expect("B == 1024");
+            let yi_lo: &mut [f32; B] = (&mut yi[..B]).try_into().expect("B == 1024");
+            for k in 0..self.parts {
+                let ring_idx = (self.head + self.parts - k) % self.parts;
+                if self.x_silent[ring_idx] {
+                    continue;
+                }
+                let x = ring_idx * B;
+                let h = k * B;
+                let xr: &[f32; B] = self.x_re[x..x + B].try_into().expect("B == 1024");
+                let xi: &[f32; B] = self.x_im[x..x + B].try_into().expect("B == 1024");
+                let hr: &[f32; B] = self.h_re[h..h + B].try_into().expect("B == 1024");
+                let hi: &[f32; B] = self.h_im[h..h + B].try_into().expect("B == 1024");
+                mac_bins(yr_lo, yi_lo, xr, xi, hr, hi);
             }
         }
         // the spectrum of a real signal: the upper half mirrors the lower (Nyquist bin stays 0)

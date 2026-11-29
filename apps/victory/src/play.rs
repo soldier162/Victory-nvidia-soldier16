@@ -53,19 +53,22 @@ const FSR_FILES: [&str; 2] = ["amd_fidelityfx_loader_dx12.dll", "amd_fidelityfx_
 /// The settings the title is started with (`scripts\play-foxhound.ps1` has
 /// the same, with what each is for).
 const SETTINGS: &[(&str, &str)] = &[
-    // Submission and copy machinery (aligned with scripts/play-foxhound.ps1)
+    // Submission and copy machinery (aligned with scripts/play-foxhound.ps1 + placed-read fast path)
     ("VICTORY_THIN", "1"),
-    ("VICTORY_JOIN_PARTS", "8"),
+    ("VICTORY_JOIN_PARTS", "16"),
+    ("VICTORY_JOIN_LISTS", "96"),
     ("VICTORY_RELAY", "2"),
     ("VICTORY_RELAY_COPY", "1"),
     ("VICTORY_WIDE_BACK", "1"),
+    ("VICTORY_WIDE_THREADS", "6"),
     ("VICTORY_CARD_REHASH_RUNS", "1"),
     ("VICTORY_JOIN_COPIES", "1"),
     ("VICTORY_CARD_STEPS", "2"),
+    ("VICTORY_PLACED_READS", "1"),
     ("VICTORY_CARD_AWAKE", "1"),
     ("VICTORY_ALLOCATOR_TRIM", "1"),
     ("VICTORY_CARD_BUFFERS_MIN_KB", "64"),
-    ("VICTORY_CARD_UAV_MIN_KB", "1024"),
+    ("VICTORY_CARD_UAV_MIN_KB", "64"),
     ("VICTORY_INDIRECT_WINDOW", "1"),
     ("VICTORY_INDIRECT_BATCH", "2"),
     ("VICTORY_INDIRECT_MERGE", "1"),
@@ -294,7 +297,7 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
             _ => {}
         }
     }
-    let texture_room = if framegen { "80" } else { "86" };
+    let texture_room = if framegen { "78" } else { "82" };
     let (mut dlss_on, mut framegen_x) = (false, None);
     if dlss != "off"
         && let Some(dir) = streamline
@@ -1023,7 +1026,7 @@ mod tests {
         assert_eq!((get("VICTORY_DLSS"), get("VICTORY_DLSS_MODE")), (Some("1"), Some("quality")));
         assert_eq!(get("VICTORY_STREAMLINE_DIR"), Some(r"C:\nvidia"));
         assert_eq!((get("VICTORY_FRAMEGEN"), get("VICTORY_FRAMEGEN_X")), (Some("1"), Some("0")));
-        assert_eq!(get("VICTORY_TEXTURE_ROOM_PERCENT"), Some("86"));
+        assert_eq!(get("VICTORY_TEXTURE_ROOM_PERCENT"), Some("82"));
         assert_eq!(get("VICTORY_FRAME_INTERVAL_US"), Some("1000"));
         assert_eq!(get("VICTORY_FRAME_INTERVAL_MS"), None);
         assert_eq!((get("VICTORY_MENU_DLSS"), get("VICTORY_MENU_FRAMEGEN")), (Some("quality"), Some("0")));
@@ -1072,7 +1075,7 @@ mod tests {
         // the Series S profile has no picture size of its own
         assert_eq!(get("VICTORY_NATIVE_1440P"), None);
         assert_eq!((get("VICTORY_DLSS_MODE"), get("VICTORY_FRAMEGEN_X")), (Some("performance"), Some("6")));
-        assert_eq!(get("VICTORY_TEXTURE_ROOM_PERCENT"), Some("80"));
+        assert_eq!(get("VICTORY_TEXTURE_ROOM_PERCENT"), Some("78"));
         assert_eq!(get("VICTORY_FRAME_INTERVAL_US"), Some("16667"));
         assert_eq!(get("VICTORY_FRAME_INTERVAL_MS"), None);
         // Stale `VICTORY_MENU_RES=3440` falls back cleanly to 2560x1440 (`1440`).

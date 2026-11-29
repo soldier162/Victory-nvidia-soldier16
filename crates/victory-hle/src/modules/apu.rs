@@ -127,14 +127,18 @@ pub struct Connection {
     event: HANDLE,
     options: u32,
     per_stream: u32,
+    streams: Vec<Mutex<Option<OpusDecoder>>>,
     state: Mutex<State>,
 }
 
 struct State {
-    streams: Vec<Option<OpusDecoder>>,
-    /// Results not yet dequeued, per stream.
+    /// Commands accepted (in flight or awaiting dequeue) per stream.
     queued: Vec<u32>,
-    results: VecDeque<ApuResult>,
+    /// Ordered FIFO slots `(ticket, Option<ApuResult>)` so `XApuDequeueResult`
+    /// never blocks behind `OpusDecoder::decode` on another stream.
+    results: VecDeque<(u64, Option<ApuResult>)>,
+    ready: u32,
+    next_ticket: u64,
     commands: u32,
     dequeued: u32,
 }
@@ -204,10 +208,12 @@ pub extern "system" fn XApuConnect(
         event,
         options: input.options,
         per_stream: input.commands_per_stream,
+        streams: (0..streams).map(|_| Mutex::new(None)).collect(),
         state: Mutex::new(State {
-            streams: (0..streams).map(|_| None).collect(),
             queued: vec![0; streams],
             results: VecDeque::new(),
+            ready: 0,
+            next_ticket: 0,
             commands: 0,
             dequeued: 0,
         }),
@@ -249,14 +255,25 @@ pub extern "system" fn XApuEnqueueCommand(
     }
     // SAFETY: a connection from `XApuConnect`; every command starts with an id.
     let (connection, id) = unsafe { (&*handle, command.read_unaligned()) };
-    let mut state = lock(connection);
     let stream = id.stream as usize;
-    if stream >= state.streams.len() {
+    if stream >= connection.streams.len() {
         return INVALID_STREAM;
     }
-    if state.queued[stream] >= connection.per_stream {
-        return QUEUE_FULL;
+    if !matches!(id.kind, ACTIVATE | DEACTIVATE | RESET | NOTIFY | PROCESS) {
+        return INVALID_COMMAND;
     }
+    let (ticket, commands_now) = {
+        let mut state = lock(connection);
+        if state.queued[stream] >= connection.per_stream {
+            return QUEUE_FULL;
+        }
+        state.queued[stream] += 1;
+        state.commands = state.commands.wrapping_add(1);
+        let ticket = state.next_ticket;
+        state.next_ticket = state.next_ticket.wrapping_add(1);
+        state.results.push_back((ticket, None));
+        (ticket, state.commands)
+    };
     let mut result = ApuResult {
         id,
         state: 0,
@@ -270,49 +287,57 @@ pub extern "system" fn XApuEnqueueCommand(
         input_length: 0,
         input: std::ptr::null(),
     };
-    let decoder = &mut state.streams[stream];
-    match id.kind {
-        ACTIVATE => {
-            // SAFETY: an activate command is this struct.
-            let channels = unsafe { command.cast::<Activate>().read_unaligned() }.channels;
-            tracing::debug!(stream, channels, "Opus stream activated");
-            result.error = if decoder.is_some() {
-                ALREADY_ACTIVE
-            } else if !(1..=2).contains(&channels) {
-                E_INVALIDARG
-            } else {
-                match OpusDecoder::new(48_000, channels as usize) {
-                    Ok(d) => {
-                        *decoder = Some(d);
-                        S_OK
+    {
+        let mut decoder = connection.streams[stream]
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        match id.kind {
+            ACTIVATE => {
+                // SAFETY: an activate command is this struct.
+                let channels = unsafe { command.cast::<Activate>().read_unaligned() }.channels;
+                tracing::debug!(stream, channels, "Opus stream activated");
+                result.error = if decoder.is_some() {
+                    ALREADY_ACTIVE
+                } else if !(1..=2).contains(&channels) {
+                    E_INVALIDARG
+                } else {
+                    match OpusDecoder::new(48_000, channels as usize) {
+                        Ok(d) => {
+                            *decoder = Some(d);
+                            S_OK
+                        }
+                        Err(_) => E_INVALIDARG,
                     }
-                    Err(_) => E_INVALIDARG,
+                };
+            }
+            DEACTIVATE => *decoder = None,
+            RESET => {
+                if let Some(d) = &mut *decoder {
+                    let _ = d.reset_state();
                 }
-            };
-        }
-        DEACTIVATE => *decoder = None,
-        RESET => {
-            if let Some(d) = decoder {
-                let _ = d.reset_state();
             }
-        }
-        NOTIFY => {}
-        PROCESS => {
-            // SAFETY: a process command is this struct.
-            let command = unsafe { command.cast::<Process>().read_unaligned() };
-            match decoder {
-                Some(d) => process(d, connection.options, &command, &mut result),
-                None => result.error = INVALID_STREAM,
+            NOTIFY => {}
+            PROCESS => {
+                // SAFETY: a process command is this struct.
+                let command = unsafe { command.cast::<Process>().read_unaligned() };
+                match &mut *decoder {
+                    Some(d) => process(d, connection.options, &command, &mut result),
+                    None => result.error = INVALID_STREAM,
+                }
             }
+            _ => unreachable!(),
         }
-        _ => return INVALID_COMMAND,
     }
-    state.queued[stream] += 1;
-    state.commands = state.commands.wrapping_add(1);
-    state.results.push_back(result);
+    {
+        let mut state = lock(connection);
+        if let Some((_, slot)) = state.results.iter_mut().rev().find(|(t, _)| *t == ticket) {
+            *slot = Some(result);
+            state.ready += 1;
+        }
+    }
     if !total.is_null() {
         // SAFETY: optional out parameter.
-        unsafe { total.write(state.commands) };
+        unsafe { total.write(commands_now) };
     }
     if id.options & SIGNAL != 0 && !connection.event.is_null() {
         // SAFETY: our event.
@@ -336,40 +361,48 @@ fn process(decoder: &mut OpusDecoder, options: u32, command: &Process, result: &
     }
     // SAFETY: the title's packet in its connection memory.
     let packet = unsafe { std::slice::from_raw_parts(input, input_length as usize) };
-    let mut pcm = vec![0f32; MAX_FRAMES * channels];
-    let decoded = match decoder.decode(packet, MAX_FRAMES, &mut pcm) {
-        Ok(n) => n,
-        Err(_) => {
-            result.error = BAD_PACKET;
-            return;
-        }
-    };
-    let first = (command.first_frame as usize).min(decoded);
-    let frames = (decoded - first)
-        .min(command.frame_count as usize)
-        .min(output_length as usize / (4 * channels));
-    let kept = &pcm[first * channels..(first + frames) * channels];
-    let bytes = frames * channels * 4;
-    if bytes > 0 {
-        // SAFETY: `output` is non-null and holds at least `bytes <= output_length` bytes;
-        // writing raw bytes avoids requiring 4-byte alignment on the title's `*mut u8`.
-        let out = unsafe { std::slice::from_raw_parts_mut(output, bytes) };
-        if options & DEINTERLEAVED_OUTPUT != 0 && channels == 2 {
-            let (left, right) = out.split_at_mut(frames * 4);
-            let (left, _) = left.as_chunks_mut::<4>();
-            let (right, _) = right.as_chunks_mut::<4>();
-            for (i, frame) in kept.as_chunks::<2>().0.iter().enumerate() {
-                left[i] = frame[0].to_le_bytes();
-                right[i] = frame[1].to_le_bytes();
-            }
-        } else {
-            for (dst, &sample) in out.as_chunks_mut::<4>().0.iter_mut().zip(kept) {
-                *dst = sample.to_le_bytes();
-            }
-        }
+    thread_local! {
+        static PCM_SCRATCH: std::cell::RefCell<Vec<f32>> =
+            std::cell::RefCell::new(vec![0f32; MAX_FRAMES * 2]);
     }
-    result.frames = frames as u32;
-    result.output_length = bytes as u32;
+    PCM_SCRATCH.with_borrow_mut(|pcm| {
+        if pcm.len() < MAX_FRAMES * channels {
+            pcm.resize(MAX_FRAMES * channels, 0.0);
+        }
+        let decoded = match decoder.decode(packet, MAX_FRAMES, &mut pcm[..MAX_FRAMES * channels]) {
+            Ok(n) => n,
+            Err(_) => {
+                result.error = BAD_PACKET;
+                return;
+            }
+        };
+        let first = (command.first_frame as usize).min(decoded);
+        let frames = (decoded - first)
+            .min(command.frame_count as usize)
+            .min(output_length as usize / (4 * channels));
+        let kept = &pcm[first * channels..(first + frames) * channels];
+        let bytes = frames * channels * 4;
+        if bytes > 0 {
+            // SAFETY: `output` is non-null and holds at least `bytes <= output_length` bytes;
+            // writing raw bytes avoids requiring 4-byte alignment on the title's `*mut u8`.
+            let out = unsafe { std::slice::from_raw_parts_mut(output, bytes) };
+            if options & DEINTERLEAVED_OUTPUT != 0 && channels == 2 {
+                let (left, right) = out.split_at_mut(frames * 4);
+                let (left, _) = left.as_chunks_mut::<4>();
+                let (right, _) = right.as_chunks_mut::<4>();
+                for (i, frame) in kept.as_chunks::<2>().0.iter().enumerate() {
+                    left[i] = frame[0].to_le_bytes();
+                    right[i] = frame[1].to_le_bytes();
+                }
+            } else {
+                for (dst, &sample) in out.as_chunks_mut::<4>().0.iter_mut().zip(kept) {
+                    *dst = sample.to_le_bytes();
+                }
+            }
+        }
+        result.frames = frames as u32;
+        result.output_length = bytes as u32;
+    });
 }
 
 pub extern "system" fn XApuDequeueResult(handle: *mut Connection, out: *mut ApuResult) -> HRESULT {
@@ -378,11 +411,15 @@ pub extern "system" fn XApuDequeueResult(handle: *mut Connection, out: *mut ApuR
     }
     // SAFETY: a connection from `XApuConnect`.
     let mut state = lock(unsafe { &*handle });
-    let Some(result) = state.results.pop_front() else {
+    if !matches!(state.results.front(), Some((_, Some(_)))) {
+        return PENDING_RESULTS;
+    }
+    let Some((_, Some(result))) = state.results.pop_front() else {
         return PENDING_RESULTS;
     };
     let stream = result.id.stream as usize;
     state.queued[stream] -= 1;
+    state.ready -= 1;
     state.dequeued = state.dequeued.wrapping_add(1);
     // SAFETY: the title passes room for one result.
     unsafe { out.write_unaligned(result) };
@@ -399,7 +436,7 @@ pub extern "system" fn XApuGetResultCount(handle: *mut Connection, total: *mut u
         // SAFETY: optional out parameter.
         unsafe { total.write(state.dequeued) };
     }
-    state.results.len() as u32
+    state.results.iter().take_while(|(_, r)| r.is_some()).count() as u32
 }
 
 pub(crate) fn module() -> HleModule {

@@ -325,11 +325,77 @@ const INPUT_INVALID: u32 = 4;
 
 struct Voice {
     decoder: Option<xma::Decoder>,
+    /// Warm decoder state saved right before an end-of-input `flush()`, in case
+    /// the title refills `valid` on this still-enabled streaming context.
+    pre_flush: Option<xma::Decoder>,
     pcm: VecDeque<i16>,
     /// Samples per channel still to drop (start or loop subframe skips).
     skip: usize,
     ended: bool,
     trace: Trace,
+}
+
+const OVERLAP_MAGIC: u64 = 0x5649_4354_584d_4132; // "VICTXMA2"
+const MAX_OVERLAP_ENTRIES: usize = 256;
+
+struct OverlapStore {
+    next_token: u64,
+    entries: VecDeque<(u64, usize, u32, xma::Decoder)>,
+}
+
+static OVERLAPS: Mutex<OverlapStore> = Mutex::new(OverlapStore {
+    next_token: 1,
+    entries: VecDeque::new(),
+});
+
+fn load_overlap(context: Context, channels: usize, rate: u32) -> Option<xma::Decoder> {
+    let apu = context.get(8);
+    if apu == 0 {
+        return None;
+    }
+    let bytes = heap_bytes(apu, 16)?;
+    let magic = u64::from_le_bytes(bytes[..8].try_into().ok()?);
+    let token = u64::from_le_bytes(bytes[8..16].try_into().ok()?);
+    if magic != OVERLAP_MAGIC || token == 0 {
+        return None;
+    }
+    let store = lock(&OVERLAPS);
+    store
+        .entries
+        .iter()
+        .rev()
+        .find(|&&(t, ch, r, _)| t == token && ch == channels && r == rate)
+        .map(|(_, _, _, dec)| dec.clone())
+}
+
+fn save_overlap(context: Context, channels: usize, rate: u32, decoder: &xma::Decoder) {
+    let apu = context.get(8);
+    if apu == 0 {
+        return;
+    }
+    let Some(bytes) = heap_bytes(apu, 16) else {
+        return;
+    };
+    let existing = (u64::from_le_bytes(bytes[..8].try_into().unwrap()) == OVERLAP_MAGIC)
+        .then(|| u64::from_le_bytes(bytes[8..16].try_into().unwrap()))
+        .filter(|&t| t != 0);
+    let mut store = lock(&OVERLAPS);
+    if let Some(token) = existing
+        && let Some(entry) = store.entries.iter_mut().rev().find(|e| e.0 == token)
+    {
+        entry.1 = channels;
+        entry.2 = rate;
+        entry.3 = decoder.clone();
+        return;
+    }
+    let token = store.next_token;
+    store.next_token = store.next_token.wrapping_add(1).max(1);
+    if store.entries.len() >= MAX_OVERLAP_ENTRIES {
+        store.entries.pop_front();
+    }
+    store.entries.push_back((token, channels, rate, decoder.clone()));
+    bytes[..8].copy_from_slice(&OVERLAP_MAGIC.to_le_bytes());
+    bytes[8..16].copy_from_slice(&token.to_le_bytes());
 }
 
 /// What a voice did, for the debug log when it is disabled.
@@ -378,15 +444,19 @@ fn xma() -> RwLockReadGuard<'static, Xma> {
 struct Context(*mut u32);
 
 impl Context {
+    fn word_atomic(self, word: usize) -> &'static std::sync::atomic::AtomicU32 {
+        // SAFETY: each context word is a 4-byte-aligned `u32` in the 256-byte-aligned
+        // `HEAP` allocation (`AcpHalAllocateShapeContexts`), alive while `XMA` holds it,
+        // and accessed concurrently by the title's mixer thread and our XMA decoder.
+        unsafe { &*self.0.add(word).cast::<std::sync::atomic::AtomicU32>() }
+    }
+
     fn get(self, word: usize) -> u32 {
-        // SAFETY: inside the context array; the title reads and writes it
-        // concurrently, like the hardware's.
-        unsafe { self.0.add(word).read_volatile() }
+        self.word_atomic(word).load(std::sync::atomic::Ordering::Acquire)
     }
 
     fn set(self, word: usize, value: u32) {
-        // SAFETY: as above.
-        unsafe { self.0.add(word).write_volatile(value) }
+        self.word_atomic(word).store(value, std::sync::atomic::Ordering::Release);
     }
 
     fn field(self, word: usize, shift: u32, bits: u32) -> u32 {
@@ -394,8 +464,12 @@ impl Context {
     }
 
     fn set_field(self, word: usize, shift: u32, bits: u32, value: u32) {
+        use std::sync::atomic::Ordering::{AcqRel, Acquire};
         let mask = ((1u32 << bits) - 1) << shift;
-        self.set(word, (self.get(word) & !mask) | ((value << shift) & mask));
+        let bits_val = (value << shift) & mask;
+        let _ = self.word_atomic(word).fetch_update(AcqRel, Acquire, |old| {
+            Some((old & !mask) | bits_val)
+        });
     }
 
     fn channels(self) -> usize {
@@ -424,6 +498,7 @@ impl Xma {
         dump_input(index, context);
         *slot = Some(Voice {
             decoder: None,
+            pre_flush: None,
             pcm: VecDeque::new(),
             skip: context.field(1, 24, 3) as usize * xma::SUBFRAME_SAMPLES,
             ended: false,
@@ -439,6 +514,9 @@ impl Xma {
                 ended_ms: None,
             },
         });
+        if let Some(voice) = &mut *slot {
+            pump(context, voice);
+        }
         drop(slot);
         wake_decoder();
     }
@@ -487,6 +565,9 @@ impl Xma {
             t.taken += blocks as usize;
             t.takes += 1;
             t.partial_takes += u32::from(blocks < size);
+            if blocks > 0 {
+                pump(context, voice);
+            }
         }
         drop(slot);
         wake_decoder();
@@ -561,12 +642,15 @@ fn decode(context: Context, voice: &mut Voice) -> bool {
     let valid = context.field(0, 20, 2);
     if voice.ended {
         // The title can refill either input while the context stays enabled.
-        // Flush the previous tail once and leave the ring idle until a valid
-        // buffer is published. The decoder resets its overlap when flushed.
+        // Restore the pre-flush warm decoder if it did so seamless streaming
+        // continues without an MDCT overlap reset click.
         if valid == 0 {
             return false;
         }
         voice.ended = false;
+        if let Some(warm) = voice.pre_flush.take() {
+            voice.decoder = Some(warm);
+        }
         if context.field(2, 26, 5) == INPUT_INVALID {
             context.set_field(2, 26, 6, 0);
         }
@@ -577,6 +661,7 @@ fn decode(context: Context, voice: &mut Voice) -> bool {
         if valid & (1 << (1 - current)) == 0 {
             // Out of input: the overlap tail, then nothing.
             if let Some(decoder) = &mut voice.decoder {
+                voice.pre_flush = Some(decoder.clone());
                 let mut tail = Vec::new();
                 decoder.flush(&mut tail);
                 voice.pcm.extend(tail);
@@ -608,10 +693,11 @@ fn decode(context: Context, voice: &mut Voice) -> bool {
         context.set_field(0, 20 + current, 1, 0);
         return true;
     };
-    let decoder = voice.decoder.get_or_insert_with(|| {
-        const RATES: [u32; 4] = [24_000, 32_000, 44_100, 48_000];
-        xma::Decoder::new(channels, RATES[context.field(1, 27, 2) as usize])
-    });
+    const RATES: [u32; 4] = [24_000, 32_000, 44_100, 48_000];
+    let rate = RATES[context.field(1, 27, 2) as usize];
+    let decoder = voice
+        .decoder
+        .get_or_insert_with(|| load_overlap(context, channels, rate).unwrap_or_else(|| xma::Decoder::new(channels, rate)));
     let mut pcm = Vec::with_capacity(xma::FRAME_SAMPLES * channels);
     voice.trace.frames += 1;
     if let Err(e) = decoder.decode(&frame.data, frame.bits, &mut pcm) {
@@ -625,6 +711,8 @@ fn decode(context: Context, voice: &mut Voice) -> bool {
                 "XMA frame did not decode"
             );
         }
+    } else {
+        save_overlap(context, channels, rate, decoder);
     }
     let mut next = frame.next.unwrap_or(0);
     let loops = context.field(0, 12, 8);
@@ -682,24 +770,42 @@ fn dump_input(index: u32, context: Context) {
     let _ = std::fs::write(dir.join(format!("{n:02}-{index}.xma")), input.unwrap_or_default());
 }
 
-/// Elevates real-time audio decoder and mixer threads above GPU/submit workers
-/// (`THREAD_PRIORITY_ABOVE_NORMAL`) so a 2.7 ms XMA ring block or Opus/DSP
-/// quantum is never preempted during heavy CPU buffer refreshes.
+/// Elevates real-time audio decoder and mixer threads to MMCSS `"Pro Audio"`
+/// and `THREAD_PRIORITY_TIME_CRITICAL` so a 1.33 ms stereo XMA block or Opus/DSP
+/// WASAPI quantum is never preempted by GPU submit or refresh worker pools.
 #[cfg(windows)]
 pub(super) fn boost_audio_thread() {
     use std::cell::Cell;
     use windows_sys::Win32::System::Threading::{
-        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
+        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL,
     };
+    #[link(name = "avrt")]
+    unsafe extern "system" {
+        fn AvSetMmThreadCharacteristicsW(task_name: *const u16, task_index: *mut u32) -> *mut c_void;
+    }
     thread_local! {
         static BOOSTED: Cell<bool> = const { Cell::new(false) };
     }
     BOOSTED.with(|done| {
         if !done.get() {
             done.set(true);
-            // SAFETY: sets the calling audio thread's own scheduling priority.
+            const PRO_AUDIO: [u16; 10] = [
+                b'P' as u16,
+                b'r' as u16,
+                b'o' as u16,
+                b' ' as u16,
+                b'A' as u16,
+                b'u' as u16,
+                b'd' as u16,
+                b'i' as u16,
+                b'o' as u16,
+                0,
+            ];
+            let mut task_index = 0u32;
+            // SAFETY: registers the calling audio thread with MMCSS "Pro Audio" and sets time-critical priority.
             unsafe {
-                SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+                let _ = AvSetMmThreadCharacteristicsW(PRO_AUDIO.as_ptr(), &mut task_index);
+                SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
             }
         }
     });
@@ -709,7 +815,71 @@ pub(super) fn boost_audio_thread() {
 pub(super) fn boost_audio_thread() {}
 
 /// Starts the decoding thread on the first enabled voice, and has it fill
-/// rings now: a voice just enabled or read from.
+/// rings now: a voice just enabled or read from. Uses a Windows high-resolution
+/// waitable timer (0.5 ms) instead of `park_timeout`, which otherwise rounds up
+/// to the 15.625 ms system clock tick and underruns 1.33 ms stereo XMA blocks.
+#[cfg(windows)]
+fn wake_decoder() {
+    use windows_sys::Win32::System::Threading::{
+        CreateEventW, SetEvent, SetWaitableTimer, WaitForMultipleObjects,
+    };
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateWaitableTimerExW(
+            attrs: *const c_void,
+            name: *const u16,
+            flags: u32,
+            access: u32,
+        ) -> *mut c_void;
+    }
+    const CREATE_WAITABLE_TIMER_HIGH_RESOLUTION: u32 = 0x0000_0002;
+    const TIMER_ALL_ACCESS: u32 = 0x001F_0003;
+
+    static WAKE_EVENT: OnceLock<usize> = OnceLock::new();
+    let event = *WAKE_EVENT.get_or_init(|| {
+        // SAFETY: unnamed auto-reset event for waking the XMA decoder thread.
+        let ev = unsafe { CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()) };
+        let ev_addr = ev as usize;
+        let _ = std::thread::Builder::new()
+            .name("victory XMA decoder".into())
+            .spawn(move || {
+                boost_audio_thread();
+                // SAFETY: creates a private high-resolution waitable timer (Windows 10 1803+).
+                let timer = unsafe {
+                    CreateWaitableTimerExW(
+                        std::ptr::null(),
+                        std::ptr::null(),
+                        CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                        TIMER_ALL_ACCESS,
+                    )
+                };
+                let handles = [ev_addr as *mut c_void, timer];
+                loop {
+                    xma().pump();
+                    if !timer.is_null() && ev_addr != 0 {
+                        // -5_000 in 100 ns intervals = 0.5 ms relative timeout.
+                        let due: i64 = -5_000;
+                        // SAFETY: valid handles owned by this thread/process.
+                        unsafe {
+                            let _ = SetWaitableTimer(timer, &due, 0, None, std::ptr::null(), 0);
+                            let _ = WaitForMultipleObjects(2, handles.as_ptr(), 0, 2);
+                        }
+                    } else {
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                    }
+                }
+            });
+        ev_addr
+    });
+    if event != 0 {
+        // SAFETY: valid auto-reset event handle stored in `WAKE_EVENT`.
+        unsafe {
+            let _ = SetEvent(event as *mut c_void);
+        }
+    }
+}
+
+#[cfg(not(windows))]
 fn wake_decoder() {
     static DECODER: OnceLock<std::thread::Thread> = OnceLock::new();
     DECODER
@@ -717,11 +887,9 @@ fn wake_decoder() {
             std::thread::Builder::new()
                 .name("victory XMA decoder".into())
                 .spawn(|| {
-                    boost_audio_thread();
                     loop {
                         xma().pump();
-                        // A 256-byte output block lasts 2.7 ms at 48 kHz mono.
-                        std::thread::park_timeout(std::time::Duration::from_millis(2));
+                        std::thread::park_timeout(std::time::Duration::from_millis(1));
                     }
                 })
                 .map_or_else(|_| std::thread::current(), |h| h.thread().clone())
@@ -885,30 +1053,37 @@ extern "system" fn submit(
         *lock(&SEEN) |= 1 << command;
         tracing::info!(command, "first coprocessor command of this kind");
     }
-    let mut state = state(this);
     let word = |at: usize| -> Option<u32> {
         // SAFETY: the command's data starts with these u32 fields.
         (!data.is_null()).then(|| unsafe { data.cast::<u32>().add(at).read_unaligned() })
     };
-    match command {
-        REGISTER_MESSAGES => state.mask |= word(0).unwrap_or(0),
-        UNREGISTER_MESSAGES => state.mask &= !word(0).unwrap_or(0),
-        LOAD_FLOWGRAPH => {
-            let flowgraph = word(1).unwrap_or(0);
-            state.post(FLOWGRAPH_COMPLETED, &flowgraph.to_le_bytes());
+    // Run XMA voice commands under their per-voice locks without holding the
+    // global `Acp.state` mutex, so FMOD's mixer thread never blocks behind
+    // message-queue callers or other voices.
+    let handled_xma = xma_command(command, word);
+    if !handled_xma || id != 0 {
+        let mut state = state(this);
+        if !handled_xma {
+            match command {
+                REGISTER_MESSAGES => state.mask |= word(0).unwrap_or(0),
+                UNREGISTER_MESSAGES => state.mask &= !word(0).unwrap_or(0),
+                LOAD_FLOWGRAPH => {
+                    let flowgraph = word(1).unwrap_or(0);
+                    state.post(FLOWGRAPH_COMPLETED, &flowgraph.to_le_bytes());
+                }
+                // shortcut: context updates and the other SHAPE units' commands are
+                // acknowledged but not carried out; add them when a title sends
+                // them (each kind is logged once above).
+                _ => {}
+            }
         }
-        _ if xma_command(command, word) => {}
-        // shortcut: context updates and the other SHAPE units' commands are
-        // acknowledged but not carried out; add them when a title sends
-        // them (each kind is logged once above).
-        _ => {}
-    }
-    if id != 0 {
-        let mut done = [0u8; 16];
-        done[..4].copy_from_slice(&command.to_le_bytes());
-        done[4..12].copy_from_slice(&id.to_le_bytes());
-        done[12..].copy_from_slice(&state.frame().to_le_bytes());
-        state.post(COMMAND_COMPLETED, &done);
+        if id != 0 {
+            let mut done = [0u8; 16];
+            done[..4].copy_from_slice(&command.to_le_bytes());
+            done[4..12].copy_from_slice(&id.to_le_bytes());
+            done[12..].copy_from_slice(&state.frame().to_le_bytes());
+            state.post(COMMAND_COMPLETED, &done);
+        }
     }
     if notification != 0
         && let Some(word) = heap_unmap(notification)
@@ -1335,6 +1510,7 @@ mod tests {
         context.set(5, input_apu);
         let mut voice = Voice {
             decoder: None,
+            pre_flush: None,
             pcm: VecDeque::new(),
             skip: 0,
             ended: false,
