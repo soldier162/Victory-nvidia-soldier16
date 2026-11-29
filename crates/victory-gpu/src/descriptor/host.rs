@@ -23,17 +23,18 @@ fn raw_view_clamp() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_RAW_VIEW_CLAMP").is_none_or(|v| v != "0"))
 }
 
-/// Negative mip LOD bias recommended by NVIDIA's DLSS Programming Guide
-/// (`log2(render_width / output_width) - 0.5`) so dynamic scene samplers select
-/// native-output-equivalent texture mip levels instead of render-resolution mips.
+/// Negative mip LOD bias (`log2(render_width / output_width)`) so dynamic
+/// anisotropic surface samplers select native-output-equivalent texture mip
+/// levels instead of render-resolution mips without oversharpening or shifting
+/// non-anisotropic roughness/probe/post-process samplers.
 fn mip_bias_for_dlss_mode(mode: &str) -> f32 {
     match mode.trim().to_ascii_lowercase().as_str() {
         "dlaa" | "native" => 0.0,
-        "ultra_quality" | "ultraquality" | "ultra-quality" => -0.85,
-        "quality" => -1.08,
-        "balanced" => -1.29,
-        "performance" => -1.50,
-        "ultra_performance" | "ultraperformance" | "ultra-performance" => -2.08,
+        "ultra_quality" | "ultraquality" | "ultra-quality" => -0.38,
+        "quality" => -0.58,
+        "balanced" => -0.79,
+        "performance" => -1.00,
+        "ultra_performance" | "ultraperformance" | "ultra-performance" => -1.58,
         _ => 0.0,
     }
 }
@@ -59,18 +60,16 @@ fn dlss_mip_bias() -> f32 {
     })
 }
 
-/// Applies `bias` only to standard (non-comparison, non-min/max) mipmapped samplers
-/// that use linear mip filtering or anisotropic filtering, leaving point/UI/shadow
-/// samplers untouched.
+/// Applies `bias` strictly to standard anisotropic mipmapped material samplers
+/// (`D3D12_FILTER_ANISOTROPIC` = `0x55` with `MaxAnisotropy > 1`), leaving all
+/// point, bilinear, trilinear roughness/probe/Hi-Z pyramids, UI, and shadow
+/// comparison samplers untouched.
 fn apply_dlss_mip_bias(desc: &mut D3D12_SAMPLER_DESC, bias: f32) {
     if bias == 0.0 {
         return;
     }
-    let f = desc.Filter.0;
-    let standard_reduction = (f & 0x180) == 0;
     let uses_mips = desc.MaxLOD > desc.MinLOD;
-    let linear_mip_or_aniso = (f & 0x55) == 0x55 || (f & 0x1) != 0;
-    if standard_reduction && uses_mips && linear_mip_or_aniso {
+    if desc.Filter == D3D12_FILTER_ANISOTROPIC && desc.MaxAnisotropy > 1 && uses_mips {
         let cur = if desc.MipLODBias.is_nan() { 0.0 } else { desc.MipLODBias };
         desc.MipLODBias = (cur + bias).clamp(D3D12_MIP_LOD_BIAS_MIN, D3D12_MIP_LOD_BIAS_MAX);
     }
@@ -8412,12 +8411,12 @@ mod bake_flip_tests {
     }
 
     #[test]
-    fn dlss_mip_bias_applies_only_to_standard_mipmapped_linear_or_aniso_samplers() {
+    fn dlss_mip_bias_applies_only_to_standard_anisotropic_samplers() {
         assert_eq!(mip_bias_for_dlss_mode("dlaa"), 0.0);
-        assert_eq!(mip_bias_for_dlss_mode("quality"), -1.08);
-        assert_eq!(mip_bias_for_dlss_mode("Balanced"), -1.29);
-        assert_eq!(mip_bias_for_dlss_mode("performance"), -1.50);
-        assert_eq!(mip_bias_for_dlss_mode("ultraperformance"), -2.08);
+        assert_eq!(mip_bias_for_dlss_mode("quality"), -0.58);
+        assert_eq!(mip_bias_for_dlss_mode("Balanced"), -0.79);
+        assert_eq!(mip_bias_for_dlss_mode("performance"), -1.00);
+        assert_eq!(mip_bias_for_dlss_mode("ultraperformance"), -1.58);
 
         let base = D3D12_SAMPLER_DESC {
             Filter: D3D12_FILTER_ANISOTROPIC,
@@ -8432,33 +8431,28 @@ mod bake_flip_tests {
             MaxLOD: 13.0,
         };
 
-        // Anisotropic mipmapped sampler gets shifted.
+        // Anisotropic mipmapped material sampler gets shifted.
         let mut aniso = base;
-        apply_dlss_mip_bias(&mut aniso, -1.08);
-        assert!((aniso.MipLODBias - (-1.08)).abs() < 1e-5);
+        apply_dlss_mip_bias(&mut aniso, -0.58);
+        assert!((aniso.MipLODBias - (-0.58)).abs() < 1e-5);
 
-        // Trilinear mipmapped sampler gets shifted.
-        let mut trilinear = D3D12_SAMPLER_DESC {
-            Filter: D3D12_FILTER_MIN_MAG_MIP_LINEAR,
-            ..base
-        };
-        apply_dlss_mip_bias(&mut trilinear, -1.29);
-        assert!((trilinear.MipLODBias - (-1.29)).abs() < 1e-5);
-
-        // Point/bilinear sampler without linear mip (`0x14`) is left untouched.
-        let mut bilinear_point_mip = D3D12_SAMPLER_DESC {
-            Filter: D3D12_FILTER_MIN_MAG_LINEAR_MIP_POINT,
-            ..base
-        };
-        apply_dlss_mip_bias(&mut bilinear_point_mip, -1.29);
-        assert_eq!(bilinear_point_mip.MipLODBias, 0.0);
+        // Non-anisotropic trilinear (`0x15`) and point-mip-linear (`0x01`) samplers stay untouched.
+        for filter in [
+            D3D12_FILTER_MIN_MAG_MIP_LINEAR,
+            D3D12_FILTER_MIN_MAG_POINT_MIP_LINEAR,
+            D3D12_FILTER_MIN_MAG_LINEAR_MIP_POINT,
+        ] {
+            let mut non_aniso = D3D12_SAMPLER_DESC { Filter: filter, ..base };
+            apply_dlss_mip_bias(&mut non_aniso, -0.79);
+            assert_eq!(non_aniso.MipLODBias, 0.0);
+        }
 
         // Single-mip clamped sampler (`MaxLOD == MinLOD`) is left untouched.
         let mut no_mips = D3D12_SAMPLER_DESC {
             MaxLOD: 0.0,
             ..base
         };
-        apply_dlss_mip_bias(&mut no_mips, -1.29);
+        apply_dlss_mip_bias(&mut no_mips, -0.79);
         assert_eq!(no_mips.MipLODBias, 0.0);
 
         // Shadow comparison sampler is left untouched.
@@ -8467,7 +8461,7 @@ mod bake_flip_tests {
             ComparisonFunc: D3D12_COMPARISON_FUNC_LESS_EQUAL,
             ..base
         };
-        apply_dlss_mip_bias(&mut shadow_cmp, -1.29);
+        apply_dlss_mip_bias(&mut shadow_cmp, -0.79);
         assert_eq!(shadow_cmp.MipLODBias, 0.0);
     }
 }

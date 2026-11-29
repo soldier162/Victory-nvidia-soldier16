@@ -53,10 +53,9 @@ const FSR_FILES: [&str; 2] = ["amd_fidelityfx_loader_dx12.dll", "amd_fidelityfx_
 /// The settings the title is started with (`scripts\play-foxhound.ps1` has
 /// the same, with what each is for).
 const SETTINGS: &[(&str, &str)] = &[
-    // Submission and copy machinery
+    // Submission and copy machinery (aligned with scripts/play-foxhound.ps1)
     ("VICTORY_THIN", "1"),
-    ("VICTORY_JOIN_PARTS", "64"),
-    ("VICTORY_JOIN_LISTS", "320"),
+    ("VICTORY_JOIN_PARTS", "8"),
     ("VICTORY_RELAY", "2"),
     ("VICTORY_RELAY_COPY", "1"),
     ("VICTORY_WIDE_BACK", "1"),
@@ -66,18 +65,15 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_CARD_AWAKE", "1"),
     ("VICTORY_ALLOCATOR_TRIM", "1"),
     ("VICTORY_CARD_BUFFERS_MIN_KB", "64"),
-    ("VICTORY_CARD_UAV_MIN_KB", "64"),
-    ("VICTORY_CARD_BUFFERS_MB", "1664"),
-    ("VICTORY_WINDOWS_BAR_MB", "512"),
-    ("VICTORY_CARD_WINDOWS_MB", "256"),
+    ("VICTORY_CARD_UAV_MIN_KB", "1024"),
     ("VICTORY_INDIRECT_WINDOW", "1"),
     ("VICTORY_INDIRECT_BATCH", "2"),
     ("VICTORY_INDIRECT_MERGE", "1"),
     ("VICTORY_UPLOAD_AHEAD", "1"),
     ("VICTORY_SHOW_AFTER", "1"),
     ("VICTORY_MAP_THREADS", "1"),
-    // A frame's texture passes within 12 ms together; helpers woken at each submission's start
-    ("VICTORY_TEXSPK_PASS_MS", "12"),
+    // A frame's texture passes within 8 ms together; helpers woken at each submission's start
+    ("VICTORY_TEXSPK_PASS_MS", "8"),
     ("VICTORY_PASSES_HOT", "1"),
     // The layer's threads a frame waits for, above normal priority (foxhound: cutscene worst second 74.8 -> 63.8 ms)
     ("VICTORY_HELPER_PRIORITY", "1"),
@@ -86,7 +82,7 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_WC_NO_BACK_MIN_KB", "1024"),
     // The title's page-mapping copies kept without Windows views
     ("VICTORY_SOFT_VIEWS", "copies"),
-    // Textures
+    // Textures & DLSS 2nd-Gen Transformer Preset L
     ("VICTORY_DLSS_PRESET", "l"),
     ("VICTORY_TEXTURE_POOL", "1"),
     ("VICTORY_RIPE_BLOCKS", "0"),
@@ -108,7 +104,6 @@ const SETTINGS: &[(&str, &str)] = &[
     // Light without the title's ray tracing
     ("VICTORY_AMBIENT", "0.8"),
     ("VICTORY_AMBIENT_AIR", "1.5"),
-    ("VICTORY_AMBIENT_MOST", "2.5"),
     ("VICTORY_AMBIENT_SPECULAR", "1"),
     // Pixel programs keep the console's early depth test
     ("VICTORY_EARLY_DEPTH", "1"),
@@ -133,7 +128,7 @@ const KEPT: &[&str] = &[
 
 const FG_TYPES: [&str; 3] = ["auto", "dlss", "fsr"];
 
-const RESOLUTIONS: [&str; 4] = ["1440", "1080to1440", "4k", "3440"];
+const RESOLUTIONS: [&str; 3] = ["1440", "1080to1440", "4k"];
 const DLSS_MODES: [&str; 5] = ["off", "dlaa", "quality", "balanced", "performance"];
 
 #[derive(clap::Args, Clone, Debug)]
@@ -145,8 +140,7 @@ pub(crate) struct Play {
     #[arg(long)]
     series_s: bool,
     /// 1440: output and scene 2560x1440 (16:9); 1080to1440: scene 1920x1080
-    /// upscaled by the title; 4k: the stock 3840x2160 output; 3440: experimental
-    /// 3440x1440 output.
+    /// upscaled by the title; 4k: the stock 3840x2160 output.
     #[arg(long, default_value = "1440", value_parser = RESOLUTIONS)]
     res: String,
     /// DLSS in place of the title's upscaling (needs NVIDIA's files).
@@ -295,25 +289,12 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
     let mut set = |k: &str, v: &str| drop(s.insert(k.to_owned(), v.to_owned()));
     if !series_s {
         match res {
-            "3440" => set("VICTORY_NATIVE_3440_1440", "1"),
             "1440" => set("VICTORY_NATIVE_1440P", "1"),
             "1080to1440" => set("VICTORY_RENDER_1080P", "1"),
             _ => {}
         }
     }
-    let texture_room = if !series_s && res == "3440" {
-        if matches!(dlss, "dlaa" | "off") {
-            if framegen { "64" } else { "68" }
-        } else if framegen {
-            "68"
-        } else {
-            "72"
-        }
-    } else if framegen {
-        "70"
-    } else {
-        "74"
-    };
+    let texture_room = if framegen { "80" } else { "86" };
     let (mut dlss_on, mut framegen_x) = (false, None);
     if dlss != "off"
         && let Some(dir) = streamline
@@ -353,15 +334,6 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
     }
     let mut set = |k: &str, v: &str| drop(s.insert(k.to_owned(), v.to_owned()));
     set("VICTORY_FRAME_INTERVAL_US", &(1_000_000.0 / f64::from(fps)).round().to_string());
-    if fps >= 1000 {
-        set("VICTORY_FRAME_INTERVAL_MS", "0");
-        set("VICTORY_TITLE_FPS", "120");
-    } else if fps != 30 {
-        set("VICTORY_FRAME_INTERVAL_MS", &format!("{:.3}", 1000.0 / f64::from(fps)));
-        if fps > 120 {
-            set("VICTORY_TITLE_FPS", "120");
-        }
-    }
     for (k, v) in menu.iter().filter(|(k, _)| !k.starts_with("VICTORY_MENU_")) {
         if v.is_empty() {
             // `VICTORY_MENU_FRAMEGEN` controls FG in the menu; never let a stale empty
@@ -376,16 +348,6 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
             s.remove(k);
         } else {
             s.insert(k.clone(), v.clone());
-        }
-    }
-    // Frame generation takes 1.5 to 2 GB of VRAM: scale the FG-off card buffer and ReBAR
-    // window budgets down when active unless overridden via `--set` (or customized).
-    if dlss_on && framegen {
-        if matches!(s.get("VICTORY_CARD_BUFFERS_MB").map(String::as_str), Some("1280" | "1536" | "1664")) {
-            s.insert("VICTORY_CARD_BUFFERS_MB".to_owned(), "1024".to_owned());
-        }
-        if matches!(s.get("VICTORY_WINDOWS_BAR_MB").map(String::as_str), Some("512" | "640")) {
-            s.insert("VICTORY_WINDOWS_BAR_MB".to_owned(), "384".to_owned());
         }
     }
     for (k, v) in o.more.iter().filter_map(|m| m.split_once('=')) {
@@ -1061,19 +1023,12 @@ mod tests {
         assert_eq!((get("VICTORY_DLSS"), get("VICTORY_DLSS_MODE")), (Some("1"), Some("quality")));
         assert_eq!(get("VICTORY_STREAMLINE_DIR"), Some(r"C:\nvidia"));
         assert_eq!((get("VICTORY_FRAMEGEN"), get("VICTORY_FRAMEGEN_X")), (Some("1"), Some("0")));
-        assert_eq!(get("VICTORY_TEXTURE_ROOM_PERCENT"), Some("74"));
+        assert_eq!(get("VICTORY_TEXTURE_ROOM_PERCENT"), Some("86"));
         assert_eq!(get("VICTORY_FRAME_INTERVAL_US"), Some("1000"));
-        assert_eq!(get("VICTORY_FRAME_INTERVAL_MS"), Some("0"));
-        assert_eq!(get("VICTORY_TITLE_FPS"), Some("120"));
+        assert_eq!(get("VICTORY_FRAME_INTERVAL_MS"), None);
         assert_eq!((get("VICTORY_MENU_DLSS"), get("VICTORY_MENU_FRAMEGEN")), (Some("quality"), Some("0")));
         assert_eq!(get("VICTORY_MENU_RES"), Some("1440"));
         assert_eq!((get("VICTORY_MENU_CONSOLE"), get("VICTORY_MENU_FPS")), (Some("series-x"), Some("1000")));
-
-        let mut uw = options();
-        (uw.res, uw.dlss) = ("3440".to_owned(), "dlaa".to_owned());
-        let (suw, _) = settings(&uw, &[], Some(dir));
-        assert_eq!(suw.get("VICTORY_NATIVE_3440_1440").map(String::as_str), Some("1"));
-        assert_eq!(suw.get("VICTORY_TEXTURE_ROOM_PERCENT").map(String::as_str), Some("68"));
     }
 
     #[test]
@@ -1117,10 +1072,14 @@ mod tests {
         // the Series S profile has no picture size of its own
         assert_eq!(get("VICTORY_NATIVE_1440P"), None);
         assert_eq!((get("VICTORY_DLSS_MODE"), get("VICTORY_FRAMEGEN_X")), (Some("performance"), Some("6")));
-        assert_eq!(get("VICTORY_TEXTURE_ROOM_PERCENT"), Some("70"));
-        assert_eq!((get("VICTORY_CARD_BUFFERS_MB"), get("VICTORY_WINDOWS_BAR_MB")), (Some("1024"), Some("384")));
+        assert_eq!(get("VICTORY_TEXTURE_ROOM_PERCENT"), Some("80"));
         assert_eq!(get("VICTORY_FRAME_INTERVAL_US"), Some("16667"));
-        assert_eq!(get("VICTORY_FRAME_INTERVAL_MS"), Some("16.667"));
+        assert_eq!(get("VICTORY_FRAME_INTERVAL_MS"), None);
+        // Stale `VICTORY_MENU_RES=3440` falls back cleanly to 2560x1440 (`1440`).
+        let stale_uw = parse_menu("VICTORY_MENU_RES=3440\r\n");
+        let (s_uw, _) = settings(&options(), &stale_uw, Some(Path::new("x")));
+        assert_eq!(s_uw.get("VICTORY_MENU_RES").map(String::as_str), Some("1440"));
+        assert_eq!(s_uw.get("VICTORY_NATIVE_1440P").map(String::as_str), Some("1"));
         // a switch with a value is set, an empty one unset; the menu's own choices are not switches
         assert_eq!((get("VICTORY_AMBIENT"), get("VICTORY_EARLY_DEPTH")), (Some("0.5"), None));
         assert_eq!(get("VICTORY_BVH_BUILDER"), None);

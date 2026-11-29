@@ -772,8 +772,9 @@ impl SentRuns {
 }
 
 /// Coalesces sorted, non-overlapping `(from, to)` dirty ranges separated by up
-/// to `MAX_GAP` bytes inside the same already-copied 64 KiB page for a card
-/// copy that has never been written by GPU shaders.
+/// to `MAX_GAP` bytes inside the same already-copied 64 KiB page when
+/// explicitly opted in (`VICTORY_CARD_COALESCE_GAP=1`) on a card copy that has
+/// neither declared nor undeclared (`changes_only`) GPU shader stores.
 fn coalesce_readonly_gaps(
     start: usize,
     mut ranges: Vec<(usize, usize)>,
@@ -807,6 +808,11 @@ fn coalesce_readonly_gaps(
     ranges
 }
 
+fn card_coalesce_gap() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_CARD_COALESCE_GAP").is_some_and(|v| v == "1"))
+}
+
 /// The copies in the card's memory whose CPU side changed since they were
 /// last asked: each with the changed offsets, in order and joined where
 /// they touch. The ranges are taken: the caller copies them to the card's
@@ -824,11 +830,14 @@ pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)
     touched.sort_unstable_by_key(|weak| weak.as_ptr() as usize);
     touched.dedup_by(|a, b| a.ptr_eq(b));
     let fetched = RELAY_FETCHED.load(Ordering::Acquire);
+    let coalesce = card_coalesce_gap();
     for weak in touched {
         let Some(shadow) = weak.upgrade() else {
             continue;
         };
-        let readonly = !shadow.written.load(Ordering::Acquire)
+        let readonly = coalesce
+            && !shadow.changes_only.load(Ordering::Acquire)
+            && !shadow.written.load(Ordering::Acquire)
             && shadow.pending_count.load(Ordering::Acquire) == 0;
         let ranges = shadow
             .card
@@ -2877,16 +2886,16 @@ fn word_runs_gap_into(at: usize, title: &[u8], held: &[u8], gap_dwords: usize, r
     dword_runs_into(at, title, held, gap_dwords * 4, runs);
 }
 
-/// Unchanged gap (in dwords) bridged in [`Shadow::take`] when no GPU shader
-/// writes exist on the shadow (`VICTORY_TAKE_GAP_DWORDS`, default `4` = 16 bytes
-/// outside unit tests so adjacent matrix fields copy as one span).
+/// Unchanged gap (in dwords) bridged in [`Shadow::take`] when explicitly opted
+/// in (`VICTORY_TAKE_GAP_DWORDS`, default `0` so undeclared GPU shader stores
+/// between CPU-written dwords stay untouched on the card).
 fn take_gap_dwords() -> usize {
     static GAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *GAP.get_or_init(|| {
         std::env::var("VICTORY_TAKE_GAP_DWORDS")
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok())
-            .unwrap_or(if cfg!(test) { 0 } else { 4 })
+            .unwrap_or(0)
     })
 }
 
