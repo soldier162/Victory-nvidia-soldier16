@@ -67,7 +67,7 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_ALLOCATOR_TRIM", "1"),
     ("VICTORY_CARD_BUFFERS_MIN_KB", "64"),
     ("VICTORY_CARD_UAV_MIN_KB", "64"),
-    ("VICTORY_CARD_BUFFERS_MB", "1280"),
+    ("VICTORY_CARD_BUFFERS_MB", "1664"),
     ("VICTORY_WINDOWS_BAR_MB", "512"),
     ("VICTORY_CARD_WINDOWS_MB", "256"),
     ("VICTORY_INDIRECT_WINDOW", "1"),
@@ -133,7 +133,7 @@ const KEPT: &[&str] = &[
 
 const FG_TYPES: [&str; 3] = ["auto", "dlss", "fsr"];
 
-const RESOLUTIONS: [&str; 4] = ["3440", "1440", "1080to1440", "4k"];
+const RESOLUTIONS: [&str; 4] = ["1440", "1080to1440", "4k", "3440"];
 const DLSS_MODES: [&str; 5] = ["off", "dlaa", "quality", "balanced", "performance"];
 
 #[derive(clap::Args, Clone, Debug)]
@@ -144,13 +144,13 @@ pub(crate) struct Play {
     /// The Series S profile (1280x720 inside: faster, softer).
     #[arg(long)]
     series_s: bool,
-    /// 3440: native 3440x1440 (21:9 ultrawide); 1440: output and scene
-    /// 2560x1440; 1080to1440: scene 1920x1080 upscaled by the title; 4k: the
-    /// stock 3840x2160 output.
-    #[arg(long, default_value = "3440", value_parser = RESOLUTIONS)]
+    /// 1440: output and scene 2560x1440 (16:9); 1080to1440: scene 1920x1080
+    /// upscaled by the title; 4k: the stock 3840x2160 output; 3440: experimental
+    /// 3440x1440 output.
+    #[arg(long, default_value = "1440", value_parser = RESOLUTIONS)]
     res: String,
     /// DLSS in place of the title's upscaling (needs NVIDIA's files).
-    #[arg(long, default_value = "dlaa", value_parser = DLSS_MODES)]
+    #[arg(long, default_value = "quality", value_parser = DLSS_MODES)]
     dlss: String,
     /// DLSS frame generation on from the start: frames shown for each one
     /// rendered, 2 to 6. Without it, it is ready and the F1 menu switches it.
@@ -303,16 +303,16 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
     }
     let texture_room = if !series_s && res == "3440" {
         if matches!(dlss, "dlaa" | "off") {
-            if framegen { "66" } else { "70" }
+            if framegen { "64" } else { "68" }
         } else if framegen {
-            "71"
+            "68"
         } else {
-            "75"
+            "72"
         }
     } else if framegen {
-        "74"
+        "70"
     } else {
-        "78"
+        "74"
     };
     let (mut dlss_on, mut framegen_x) = (false, None);
     if dlss != "off"
@@ -355,8 +355,12 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
     set("VICTORY_FRAME_INTERVAL_US", &(1_000_000.0 / f64::from(fps)).round().to_string());
     if fps >= 1000 {
         set("VICTORY_FRAME_INTERVAL_MS", "0");
+        set("VICTORY_TITLE_FPS", "120");
     } else if fps != 30 {
         set("VICTORY_FRAME_INTERVAL_MS", &format!("{:.3}", 1000.0 / f64::from(fps)));
+        if fps > 120 {
+            set("VICTORY_TITLE_FPS", "120");
+        }
     }
     for (k, v) in menu.iter().filter(|(k, _)| !k.starts_with("VICTORY_MENU_")) {
         if v.is_empty() {
@@ -377,7 +381,7 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
     // Frame generation takes 1.5 to 2 GB of VRAM: scale the FG-off card buffer and ReBAR
     // window budgets down when active unless overridden via `--set` (or customized).
     if dlss_on && framegen {
-        if matches!(s.get("VICTORY_CARD_BUFFERS_MB").map(String::as_str), Some("1280" | "1536")) {
+        if matches!(s.get("VICTORY_CARD_BUFFERS_MB").map(String::as_str), Some("1280" | "1536" | "1664")) {
             s.insert("VICTORY_CARD_BUFFERS_MB".to_owned(), "1024".to_owned());
         }
         if matches!(s.get("VICTORY_WINDOWS_BAR_MB").map(String::as_str), Some("512" | "640")) {
@@ -987,8 +991,8 @@ mod tests {
         Play {
             exe: None,
             series_s: false,
-            res: "3440".to_owned(),
-            dlss: "dlaa".to_owned(),
+            res: "1440".to_owned(),
+            dlss: "quality".to_owned(),
             framegen: None,
             no_framegen_ready: false,
             fg_type: "auto".to_owned(),
@@ -1015,7 +1019,7 @@ mod tests {
         let args = restart_args(&o, exe);
         assert_eq!(
             args,
-            r"play 'C:\Games\GTA VI''s\game_scarlett_master.exe' --series-s --res '3440' --dlss 'performance' --framegen 2 --fg-type 'dlss' --fps 1000 --set 'VICTORY_MFG_UNLOCKER=1' --set 'VICTORY_X=a b'"
+            r"play 'C:\Games\GTA VI''s\game_scarlett_master.exe' --series-s --res '1440' --dlss 'performance' --framegen 2 --fg-type 'dlss' --fps 1000 --set 'VICTORY_MFG_UNLOCKER=1' --set 'VICTORY_X=a b'"
         );
         // Read back as PowerShell reads it: the same options again, and no preload.
         let mut words: Vec<String> = Vec::new();
@@ -1039,7 +1043,7 @@ mod tests {
         let plain = Line::try_parse_from(["x"]).unwrap().play;
         assert_eq!(
             restart_args(&plain, exe),
-            r"play 'C:\Games\GTA VI''s\game_scarlett_master.exe' --res '3440' --dlss 'dlaa' --fg-type 'auto' --fps 1000"
+            r"play 'C:\Games\GTA VI''s\game_scarlett_master.exe' --res '1440' --dlss 'quality' --fg-type 'auto' --fps 1000"
         );
     }
 
@@ -1052,24 +1056,24 @@ mod tests {
             assert_eq!(s.get(*k).map(String::as_str), Some(*v), "{k}");
         }
         let get = |k: &str| s.get(k).map(String::as_str);
-        assert_eq!(get("VICTORY_NATIVE_3440_1440"), Some("1"));
-        assert_eq!(get("VICTORY_NATIVE_1440P"), None);
-        assert_eq!((get("VICTORY_DLSS"), get("VICTORY_DLSS_MODE")), (Some("1"), Some("dlaa")));
+        assert_eq!(get("VICTORY_NATIVE_1440P"), Some("1"));
+        assert_eq!(get("VICTORY_NATIVE_3440_1440"), None);
+        assert_eq!((get("VICTORY_DLSS"), get("VICTORY_DLSS_MODE")), (Some("1"), Some("quality")));
         assert_eq!(get("VICTORY_STREAMLINE_DIR"), Some(r"C:\nvidia"));
-        // frame generation ready, off, with memory held back for 3440x1440 native targets + Streamline proxy
         assert_eq!((get("VICTORY_FRAMEGEN"), get("VICTORY_FRAMEGEN_X")), (Some("1"), Some("0")));
-        assert_eq!(get("VICTORY_TEXTURE_ROOM_PERCENT"), Some("70"));
+        assert_eq!(get("VICTORY_TEXTURE_ROOM_PERCENT"), Some("74"));
         assert_eq!(get("VICTORY_FRAME_INTERVAL_US"), Some("1000"));
         assert_eq!(get("VICTORY_FRAME_INTERVAL_MS"), Some("0"));
-        assert_eq!((get("VICTORY_MENU_DLSS"), get("VICTORY_MENU_FRAMEGEN")), (Some("dlaa"), Some("0")));
-        assert_eq!(get("VICTORY_MENU_RES"), Some("3440"));
+        assert_eq!(get("VICTORY_TITLE_FPS"), Some("120"));
+        assert_eq!((get("VICTORY_MENU_DLSS"), get("VICTORY_MENU_FRAMEGEN")), (Some("quality"), Some("0")));
+        assert_eq!(get("VICTORY_MENU_RES"), Some("1440"));
         assert_eq!((get("VICTORY_MENU_CONSOLE"), get("VICTORY_MENU_FPS")), (Some("series-x"), Some("1000")));
 
-        let mut q1440 = options();
-        (q1440.res, q1440.dlss) = ("1440".to_owned(), "quality".to_owned());
-        let (s1440, _) = settings(&q1440, &[], Some(dir));
-        assert_eq!(s1440.get("VICTORY_NATIVE_1440P").map(String::as_str), Some("1"));
-        assert_eq!(s1440.get("VICTORY_TEXTURE_ROOM_PERCENT").map(String::as_str), Some("78"));
+        let mut uw = options();
+        (uw.res, uw.dlss) = ("3440".to_owned(), "dlaa".to_owned());
+        let (suw, _) = settings(&uw, &[], Some(dir));
+        assert_eq!(suw.get("VICTORY_NATIVE_3440_1440").map(String::as_str), Some("1"));
+        assert_eq!(suw.get("VICTORY_TEXTURE_ROOM_PERCENT").map(String::as_str), Some("68"));
     }
 
     #[test]
@@ -1113,7 +1117,7 @@ mod tests {
         // the Series S profile has no picture size of its own
         assert_eq!(get("VICTORY_NATIVE_1440P"), None);
         assert_eq!((get("VICTORY_DLSS_MODE"), get("VICTORY_FRAMEGEN_X")), (Some("performance"), Some("6")));
-        assert_eq!(get("VICTORY_TEXTURE_ROOM_PERCENT"), Some("74"));
+        assert_eq!(get("VICTORY_TEXTURE_ROOM_PERCENT"), Some("70"));
         assert_eq!((get("VICTORY_CARD_BUFFERS_MB"), get("VICTORY_WINDOWS_BAR_MB")), (Some("1024"), Some("384")));
         assert_eq!(get("VICTORY_FRAME_INTERVAL_US"), Some("16667"));
         assert_eq!(get("VICTORY_FRAME_INTERVAL_MS"), Some("16.667"));

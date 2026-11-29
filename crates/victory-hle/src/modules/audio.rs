@@ -682,6 +682,32 @@ fn dump_input(index: u32, context: Context) {
     let _ = std::fs::write(dir.join(format!("{n:02}-{index}.xma")), input.unwrap_or_default());
 }
 
+/// Elevates real-time audio decoder and mixer threads above GPU/submit workers
+/// (`THREAD_PRIORITY_ABOVE_NORMAL`) so a 2.7 ms XMA ring block or Opus/DSP
+/// quantum is never preempted during heavy CPU buffer refreshes.
+#[cfg(windows)]
+pub(super) fn boost_audio_thread() {
+    use std::cell::Cell;
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
+    };
+    thread_local! {
+        static BOOSTED: Cell<bool> = const { Cell::new(false) };
+    }
+    BOOSTED.with(|done| {
+        if !done.get() {
+            done.set(true);
+            // SAFETY: sets the calling audio thread's own scheduling priority.
+            unsafe {
+                SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+            }
+        }
+    });
+}
+
+#[cfg(not(windows))]
+pub(super) fn boost_audio_thread() {}
+
 /// Starts the decoding thread on the first enabled voice, and has it fill
 /// rings now: a voice just enabled or read from.
 fn wake_decoder() {
@@ -691,6 +717,7 @@ fn wake_decoder() {
             std::thread::Builder::new()
                 .name("victory XMA decoder".into())
                 .spawn(|| {
+                    boost_audio_thread();
                     loop {
                         xma().pump();
                         // A 256-byte output block lasts 2.7 ms at 48 kHz mono.
@@ -852,6 +879,7 @@ extern "system" fn submit(
     data: *const c_void,
     notification: u32,
 ) -> HRESULT {
+    boost_audio_thread();
     static SEEN: Mutex<u64> = Mutex::new(0);
     if command < 64 && *lock(&SEEN) & 1 << command == 0 {
         *lock(&SEEN) |= 1 << command;
