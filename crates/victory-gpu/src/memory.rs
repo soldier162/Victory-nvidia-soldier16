@@ -454,7 +454,7 @@ impl Memory {
                 );
             }
         };
-        if arenas > 0 && crate::residency::critical_commit() {
+        if arenas > 0 && crate::residency::low_os_commit() {
             failed(2);
             return false;
         }
@@ -917,6 +917,19 @@ pub(crate) fn asked_sizes<'a>(lists: impl Iterator<Item = &'a HostList>) -> bool
     asked
 }
 
+/// Lands all packed/outside-buffer addresses recorded by a command list right
+/// before the submission asks the write watch and refreshes its copies.
+pub(crate) fn land_all(addresses: &[u64]) {
+    if addresses.is_empty() {
+        return;
+    }
+    if let Some(m) = MEMORY.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        for &at in addresses {
+            m.land(at);
+        }
+    }
+}
+
 /// [`fill`] of a page stores by address do not reach.
 fn close(entry: *mut u32, n: usize, offset: u64) {
     fill(entry, n | MEMORY_READ_ONLY as usize, offset);
@@ -1055,12 +1068,7 @@ pub(crate) fn ready(
                 }
                 m.bring(at / PAGE, (at + len - 1) / PAGE + 1);
             }
-            list.defer_host(move || {
-                if let Some(m) = MEMORY.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-                    m.land(at);
-                }
-            });
-            m.bring_up(list);
+            list.defer_memory_land(at);
         }
         if builds && written.contains(&at) && list.first_use(usize::MAX - (4 << 33) - (at >> 2 & 0x7FFF_FFFF) as usize) {
             if let Some((start, len)) = crate::shadow::in_buffer(at, 1)

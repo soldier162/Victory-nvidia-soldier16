@@ -2857,6 +2857,9 @@ struct Deferred {
     /// indirect arguments; 0 if none. It stays readable until the next
     /// clamp into it ([`HostList::indirect_state`]).
     indirect_readable: usize,
+    /// Packed/outside-buffer BVH addresses to land into `crate::memory` arenas
+    /// once right before the submission refreshes its copies.
+    memory_lands: Vec<u64>,
 }
 
 impl Deferred {
@@ -6648,6 +6651,12 @@ impl Host {
         // wait for the card and the copy-back have their own places on the
         // frame line (run 92 showed them twice, "preparing" 250 ms for 135).
         let mut settled = std::time::Duration::ZERO;
+        for list in runs {
+            let lands = list.take_memory_lands();
+            if !lands.is_empty() {
+                crate::memory::land_all(&lands);
+            }
+        }
         // One write-watch asking for everything the submission refreshes
         // (`VICTORY_ASK_ONCE`): per copy, the span of its refreshed ranges.
         if crate::watch::once() {
@@ -7577,8 +7586,10 @@ impl HostList {
                     texture_backs,
                     budget_zeroed,
                     indirect_readable,
+                    memory_lands,
                 } = &mut *d;
                 copies.clear();
+                memory_lands.clear();
                 *summary_valid = false;
                 *summary_len = 0;
                 non_refresh_indices.clear();
@@ -8751,6 +8762,22 @@ impl HostList {
     /// As [`HostList::defer`], for work that writes only host memory.
     pub(crate) fn defer_host(&self, work: impl Fn() + Send + 'static) {
         self.deferred().copies.push(Step::Host(Box::new(work), (0, 0)));
+    }
+
+    /// Queues a raw title address `at` to be landed into `crate::memory` arenas
+    /// in a single batch right before this list's submission refreshes its copies.
+    pub(crate) fn defer_memory_land(&self, at: u64) {
+        self.deferred().memory_lands.push(at);
+    }
+
+    /// Takes any raw title addresses queued via [`HostList::defer_memory_land`].
+    pub(crate) fn take_memory_lands(&self) -> Vec<u64> {
+        let mut d = self.deferred();
+        if d.memory_lands.is_empty() {
+            Vec::new()
+        } else {
+            std::mem::take(&mut d.memory_lands)
+        }
     }
 
     /// As [`HostList::defer_host`], for work that reads `len` bytes of title

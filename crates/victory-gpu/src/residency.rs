@@ -146,6 +146,13 @@ pub(crate) fn critical_commit() -> bool {
     now < RETRY_UPLOAD_AT.load(Ordering::Relaxed) || sample_commit(now) < 1536 * MIB
 }
 
+/// True when OS pagefile/commit headroom itself is critically low (< 1.5 GiB),
+/// ignoring transient VRAM `DEFAULT`-heap failures so `crate::memory` arenas
+/// can still fall back to host memory when local VRAM is full.
+pub(crate) fn low_os_commit() -> bool {
+    sample_commit(crate::host::coarse_ms()) < 1536 * MIB
+}
+
 /// A soft per-frame admission limit. A single texture can cross it. The
 /// queue retains unserved slots so they can be retried on later frames.
 pub(crate) fn prefetch_limit(bytes: u64, pressure: bool, critical: bool, limited: bool, staging: u64) -> u64 {
