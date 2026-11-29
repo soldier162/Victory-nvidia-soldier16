@@ -22,7 +22,7 @@
 use super::*;
 use crate::shadow::Shadow;
 
-pub(super) fn own() -> bool {
+pub(crate) fn own() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_SEND_OWN").is_none_or(|v| v != "0"))
 }
@@ -32,7 +32,7 @@ const SHORT: usize = 256;
 
 /// Whether a run of `len` bytes at offset `at` of a copy goes as pairs.
 fn short(at: usize, len: usize) -> bool {
-    len <= SHORT && at % 4 == 0 && len % 4 == 0
+    len <= SHORT && at.is_multiple_of(4) && len.is_multiple_of(4)
 }
 
 /// Whether a run of `len` bytes at offset `at` of a copy in the card's memory
@@ -74,35 +74,80 @@ void main(uint3 id : SV_DispatchThreadID) {
 }
 "#;
 
-struct Pass {
-    root: ID3D12RootSignature,
-    pso: ID3D12PipelineState,
+pub(super) struct Pass {
+    pub(super) root: ID3D12RootSignature,
+    pub(super) pso: ID3D12PipelineState,
 }
 
-fn pass(host: &Host) -> Option<&'static Pass> {
-    static PASS: OnceLock<Option<Pass>> = OnceLock::new();
-    PASS.get_or_init(|| {
-        let code = compile(SCATTER, windows::core::s!("main"), windows::core::s!("cs_5_1")).ok()?;
-        // SAFETY: the code lives through the calls; the root signature is
-        // inside it.
-        unsafe {
-            let root: ID3D12RootSignature = host.device.CreateRootSignature(0, &code).ok()?;
-            let pso: ID3D12PipelineState = host
-                .device
-                .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
-                    pRootSignature: std::mem::transmute_copy(&root),
-                    CS: D3D12_SHADER_BYTECODE {
-                        pShaderBytecode: code.as_ptr().cast(),
-                        BytecodeLength: code.len(),
-                    },
-                    ..Default::default()
-                })
-                .ok()?;
-            name(&pso, || "victory: changed words sent to the card".into());
-            Some(Pass { root, pso })
-        }
+/// Whether the submitting thread leaves the pass to a thread of its own
+/// (`VICTORY_SEND_PASS_AWAY=1`, or `VICTORY_SEND_PASS_ASIDE=1`, which asks
+/// for the same; off by default): until it is made, the changed words go up
+/// as copies, as with `VICTORY_SEND_OWN=0`.
+///
+/// Made by the submitting thread at its first use, the create can wait in
+/// the driver for its shader cache while pipeline workers compile, longer
+/// than 30 s in a run with an empty cache. The title's present waits on
+/// the submitting thread (`Lane::wait_presents`), so its watchdog ends the
+/// run.
+fn away() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        ["VICTORY_SEND_PASS_AWAY", "VICTORY_SEND_PASS_ASIDE"].iter().any(|name| std::env::var_os(name).is_some_and(|v| v == "1"))
     })
-    .as_ref()
+}
+
+pub(super) fn pass(host: &Host) -> Option<&'static Pass> {
+    static PASS: OnceLock<Option<Pass>> = OnceLock::new();
+    if !away() {
+        return PASS.get_or_init(|| make_pass(&host.device)).as_ref();
+    }
+    if let Some(made) = PASS.get() {
+        return made.as_ref();
+    }
+    static ASKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !ASKED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        let device = host.device.clone();
+        let began = std::time::Instant::now();
+        let spawned = std::thread::Builder::new()
+            .name("victory-send-pass".into())
+            .spawn(move || {
+                PASS.get_or_init(|| make_pass(&device));
+                tracing::info!(
+                    ms = began.elapsed().as_millis() as u64,
+                    "the pass for changed words is made (VICTORY_SEND_PASS_AWAY)"
+                );
+            });
+        if spawned.is_err() {
+            return PASS.get_or_init(|| make_pass(&host.device)).as_ref();
+        }
+    }
+    None
+}
+
+fn make_pass(device: &ID3D12Device) -> Option<Pass> {
+    let code = compile(
+        SCATTER,
+        windows::core::s!("main"),
+        windows::core::s!("cs_5_1"),
+    )
+    .ok()?;
+    // SAFETY: the code lives through the calls; the root signature is
+    // inside it.
+    unsafe {
+        let root: ID3D12RootSignature = device.CreateRootSignature(0, &code).ok()?;
+        let pso: ID3D12PipelineState = device
+            .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::transmute_copy(&root),
+                CS: D3D12_SHADER_BYTECODE {
+                    pShaderBytecode: code.as_ptr().cast(),
+                    BytecodeLength: code.len(),
+                },
+                ..Default::default()
+            })
+            .ok()?;
+        name(&pso, || "victory: changed words sent to the card".into());
+        Some(Pass { root, pso })
+    }
 }
 
 /// Memory a submission's sends come from, mapped.
@@ -110,8 +155,6 @@ pub(super) struct Memory {
     buffer: ID3D12Resource,
     data: usize,
     size: u64,
-    /// Backed by `D3D12_HEAP_TYPE_UPLOAD` write-combined memory (`!on_card()`).
-    wc_upload: bool,
 }
 
 // SAFETY: a D3D12 object (free-threaded) and its mapping, with one owner.
@@ -120,14 +163,27 @@ unsafe impl Send for Memory {}
 /// What submissions that have run gave back.
 static SPARE: Mutex<Vec<Memory>> = Mutex::new(Vec::new());
 
-/// At most this much is kept (of the card's memory, with [`on_card`]).
+/// At most this much is kept (of the card's memory, with [`on_card`]); a
+/// fraction of it on a small host: these sit in L0, and with under 24 GiB of
+/// RAM the L0 caches of ours add up past the 8 GiB Windows gives the card
+/// (issue #1520).
 fn kept() -> u64 {
-    if on_card() {
-        256 << 20
-    } else if crate::residency::limited_host_ram() {
-        128 << 20
-    } else {
-        256 << 20
+    match (on_card(), crate::residency::small_host_ram()) {
+        (true, true) => 64 << 20,
+        (true, false) => 256 << 20,
+        (false, true) => 128 << 20,
+        (false, false) => 768 << 20,
+    }
+}
+
+/// Under host memory pressure the spares go down to a hot floor, all gone
+/// when commit is critical (as the copy sources' spares are, `spare_trim_to`
+/// in `host.rs`). The sweep calls this with the others.
+pub(super) fn trim() {
+    let floor = if crate::residency::critical_commit() { 0 } else { 16 << 20 };
+    let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+    while spare.iter().map(|m| m.size).sum::<u64>() > floor && !spare.is_empty() {
+        spare.remove(0);
     }
 }
 
@@ -136,11 +192,26 @@ fn kept() -> u64 {
 /// nothing overlaps, then cross no bus. In a captured frame they took 5.4 ms of
 /// the card's 30 (342 copies), and take 0.4 this way; but filling it takes the
 /// submitting thread 8-9 ms a frame instead of 3 (73-93 MB, run card-3 against
-/// card-1), so it is a loss while the card waits for that thread: off by
-/// default.
+/// card-1), so it is a loss while the card waits for that thread. Unset, it
+/// is on where the shared GPU budget is small
+/// (`crate::residency::shared_is_small`: there the send buffers' shared memory
+/// is what runs out) and off otherwise.
 fn on_card() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_SEND_BAR").is_some_and(|v| v == "1"))
+    // Unset: on when the shared budget is small.
+    *ON.get_or_init(|| match std::env::var_os("VICTORY_SEND_BAR") {
+        Some(v) => v == "1",
+        None => crate::residency::shared_is_small(),
+    })
+}
+
+/// Whether submission send buffers use CPU write-back (`L0`) memory instead of
+/// write-combined upload memory (`VICTORY_SEND_WB=1`; off by default). Large
+/// send buffers (16–64 MiB) can evict hotter CPU working sets from L3 when
+/// write-back cached, so write-combined upload memory remains the default.
+fn writeback() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SEND_WB").is_some_and(|v| v == "1"))
 }
 
 fn memory(host: &Host, size: u64) -> Option<Memory> {
@@ -153,30 +224,55 @@ fn memory(host: &Host, size: u64) -> Option<Memory> {
     }
     // By doubles, so that the next of about this size finds it: what
     // submissions send differs from frame to frame.
-    let size = size.max(8 << 20).next_power_of_two();
+    let size = allocation_size(size, kept());
     let mapped = if on_card() { host.mapped_card_buffer(size, false) } else { None };
-    let wc_upload = mapped.is_none();
     let (buffer, data) = match mapped {
         Some(made) => made,
-        None => host.upload_buffer(size)?,
+        None => {
+            let (b, d, _) = host.upload_buffer_maybe_wb(size, writeback())?;
+            (b, d)
+        }
     };
     name(&buffer, || "bytes a submission sends up".into());
     Some(Memory {
         buffer,
         data: data as usize,
         size,
-        wc_upload,
     })
+}
+
+/// The size of a new block for a send of `request` bytes: rounded up to a
+/// power of two (at least 8 MiB) only when that block could be kept within
+/// `budget`. A larger rounded size would be released at once by
+/// [`give_back`], so the headroom would never be used.
+fn allocation_size(request: u64, budget: u64) -> u64 {
+    request
+        .max(8 << 20)
+        .checked_next_power_of_two()
+        .filter(|&rounded| rounded <= budget)
+        .unwrap_or(request)
 }
 
 /// The submission has run.
 pub(super) fn give_back(memory: Memory) {
-    let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
-    spare.push(memory);
-    spare.sort_by_key(|m| std::cmp::Reverse(m.size));
-    while spare.iter().map(|m| m.size).sum::<u64>() > kept() {
-        spare.remove(0);
+    let budget = kept();
+    // A block over the budget is never reused: release it without taking
+    // the pool's lock.
+    if memory.size > budget {
+        return;
     }
+    let mut evicted = Vec::new();
+    {
+        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        spare.push(memory);
+        // Largest first: `trim` takes from the front, too.
+        spare.sort_by_key(|m| std::cmp::Reverse(m.size));
+        while spare.iter().map(|m| m.size).sum::<u64>() > budget {
+            evicted.push(spare.remove(0));
+        }
+    }
+    // The driver frees the resources outside the pool's lock.
+    drop(evicted);
 }
 
 /// Since the last frame-rate line: bytes copied, runs copied, words stored,
@@ -194,348 +290,137 @@ struct Copy {
 pub(super) struct Own {
     memory: Memory,
     copies: Vec<Copy>,
+    used: u64,
+    /// The long runs, still being copied on the kept threads
+    /// ([`beside`]); [`Own::copied`] waits for them.
+    copying: std::sync::Mutex<Option<crate::shadow::Beside>>,
+}
+
+/// Whether a submission's long runs are copied into its memory on the kept
+/// threads while the submitting thread records the list that sends them,
+/// and waited for before that list is handed to the card or the memory is
+/// read (`VICTORY_SEND_BESIDE=1`; off by default: copied before the list is
+/// recorded).
+fn beside() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_SEND_BESIDE"))
 }
 
 /// Runs whose pairs are one piece of work.
-const RUNS_AT_A_TIME: usize = 512;
+const RUNS_AT_A_TIME: usize = 4096;
 
-/// Bytes of copy runs given to one thread at a time.
-const MOVE_SLICE: usize = 128 << 10;
+/// Target byte size per parallel copy task into upload memory.
+const COPY_TASK_BYTES: usize = 128 << 10;
+/// Minimum total long-run copy bytes to parallelize when there is no scatter work.
+const PARALLEL_COPY_MIN_BYTES: u64 = 256 << 10;
 
-#[derive(Clone, Copy)]
-struct MoveSlice {
-    src: usize,
-    dst: usize,
-    len: usize,
-}
-
-#[derive(Default)]
-struct TakeScratch {
-    raw_moves: Vec<(usize, u64, usize)>,
-    shorts: Vec<(usize, usize)>,
-    work: Vec<(usize, std::ops::Range<usize>, u64)>,
-    chunks: Vec<(std::ops::Range<usize>, u64)>,
-    slices: Vec<MoveSlice>,
-    move_jobs: Vec<std::ops::Range<usize>>,
-}
-
-impl TakeScratch {
-    fn clear(&mut self) {
-        self.raw_moves.clear();
-        self.shorts.clear();
-        self.work.clear();
-        self.chunks.clear();
-        self.slices.clear();
-        self.move_jobs.clear();
-    }
-}
-
-static TAKE_SCRATCH: Mutex<Vec<TakeScratch>> = Mutex::new(Vec::new());
-
-struct ScratchGuard(Option<TakeScratch>);
-
-impl ScratchGuard {
-    fn acquire() -> Self {
-        let scratch = TAKE_SCRATCH.lock().unwrap_or_else(|e| e.into_inner()).pop().unwrap_or_default();
-        Self(Some(scratch))
-    }
-}
-
-impl Drop for ScratchGuard {
-    fn drop(&mut self) {
-        if let Some(mut s) = self.0.take() {
-            s.clear();
-            let mut pool = TAKE_SCRATCH.lock().unwrap_or_else(|e| e.into_inner());
-            if pool.len() < 4 {
-                pool.push(s);
+/// Slices large copy runs into [`COPY_TASK_BYTES`] pieces and packs smaller runs
+/// into contiguous task ranges `(piece_start, piece_end)` of ~[`COPY_TASK_BYTES`]
+/// so parallel workers fill upload memory concurrently without fine-grained
+/// claiming overhead.
+fn pack_copy_tasks(moves: &[(usize, usize, usize)]) -> (Vec<(usize, usize, usize)>, Vec<(usize, usize)>) {
+    let mut pieces = Vec::with_capacity(moves.len());
+    let mut tasks = Vec::new();
+    let mut task_start = 0usize;
+    let mut task_bytes = 0usize;
+    for &(mut from, mut to, mut len) in moves {
+        while len > COPY_TASK_BYTES {
+            if task_bytes > 0 {
+                tasks.push((task_start, pieces.len()));
+                task_start = pieces.len();
+                task_bytes = 0;
             }
+            pieces.push((from, to, COPY_TASK_BYTES));
+            tasks.push((task_start, pieces.len()));
+            task_start = pieces.len();
+            from += COPY_TASK_BYTES;
+            to += COPY_TASK_BYTES;
+            len -= COPY_TASK_BYTES;
         }
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-fn has_avx2() -> bool {
-    static AVX2: OnceLock<bool> = OnceLock::new();
-    *AVX2.get_or_init(|| std::arch::is_x86_feature_detected!("avx2"))
-}
-
-/// Non-temporal AVX2 copy into `D3D12_HEAP_TYPE_UPLOAD` write-combined memory
-/// without issuing `_mm_sfence` (the caller fences once at the end of its job).
-///
-/// # Safety
-/// AVX2 must be supported; `[src, src + len)` and `[dst, dst + len)` must be
-/// valid, non-overlapping ranges.
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-unsafe fn stream_copy_avx2_nofence(src: *const u8, dst: *mut u8, len: usize) {
-    use std::arch::x86_64::*;
-    if len < 64 {
-        // SAFETY: valid non-overlapping ranges of `len` bytes.
-        unsafe { std::ptr::copy_nonoverlapping(src, dst, len) };
-        return;
-    }
-    let misalign = (dst as usize) & 31;
-    let head = if misalign == 0 { 0 } else { 32 - misalign };
-    if head > 0 {
-        // SAFETY: `head <= 31 < len`, valid non-overlapping ranges.
-        unsafe { std::ptr::copy_nonoverlapping(src, dst, head) };
-    }
-    // SAFETY: `head < len`, and `(dst as usize + head) & 31 == 0`.
-    let (mut s, mut d) = unsafe { (src.add(head), dst.add(head)) };
-    let mut rem = len - head;
-    debug_assert_eq!((d as usize) & 31, 0);
-    while rem >= 128 {
-        // SAFETY: `rem >= 128`, `s` is readable for 128 bytes, `d` is 32-byte
-        // aligned and writable for 128 bytes.
-        unsafe {
-            let v0 = _mm256_loadu_si256(s.cast());
-            let v1 = _mm256_loadu_si256(s.add(32).cast());
-            let v2 = _mm256_loadu_si256(s.add(64).cast());
-            let v3 = _mm256_loadu_si256(s.add(96).cast());
-            _mm256_stream_si256(d.cast(), v0);
-            _mm256_stream_si256(d.add(32).cast(), v1);
-            _mm256_stream_si256(d.add(64).cast(), v2);
-            _mm256_stream_si256(d.add(96).cast(), v3);
-            s = s.add(128);
-            d = d.add(128);
-        }
-        rem -= 128;
-    }
-    while rem >= 32 {
-        // SAFETY: `rem >= 32`, `s` is readable for 32 bytes, `d` is 32-byte
-        // aligned and writable for 32 bytes.
-        unsafe {
-            let v = _mm256_loadu_si256(s.cast());
-            _mm256_stream_si256(d.cast(), v);
-            s = s.add(32);
-            d = d.add(32);
-        }
-        rem -= 32;
-    }
-    if rem > 0 {
-        // SAFETY: remaining `1..=31` tail bytes within `[src, src + len)` and `[dst, dst + len)`.
-        unsafe { std::ptr::copy_nonoverlapping(s, d, rem) };
-    }
-}
-
-/// Non-temporal AVX2 scatter-pair writer into `D3D12_HEAP_TYPE_UPLOAD` WC
-/// memory, ending with `_mm_sfence()`.
-///
-/// # Safety
-/// AVX2 must be supported; every `(a, b)` in `ranges` (`a < b`, 4-byte step)
-/// must lie in the mapping at `from`, and `to` must have room for all pairs.
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-unsafe fn stream_pairs_avx2(from: usize, ranges: &[(usize, usize)], mut to: *mut [u32; 2]) {
-    use std::arch::x86_64::*;
-    if !(to as usize).is_multiple_of(8) {
-        for &(a, b) in ranges {
-            for offset in (a..b).step_by(4) {
-                // SAFETY: caller guarantees `from + offset` and `to` are valid.
-                unsafe {
-                    let word = ((from + offset) as *const u32).read_unaligned();
-                    to.write_unaligned([offset as u32, word]);
-                    to = to.add(1);
-                }
+        if len > 0 {
+            if task_bytes > 0 && task_bytes + len > COPY_TASK_BYTES {
+                tasks.push((task_start, pieces.len()));
+                task_start = pieces.len();
+                task_bytes = 0;
             }
-        }
-        return;
-    }
-    let mut staged = [[0u32; 2]; 4];
-    let mut n_staged = 0usize;
-    let step_vec = _mm_setr_epi32(0, 4, 8, 12);
-    for &(a, b) in ranges {
-        let mut offset = a;
-        if n_staged == 0 && (to as usize).is_multiple_of(32) {
-            while offset + 16 <= b {
-                // SAFETY: `from + offset` has at least 16 readable bytes; `to` is 32-byte aligned
-                // and has room for 4 `[offset, word]` pairs (32 bytes).
-                unsafe {
-                    let vals = _mm_loadu_si128((from + offset) as *const __m128i);
-                    let offs = _mm_add_epi32(_mm_set1_epi32(offset as i32), step_vec);
-                    let lo = _mm_unpacklo_epi32(offs, vals);
-                    let hi = _mm_unpackhi_epi32(offs, vals);
-                    let packed = _mm256_set_m128i(hi, lo);
-                    _mm256_stream_si256(to.cast(), packed);
-                    to = to.add(4);
-                }
-                offset += 16;
-            }
-        }
-        while offset < b {
-            // SAFETY: `from + offset` lies within the copy's CPU mapping.
-            let word = unsafe { ((from + offset) as *const u32).read_unaligned() };
-            let pair = [offset as u32, word];
-            offset += 4;
-            if n_staged == 0 && !(to as usize).is_multiple_of(32) {
-                // SAFETY: `to` is 8-byte aligned and valid for this pair; advances to 32-byte boundary.
-                unsafe {
-                    to.write(pair);
-                    to = to.add(1);
-                }
-                continue;
-            }
-            staged[n_staged] = pair;
-            n_staged += 1;
-            if n_staged == 4 {
-                debug_assert_eq!((to as usize) & 31, 0);
-                // SAFETY: `to` is 32-byte aligned and valid for 4 pairs (32 bytes).
-                unsafe {
-                    let v = _mm256_loadu_si256(staged.as_ptr().cast());
-                    _mm256_stream_si256(to.cast(), v);
-                    to = to.add(4);
-                }
-                n_staged = 0;
-            }
+            pieces.push((from, to, len));
+            task_bytes += len;
         }
     }
-    for item in &staged[..n_staged] {
-        // SAFETY: `to` is 8-byte aligned and valid for the remaining `1..=3` pairs.
-        unsafe {
-            to.write(*item);
-            to = to.add(1);
-        }
+    if task_start < pieces.len() {
+        tasks.push((task_start, pieces.len()));
     }
-    _mm_sfence();
+    (pieces, tasks)
 }
 
 /// Takes what `dirty` sends up out of the CPU sides.
-pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, usize)>)]) -> Option<Own> {
+pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, crate::shadow::DirtyRanges)]) -> Option<Own> {
     let began = std::time::Instant::now();
     pass(host)?;
-    let mut guard = ScratchGuard::acquire();
-    let TakeScratch {
-        raw_moves,
-        shorts,
-        work,
-        chunks,
-        slices,
-        move_jobs,
-    } = guard.0.as_mut()?;
     // Runs of whole words of the copy: only those are pairs. (A byte beside
     // them in a word may be the card's.)
+    let short = |&(a, b): &(usize, usize)| short(a, b - a);
     let mut at = 0u64;
     let mut copies = Vec::with_capacity(dirty.len());
-    let mut move_bytes = 0usize;
-    let mut total_words = 0u64;
-    for (shadow, ranges) in dirty {
-        let from = shadow.card_data() as usize;
+    let mut chunk_plans: Vec<(usize, usize, usize, u64)> = Vec::new();
+    let mut total_run_bytes = 0u64;
+    let mut total_moves = 0usize;
+    let mut total_pair_words = 0u64;
+    for (dirty_idx, (_, ranges)) in dirty.iter().enumerate() {
         let mut runs = Vec::new();
         let mut words = 0usize;
-        let mut chunk_start = shorts.len();
+        let mut chunk_start = 0usize;
         let mut chunk_words = 0usize;
-        let mut rel_pair_off = 0u64;
-        chunks.clear();
-        for &(a, b) in ranges {
-            if a >= b {
-                continue;
-            }
+        let mut chunk_rel_words = 0usize;
+        for (idx, &(a, b)) in ranges.iter().enumerate() {
             let len = b - a;
-            if !short(a, len) {
-                runs.push((a, at, len));
-                raw_moves.push((from + a, at, len));
-                move_bytes += len;
-                at += (len as u64).next_multiple_of(32);
-            } else {
+            if short(&(a, b)) {
                 let w = len / 4;
-                shorts.push((a, b));
-                chunk_words += w;
                 words += w;
-                if shorts.len() - chunk_start >= RUNS_AT_A_TIME {
-                    chunks.push((chunk_start..shorts.len(), rel_pair_off));
-                    rel_pair_off += (chunk_words * 8) as u64;
-                    chunk_start = shorts.len();
+                chunk_words += w;
+            } else {
+                runs.push((a, at, len));
+                at += (len as u64).next_multiple_of(16);
+                total_run_bytes += len as u64;
+            }
+            if idx + 1 - chunk_start == RUNS_AT_A_TIME || idx + 1 == ranges.len() {
+                if chunk_words > 0 {
+                    chunk_plans.push((dirty_idx, chunk_start, idx + 1, (chunk_rel_words * 8) as u64));
+                    chunk_rel_words += chunk_words;
                     chunk_words = 0;
                 }
+                chunk_start = idx + 1;
             }
         }
-        if chunk_words > 0 {
-            chunks.push((chunk_start..shorts.len(), rel_pair_off));
-        }
-        for (range_idx, rel_off) in chunks.drain(..) {
-            work.push((from, range_idx, at + rel_off));
-        }
+        total_moves += runs.len();
+        total_pair_words += words as u64;
         copies.push(Copy { runs, pairs: (at, words as u32) });
-        total_words += words as u64;
-        at += (words as u64 * 8).next_multiple_of(32);
+        at += (words as u64 * 8).next_multiple_of(16);
     }
     if at == 0 {
         return None;
     }
     let memory = memory(host, at)?;
-    let base = memory.data;
-    let needed_slices = raw_moves.len() + move_bytes / MOVE_SLICE;
-    if slices.capacity() < needed_slices {
-        slices.reserve(needed_slices - slices.len());
-    }
-    if move_bytes > 0 && move_bytes < MOVE_SLICE {
-        for &(src, rel_dst, len) in &*raw_moves {
-            slices.push(MoveSlice { src, dst: base + rel_dst as usize, len });
-        }
-        move_jobs.push(0..slices.len());
-    } else if move_bytes >= MOVE_SLICE {
-        let mut job_start = 0usize;
-        let mut job_bytes = 0usize;
-        for &(src, rel_dst, len) in &*raw_moves {
-            let mut off = 0usize;
-            while off < len {
-                let rem = len - off;
-                let room = MOVE_SLICE.saturating_sub(job_bytes);
-                let take_len = if rem <= room {
-                    rem
-                } else {
-                    (room.max(64) & !63).min(rem)
-                };
-                slices.push(MoveSlice {
-                    src: src + off,
-                    dst: base + rel_dst as usize + off,
-                    len: take_len,
-                });
-                off += take_len;
-                job_bytes += take_len;
-                if job_bytes >= MOVE_SLICE || off < len {
-                    move_jobs.push(job_start..slices.len());
-                    job_start = slices.len();
-                    job_bytes = 0;
-                }
-            }
-        }
-        if job_start < slices.len() {
-            move_jobs.push(job_start..slices.len());
+    let mut moves: Vec<(usize, usize, usize)> = Vec::with_capacity(total_moves);
+    for ((shadow, _), copy) in dirty.iter().zip(&copies) {
+        if !copy.runs.is_empty() {
+            let from = shadow.card_data() as usize;
+            moves.extend(copy.runs.iter().map(|&(a, to, n)| (from + a, memory.data + to as usize, n)));
         }
     }
-    #[cfg(target_arch = "x86_64")]
-    let stream_wc = memory.wc_upload && !on_card() && has_avx2();
-    let move_count = move_jobs.len();
-    let raw_moves_len = raw_moves.len() as u64;
-    let one = |i: usize| {
-        if i < move_count {
-            #[cfg(target_arch = "x86_64")]
-            if stream_wc {
-                for s in &slices[move_jobs[i].clone()] {
-                    // SAFETY: AVX2 checked above; disjoint mapped source and WC destination ranges.
-                    unsafe { stream_copy_avx2_nofence(s.src as *const u8, s.dst as *mut u8, s.len) };
-                }
-                // SAFETY: SSE/AVX2 fence flushing WC streaming stores before GPU submission.
-                unsafe { std::arch::x86_64::_mm_sfence() };
-                return;
-            }
-            for s in &slices[move_jobs[i].clone()] {
-                // SAFETY: disjoint ranges of the copies' CPU sides and the
-                // submission's own memory.
-                unsafe { std::ptr::copy_nonoverlapping(s.src as *const u8, s.dst as *mut u8, s.len) };
-            }
-            return;
-        }
-        let (from, ref range_idx, rel_to) = work[i - move_count];
-        let mut to = (base + rel_to as usize) as *mut [u32; 2];
-        #[cfg(target_arch = "x86_64")]
-        if stream_wc {
-            // SAFETY: AVX2 checked above; `from` and `to` cover disjoint mapped ranges.
-            unsafe { stream_pairs_avx2(from, &shorts[range_idx.clone()], to) };
-            return;
-        }
-        for &(a, b) in &shorts[range_idx.clone()] {
+    let work: Vec<(usize, &[(usize, usize)], usize)> = chunk_plans
+        .into_iter()
+        .map(|(dirty_idx, start, end, rel_bytes)| {
+            let (shadow, ranges) = &dirty[dirty_idx];
+            let from = shadow.card_data() as usize;
+            let to = memory.data + copies[dirty_idx].pairs.0 as usize + rel_bytes as usize;
+            (from, &ranges[start..end], to)
+        })
+        .collect();
+    let run_scatter = |i: usize| {
+        let (from, ranges, to) = work[i];
+        let mut to = to as *mut [u32; 2];
+        for &(a, b) in ranges.iter().filter(|r| short(r)) {
             for offset in (a..b).step_by(4) {
                 // SAFETY: inside the copy's mapping (its CPU side, which
                 // the thread that asked, and waits, alone writes in these
@@ -549,24 +434,79 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
             }
         }
     };
-    let total_jobs = move_count + work.len();
-    if total_jobs <= 1 || (move_bytes < (32 << 10) && total_words < 1024) {
-        (0..total_jobs).for_each(&one);
+    STATS[0].fetch_add(total_run_bytes, Ordering::Relaxed);
+    STATS[1].fetch_add(moves.len() as u64, Ordering::Relaxed);
+    // The 32:9 patch first, whichever way the runs are copied below.
+    crate::shadow::tune_aspect(&moves);
+    let beside = beside();
+    let parallelize_copies =
+        !beside && !moves.is_empty() && (!work.is_empty() || total_run_bytes >= PARALLEL_COPY_MIN_BYTES);
+    let mut copying = None;
+    if parallelize_copies {
+        let (copy_pieces, copy_tasks) = pack_copy_tasks(&moves);
+        let n_scatter = work.len();
+        let total_tasks = n_scatter + copy_tasks.len();
+        let one = |i: usize| {
+            if i < n_scatter {
+                run_scatter(i);
+            } else {
+                let (lo, hi) = copy_tasks[i - n_scatter];
+                for &(from, to, len) in &copy_pieces[lo..hi] {
+                    // SAFETY: disjoint non-overlapping destination slices in
+                    // `memory.data` and read-only CPU-side source mappings.
+                    unsafe { std::ptr::copy_nonoverlapping(from as *const u8, to as *mut u8, len) };
+                }
+            }
+        };
+        if total_tasks > 1 {
+            crate::land::each_under(total_tasks, &one);
+        } else if total_tasks == 1 {
+            one(0);
+        }
     } else {
-        crate::shadow::wide_each_ref(total_jobs, &one);
+        if !work.is_empty() {
+            if work.len() > 1 {
+                crate::land::each_under(work.len(), &run_scatter);
+            } else {
+                run_scatter(0);
+            }
+        }
+        if beside {
+            copying = Some(crate::shadow::copy_beside(moves));
+        } else {
+            for &(from, to, len) in &moves {
+                // SAFETY: inside the CPU-side mapping and `memory.data`.
+                unsafe { std::ptr::copy_nonoverlapping(from as *const u8, to as *mut u8, len) };
+            }
+        }
     }
-    STATS[0].fetch_add(move_bytes as u64, Ordering::Relaxed);
-    STATS[1].fetch_add(raw_moves_len, Ordering::Relaxed);
-    STATS[2].fetch_add(total_words, Ordering::Relaxed);
+    STATS[2].fetch_add(total_pair_words, Ordering::Relaxed);
     STATS[3].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
-    Some(Own { memory, copies })
+    Some(Own { memory, copies, used: at, copying: std::sync::Mutex::new(copying) })
 }
 
 impl Own {
+    /// Used extent, including the packed scatter pairs, for the copy queue
+    /// (the long runs copied first, [`Own::copied`]).
+    pub(super) fn source(&self) -> (&ID3D12Resource, u64) {
+        self.copied();
+        (&self.memory.buffer, self.used)
+    }
+
+    /// Waits for the long runs still being copied into the memory; its time
+    /// is counted with taking them.
+    pub(super) fn copied(&self) {
+        let copying = self.copying.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(copying) = copying {
+            let began = std::time::Instant::now();
+            copying.join();
+            STATS[3].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
+        }
+    }
+
     /// Records the sends into `list`; the copies that `looked` says are in
     /// `COPY_DEST`, the others in the common state. Those with a "before" are
-    /// left readable by compute shaders. Returns the resulting resource state
-    /// of each `dirty` entry (`None` if untouched).
+    /// left readable by compute shaders.
     ///
     /// # Safety
     /// An open list of ours, whose compute state is set anew behind this.
@@ -574,18 +514,19 @@ impl Own {
         &self,
         host: &Host,
         list: &ID3D12GraphicsCommandList,
-        dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, usize)>)],
+        dirty: &[(std::sync::Arc<Shadow>, crate::shadow::DirtyRanges)],
         looked: impl Fn(&Shadow) -> bool,
-    ) -> Vec<Option<D3D12_RESOURCE_STATES>> {
+        from: Option<&ID3D12Resource>,
+    ) {
+        let source = from.unwrap_or(&self.memory.buffer);
         let read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
         let write = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
         let dest = D3D12_RESOURCE_STATE_COPY_DEST;
         let (mut first, mut last) = (Vec::new(), Vec::new());
-        let mut states = Vec::with_capacity(dirty.len());
         for ((shadow, _), copy) in dirty.iter().zip(&self.copies) {
             for &(a, from, n) in &copy.runs {
                 // SAFETY: the caller's; live buffers, ranges inside them.
-                unsafe { list.CopyBufferRegion(&shadow.buffer, a as u64, &self.memory.buffer, from, n as u64) };
+                unsafe { list.CopyBufferRegion(&shadow.buffer, a as u64, source, from, n as u64) };
             }
             let mut state = (looked(shadow) || !copy.runs.is_empty()).then_some(dest);
             if copy.pairs.1 > 0 {
@@ -594,34 +535,27 @@ impl Own {
                 }
                 state = Some(write);
             }
-            let hashed = shadow.card_sides().is_some_and(|(_, before, _)| before.is_some());
+            let hashed = shadow.card_has_before();
             if let Some(was) = state
                 && hashed
                 && (!copy.runs.is_empty() || copy.pairs.1 > 0)
             {
                 last.push(transition(&shadow.buffer, was, read));
-                state = Some(read);
             }
-            states.push(state);
         }
         // SAFETY: the caller's; live objects.
         unsafe {
             if !first.is_empty() {
-                list.ResourceBarrier(&first);
+                crate::barstat::rb(list, &first);
             }
             if let Some(pass) = pass(host)
                 && self.copies.iter().any(|c| c.pairs.1 > 0)
             {
                 list.SetComputeRootSignature(&pass.root);
                 list.SetPipelineState(&pass.pso);
-                list.SetComputeRootShaderResourceView(1, self.memory.buffer.GetGPUVirtualAddress());
-                let mut last_uav = 0u64;
+                list.SetComputeRootShaderResourceView(1, source.GetGPUVirtualAddress());
                 for ((shadow, _), copy) in dirty.iter().zip(&self.copies).filter(|(_, c)| c.pairs.1 > 0) {
-                    let uav = shadow.buffer.GetGPUVirtualAddress();
-                    if uav != last_uav {
-                        list.SetComputeRootUnorderedAccessView(2, uav);
-                        last_uav = uav;
-                    }
+                    list.SetComputeRootUnorderedAccessView(2, shadow.buffer_gpu());
                     const MOST: u32 = 64 * D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION;
                     let (at, words) = copy.pairs;
                     let mut done = 0;
@@ -635,70 +569,147 @@ impl Own {
                 }
             }
             if !last.is_empty() {
-                list.ResourceBarrier(&last);
+                crate::barstat::rb(list, &last);
             }
         }
-        states
     }
 
     /// The memory, to be kept until the submission has run.
     pub(super) fn memory(self) -> Memory {
+        self.copied();
         self.memory
     }
 }
 
-#[cfg(all(test, target_arch = "x86_64"))]
-mod stream_tests {
-    use super::{has_avx2, stream_copy_avx2_nofence, stream_pairs_avx2};
+#[cfg(test)]
+mod tests {
+    /// Memory is rounded up only to sizes the pool could keep.
+    #[test]
+    fn round_only_to_retainable_sizes() {
+        const M: u64 = 1 << 20;
+        for (request, expected) in [
+            (1, 8 * M),
+            (257 * M, 512 * M),
+            (512 * M, 512 * M),
+            (512 * M + 1, 512 * M + 1),
+            (513 * M, 513 * M),
+            (768 * M, 768 * M),
+            (768 * M + 1, 768 * M + 1),
+            (u64::MAX, u64::MAX),
+        ] {
+            assert_eq!(super::allocation_size(request, 768 * M), expected);
+        }
+        assert_eq!(super::allocation_size(129 * M, 256 * M), 256 * M);
+    }
+
+    use super::{COPY_TASK_BYTES, pack_copy_tasks};
 
     #[test]
-    fn avx2_stream_copy_handles_every_alignment_and_length() {
-        if !has_avx2() {
-            return;
-        }
-        let src: Vec<u8> = (0..1024).map(|i| (i * 37 + 11) as u8).collect();
-        let mut dst = vec![0u8; 1152];
-        for dst_off in 0..64 {
-            for src_off in [0usize, 1, 7, 15, 31, 33] {
-                for len in [0usize, 1, 15, 31, 32, 33, 63, 64, 65, 127, 128, 129, 255, 513] {
-                    dst.fill(0xAA);
-                    // SAFETY: AVX2 checked above; `src` and `dst` slices are valid and disjoint.
-                    unsafe {
-                        stream_copy_avx2_nofence(src.as_ptr().add(src_off), dst.as_mut_ptr().add(dst_off), len);
-                        std::arch::x86_64::_mm_sfence();
-                    }
-                    assert_eq!(&dst[..dst_off], &vec![0xAA; dst_off][..]);
-                    assert_eq!(&dst[dst_off..dst_off + len], &src[src_off..src_off + len]);
-                    assert!(dst[dst_off + len..].iter().all(|&b| b == 0xAA));
-                }
+    fn pack_copy_tasks_splits_large_and_groups_small() {
+        let moves = vec![
+            (0x1000, 0x2000, 4096),
+            (0x3000, 0x4000, 8192),
+            (0x10_0000, 0x20_0000, COPY_TASK_BYTES * 2 + 5000),
+            (0x90_0000, 0xa0_0000, 1024),
+        ];
+        let (pieces, tasks) = pack_copy_tasks(&moves);
+        assert!(tasks.len() >= 3);
+        let mut covered = 0usize;
+        let mut reconstructed = Vec::new();
+        for &(lo, hi) in &tasks {
+            assert!(lo < hi);
+            assert_eq!(lo, covered);
+            covered = hi;
+            for &p in &pieces[lo..hi] {
+                reconstructed.push(p);
             }
         }
+        assert_eq!(covered, pieces.len());
+        let expected_bytes: usize = moves.iter().map(|m| m.2).sum();
+        let actual_bytes: usize = reconstructed.iter().map(|m| m.2).sum();
+        assert_eq!(actual_bytes, expected_bytes);
+        // Verify contiguous reconstruction of the large split move
+        assert_eq!(reconstructed[2], (0x10_0000, 0x20_0000, COPY_TASK_BYTES));
+        assert_eq!(reconstructed[3], (0x10_0000 + COPY_TASK_BYTES, 0x20_0000 + COPY_TASK_BYTES, COPY_TASK_BYTES));
+        assert_eq!(reconstructed[4], (0x10_0000 + COPY_TASK_BYTES * 2, 0x20_0000 + COPY_TASK_BYTES * 2, 5000));
     }
 
     #[test]
-    fn avx2_stream_pairs_handles_unaligned_head_body_and_tail() {
-        if !has_avx2() {
-            return;
+    fn pack_copy_tasks_handles_empty_exact_and_zero_length() {
+        let (pieces, tasks) = pack_copy_tasks(&[]);
+        assert!(pieces.is_empty());
+        assert!(tasks.is_empty());
+
+        let (pieces, tasks) = pack_copy_tasks(&[(0x1000, 0x2000, 0), (0x3000, 0x4000, 0)]);
+        assert!(pieces.is_empty());
+        assert!(tasks.is_empty());
+
+        let (pieces, tasks) = pack_copy_tasks(&[
+            (0x1000, 0x2000, 0),
+            (0x10_0000, 0x20_0000, COPY_TASK_BYTES),
+            (0x30_0000, 0x40_0000, 0),
+        ]);
+        assert_eq!(pieces, vec![(0x10_0000, 0x20_0000, COPY_TASK_BYTES)]);
+        assert_eq!(tasks, vec![(0, 1)]);
+    }
+
+    use super::*;
+
+    /// A compiler that drops the embedded root signature must not silently
+    /// turn submission-owned short uploads into missing writes.
+    #[test]
+    #[ignore = "requires a D3D12 adapter and a working helper-shader compiler"]
+    fn scatter_updates_selected_words_and_keeps_the_rest() {
+        let host = host().expect("a real D3D12 host is required");
+        let pass = pass(host).expect("the submission-owned scatter shader must be available");
+        let initial: [u32; 64] = std::array::from_fn(|i| 0x1234_0000 | i as u32);
+        let updates = [(3usize, 0xdead_beefu32), (29, 0x0123_4567), (61, 0x89ab_cdef)];
+        let mut expected = initial;
+        for &(index, value) in &updates {
+            expected[index] = value;
         }
-        let words: Vec<u32> = (0..128).map(|i| 0xDEAD_0000 | i).collect();
-        #[repr(align(32))]
-        struct Aligned([[u32; 2]; 140]);
-        let mut out = Aligned([[0u32; 2]; 140]);
-        let ranges = [(0usize, 12usize), (20, 64), (80, 108)];
-        let expected: Vec<[u32; 2]> = ranges
-            .iter()
-            .flat_map(|&(a, b)| (a..b).step_by(4).map(|off| [off as u32, words[off / 4]]))
-            .collect();
-        for start_slot in 0..8 {
-            out.0.fill([u32::MAX; 2]);
-            // SAFETY: AVX2 checked above; `words` and `out` are valid and disjoint.
-            unsafe {
-                stream_pairs_avx2(words.as_ptr() as usize, &ranges, out.0.as_mut_ptr().add(start_slot));
+        let (upload, data) = host.upload_buffer(296).expect("upload buffer");
+        let output = host.uav_buffer(256).expect("scatter destination");
+        let readback = host.read_back_buffer(256).expect("readback buffer");
+        let commands = host.new_list().expect("command list");
+        // SAFETY: all mappings and copies stay inside their owned buffers.
+        // Every resource remains alive until the synchronous submission ends.
+        let actual = unsafe {
+            data.cast::<u32>().copy_from_nonoverlapping(initial.as_ptr(), initial.len());
+            data.add(256).write_bytes(0, 40);
+            for (i, &(index, value)) in updates.iter().enumerate() {
+                let pair = data.add(272 + i * 8).cast::<u32>();
+                pair.write((index * 4) as u32);
+                pair.add(1).write(value);
             }
-            assert_eq!(&out.0[start_slot..start_slot + expected.len()], &expected[..]);
-            assert!(out.0[..start_slot].iter().all(|&p| p == [u32::MAX; 2]));
-            assert!(out.0[start_slot + expected.len()..].iter().all(|&p| p == [u32::MAX; 2]));
-        }
+            commands.list.ResourceBarrier(&[transition(
+                &output, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST,
+            )]);
+            commands.list.CopyBufferRegion(&output, 0, &upload, 0, 256);
+            commands.list.ResourceBarrier(&[transition(
+                &output, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            )]);
+            commands.list.SetComputeRootSignature(&pass.root);
+            commands.list.SetPipelineState(&pass.pso);
+            let constants = [16u32, updates.len() as u32];
+            commands.list.SetComputeRoot32BitConstants(0, 2, constants.as_ptr().cast(), 0);
+            commands.list.SetComputeRootShaderResourceView(1, upload.GetGPUVirtualAddress() + 256);
+            commands.list.SetComputeRootUnorderedAccessView(2, output.GetGPUVirtualAddress());
+            commands.list.Dispatch(1, 1, 1);
+            commands.list.ResourceBarrier(&[transition(
+                &output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE,
+            )]);
+            commands.list.CopyBufferRegion(&readback, 0, &output, 0, 256);
+            commands.list.Close().expect("close scatter list");
+            host.execute_sync_internal(&commands);
+            let mut mapped = std::ptr::null_mut();
+            readback.Map(0, Some(&D3D12_RANGE { Begin: 0, End: 256 }), Some(&mut mapped))
+                .expect("map completed readback");
+            let words = *mapped.cast::<[u32; 64]>();
+            readback.Unmap(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }));
+            host.device.GetDeviceRemovedReason().expect("device remains healthy");
+            words
+        };
+        assert_eq!(actual, expected, "changed words and untouched neighbors");
     }
 }
-

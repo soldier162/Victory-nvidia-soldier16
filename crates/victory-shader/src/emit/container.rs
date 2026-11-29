@@ -334,7 +334,7 @@ pub(crate) fn build(parts: &[(&[u8; 4], &[u8])]) -> Vec<u8> {
 
 /// The container hash D3D12 checks: MD5 whose last block carries the bit
 /// count first and `2 × bytes + 1` last instead of standard padding.
-pub(crate) fn hash(data: &[u8]) -> [u8; 16] {
+pub fn hash(data: &[u8]) -> [u8; 16] {
     let len = data.len();
     let left = len % 64;
     let mut tail = Vec::with_capacity(128);

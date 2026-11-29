@@ -92,6 +92,30 @@ static FUNCTIONS: Table<24> = {
     f[7] = object::parent_device as *const (); // 0x38
     Table(f)
 };
+const _: () = assert!(object::slots(&FUNCTIONS) >= object::console_slots::COMMAND_SIGNATURE);
+
+/// A signature of one argument of `kind` (2: dispatch) and `stride`, for
+/// the tests of the lists that run it.
+#[cfg(test)]
+pub(crate) fn test_signature(kind: u32, stride: u32) -> This {
+    let argument = [kind, 0, 0, 0];
+    let desc = Desc {
+        stride,
+        count: 1,
+        arguments: &argument,
+        nodes: 0,
+    };
+    let mut signature = std::ptr::null();
+    let hr = create(
+        std::ptr::null(),
+        &desc,
+        std::ptr::null(),
+        &SIGNATURE_IIDS[0],
+        &mut signature,
+    );
+    assert_eq!(hr, object::S_OK);
+    signature
+}
 
 #[cfg(test)]
 mod tests {

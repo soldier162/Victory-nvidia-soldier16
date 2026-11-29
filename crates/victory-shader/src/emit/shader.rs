@@ -29,15 +29,10 @@ pub const SLOT_STRIDES: u8 = 255;
 /// Kept distinct from [`SLOT_STRIDES`] so the host binds the table without
 /// running the full bindless heap buffer sweep.
 pub const SLOT_TABLE_STRIDES: u8 = 252;
-/// The root SRV `t<SLOT_VIEW_ADDRESSES>` in [`ROOT_CBV_SPACE`] of a shader
-/// that reads the 64-bit title address out of a buffer or ray-tracing
-/// structure descriptor picked from the view heap by a computed index
-/// (`CS_TraceShadowRays_*`): [`SLOT_VIEW_ADDRESSES_COUNT`] entries of two
-/// dwords `(low, high)` the host keeps per view-heap slot.
-pub const SLOT_VIEW_ADDRESSES: u8 = 251;
-/// Entries (of two dwords each) in [`SLOT_VIEW_ADDRESSES`]: covers all
-/// 1,245,184 title view-heap slots plus dynamic slots.
-pub const SLOT_VIEW_ADDRESSES_COUNT: u32 = 0x14_0000;
+/// Root SRV of guest buffer addresses by resource-heap slot. The first
+/// 64-bit entry holds the title slot count, followed by one address per
+/// title slot and a zero address for an out-of-range index.
+pub const SLOT_VIEW_ADDRESSES: u8 = 250;
 /// The bits of a [`SLOT_STRIDES`] dword that hold the stride.
 pub const VIEW_STRIDE_BITS: u32 = (1 << 30) - 1;
 /// In a [`SLOT_STRIDES`] dword: a typed buffer view of an integer format
@@ -70,6 +65,38 @@ pub const SLOT_STRIDES_COUNT: u32 = 1 << 21;
 pub const SLOT_MEMORY: u8 = 254;
 /// See [`SLOT_MEMORY`].
 pub const SLOT_FAULTS: u8 = 253;
+/// With `VICTORY_SAMPLED_MARKS=1`: the root UAV `u<SLOT_SAMPLED>` in
+/// [`ROOT_CBV_SPACE`], one bit per view heap slot ([`SAMPLED_MARKS`]
+/// dwords), set by every texture read or sample through a slot picked from
+/// the heap. The host reads from it which of the textures shaders pick by
+/// index they use.
+pub const SLOT_SAMPLED: u8 = 251;
+/// Dwords of the [`SLOT_SAMPLED`] buffer: a bit for each of 2^22 slots
+/// (the largest host view heap, raw twins included).
+pub const SAMPLED_MARKS: u32 = 1 << 17;
+/// Root UAV `u<SLOT_MEET>`: three dwords the face-relocation compute adds to,
+/// meetings, wait iterations and wait atomics. Ours, not the title's.
+pub const SLOT_MEET: u8 = 252;
+
+/// The root UAV `u<SLOT_PAIR_MISSES>` in [`ROOT_CBV_SPACE`]: where the two
+/// host waves of a console wave note a meeting that ran out (one half waited
+/// its bound for the other, `lower/pair.rs`). [`PAIR_MISS_ENTRIES`] pairs of
+/// dwords: a program's key ([`program_key`] of its container) at entry
+/// `key % PAIR_MISS_ENTRIES`, then the number of waves that ran out. The host
+/// reads it back and names the programs in its frame log.
+pub const SLOT_PAIR_MISSES: u8 = 250;
+/// Entries of the [`SLOT_PAIR_MISSES`] buffer (two dwords each).
+pub const PAIR_MISS_ENTRIES: u32 = 256;
+
+/// The 32-bit key a translated program notes in [`SLOT_PAIR_MISSES`] by: the
+/// FNV-1a hash of its container's bytes, which the host computes the same way
+/// for the containers it translates.
+pub fn program_key(container: &[u8]) -> u32 {
+    container
+        .iter()
+        .fold(0x811C_9DC5u32, |h, &b| (h ^ u32::from(b)).wrapping_mul(0x0100_0193))
+}
+
 /// Entries of the [`SLOT_MEMORY`] directory: title addresses below 128 GiB.
 pub const MEMORY_PAGES: u32 = 1 << 21;
 /// In a directory entry's first dword: shaders do not store there by address
@@ -108,6 +135,334 @@ pub const USER_ROOT_ADDRESS: u32 = 0x104;
 /// the group's width. Asked for by the structure builder's programs
 /// ([`crate::spill::is_spilled`]).
 pub const USER_DISPATCH_THREADS_X: u32 = 0x106;
+/// `RootType::Other` code of a user-data dword the host sets at a draw of a
+/// pixel program translated for the console's sample mask
+/// ([`super::with_pixel_mask`]): bit `i` set when pixel `i` of each 2x2 quad
+/// is drawn (`i` = x & 1 | (y & 1) << 1 in render-target pixels). The
+/// console's `OMSetSampleMaskX` gives 16 sample bits a pixel; a host target of
+/// one sample keeps a pixel when its sample 0 bit is set.
+pub const USER_PIXEL_MASK: u32 = 0x108;
+
+/// The card's ray tracing cores for the title's walks (`VICTORY_RT_HW`):
+/// the host builds DXR structures from the title's own builder calls and
+/// mirrors each top level the title builds into one of [`RT_SLOTS`] fixed
+/// slots of its own. A walk learns which slot holds the top level it is
+/// in by the node address it tests, however the program came by that
+/// address (a view in a table, a dword it loaded, a register it shifted):
+///
+/// - the root SRV `t<SLOT_RT_TABLE>` in [`ROOT_CBV_SPACE`] is a raw buffer
+///   of [`RT_SLOTS`] rows of four dwords: the low and high dwords of the
+///   title address of the top level held in that slot, its length in
+///   bytes, and 1 while the slot may be traced; a row of zeros is a slot
+///   not to be traced (none tied, not built yet, or too old);
+/// - slot `n`'s structure is the RTAS view at view-heap slot `base + n`,
+///   `base` the user-data dword of kind [`USER_RT_VIEWS`] (read through
+///   [`Shader::structure_handle`]).
+///
+/// The host writes the table from the CPU (an upload buffer it keeps
+/// mapped); the shader only reads it, one row per node it looks up.
+pub const SLOT_RT_TABLE: u8 = 251;
+/// Rows of the [`SLOT_RT_TABLE`] table, and RTAS views from
+/// [`USER_RT_VIEWS`] on: the host's top-level slots (`victory-gpu`'s
+/// `rt::TOP_SLOTS` is the same number).
+pub const RT_SLOTS: u32 = 16;
+/// Bytes of one row of the [`SLOT_RT_TABLE`] table.
+pub const RT_ROW_BYTES: u32 = 16;
+/// The root UAV `u<SLOT_RT_COUNTS>` in [`ROOT_CBV_SPACE`] of a shader
+/// translated in check mode (`RAY_QUERY_CHECK`): a raw buffer of dwords
+/// the walks add their counts to (how often the hardware's answer was
+/// used, and how often the title's own walk went past it, which must never
+/// happen), each program's from the byte the user-data dword of kind
+/// [`USER_RT_COUNTS`] names. The same register number as
+/// [`SLOT_RT_TABLE`]: one is a `t` register, the other a `u` one.
+pub const SLOT_RT_COUNTS: u8 = 251;
+/// `RootType::Other` code of a user-data dword the host computes: the view
+/// heap slot of the RTAS view of top-level slot 0; slot `n`'s is this plus
+/// `n` ([`SLOT_RT_TABLE`]). The host holds the run of [`RT_SLOTS`] views
+/// and the tables' view ([`RT_LEAF_VIEW`]) for the heap's life and writes
+/// them once.
+pub const USER_RT_VIEWS: u32 = 0x107;
+/// The view of the tables of the title's leaves in a heap's run from
+/// [`USER_RT_VIEWS`], past the slots' structures: a raw buffer of
+/// [`LEAF_TABLE_BYTES`] (`victory-gpu`'s `rt_leaves.rs`, its `LEAVES_VIEW`),
+/// a null raw view when the host has none (it reads zeros). For each
+/// bottom level of the host's, a table at a [`RT_LEAF_STEP`]-byte step,
+/// named by the instance's contribution (`CommittedInstanceContribution`,
+/// its low 24 bits): dword 0 the geometries `g`, dwords 1 to `g + 1` the
+/// triangles before each geometry, then per geometry `G` and primitive `P`
+/// at dword `2 + g + prefix[G] + P` the title's kind-0 pointer of the
+/// triangle node that holds it, `0xffff_ffff` for none. A guided walk
+/// (`guide.rs`) reads the entry of the card's hit there and checks it
+/// against the node it names.
+pub const RT_LEAF_VIEW: u32 = RT_SLOTS;
+/// Bytes of the buffer of the [`RT_LEAF_VIEW`]; a table's step past it is
+/// none.
+pub const LEAF_TABLE_BYTES: u32 = 64 << 20;
+/// Bytes of the step a table of the [`RT_LEAF_VIEW`] is named by.
+pub const RT_LEAF_STEP: u32 = 256;
+/// The byte of the [`RT_LEAF_VIEW`] buffer at which the seal begins (the
+/// native walks, `native.rs`): just past the tables. The seal is on the card
+/// only, written by passes and read by passes and walks, one slot word of
+/// [`RT_SEAL_SLOT_BYTES`] for each of [`RT_SLOTS`]: `[whole, start low,
+/// start high, frame]`. A walk traces a slot only while its word says whole
+/// (1) with the row's start. (`victory-gpu`'s `rt_leaves.rs` makes the buffer
+/// that much longer.)
+pub const RT_SEAL_AT: u32 = LEAF_TABLE_BYTES;
+/// Bytes of one slot's word of the seal ([`RT_SEAL_AT`]).
+pub const RT_SEAL_SLOT_BYTES: u32 = 16;
+/// `RootType::Other` code of a user-data dword the host computes: the byte
+/// in the [`SLOT_RT_COUNTS`] buffer at which the counts of the dispatch's
+/// program begin (check mode only).
+pub const USER_RT_COUNTS: u32 = 0x108;
+
+/// The check counts of one program in the [`SLOT_RT_COUNTS`] buffer: one
+/// 64-bit count for each of [`rt_count`], its low dword first, added to as
+/// two dwords (the high one gets the carry of the low one's add, from the
+/// one wave whose add went past it). The host never zeroes them: it reads
+/// what they are and takes the last read away.
+pub const RT_COUNTS: u32 = 31;
+/// Bytes of one count (a low and a high dword).
+pub const RT_COUNT_BYTES: u32 = 8;
+/// Bytes of one program's counts: the step between two programs'
+/// [`USER_RT_COUNTS`] places.
+pub const RT_PROGRAM_BYTES: u32 = RT_COUNTS * RT_COUNT_BYTES;
+
+/// Which count of a program's [`RT_COUNTS`] is which (the check modes,
+/// `RAY_QUERY_CHECK` and `RAY_QUERY_CHECK_GUIDED`), added up over the
+/// program's lanes. From [`GUIDED`](rt_count::GUIDED) on they are the guided
+/// lane walks' (`guide.rs`), counted in check guided only: there a guided
+/// walk does not end at the card's hit but goes on as the title's whole
+/// walk, so what the end would have lost is counted.
+pub mod rt_count {
+    /// Traces of a top-level slot made (a ray the card could be given).
+    pub const TRACED: u32 = 0;
+    /// Of those, nothing committed: the card found no hit up to the extent.
+    pub const MISSED: u32 = 1;
+    /// Of those, the veto's box committed: a bottom level was missing.
+    pub const VETOED: u32 = 2;
+    /// Hits of the title's own triangle test in a walk asking the hardware
+    /// (a distance of 0 or more, short of the extent).
+    pub const CANDIDATES: u32 = 3;
+    /// Of those, nearer than where the walk's boxes would be tested from
+    /// (`bvh::hw_start` of the card's hit): the bound passed, which must
+    /// never be.
+    pub const BEFORE_BOUND: u32 = 4;
+    /// Of those, in a walk whose trace missed: a hit of the title's the
+    /// card did not find (a ray on a mesh's border).
+    pub const ON_MISS: u32 = 5;
+    /// Walks whose first world test found no slot that holds its node, so
+    /// they run as the console's whatever the switch says.
+    pub const UNASSISTED: u32 = 6;
+    /// Traces of a slot other than the one the walk traced before (or after
+    /// it ran unassisted): one walk spanning two entries, which the resets
+    /// rest on never happening.
+    pub const SLOT_CHANGES: u32 = 7;
+    /// Lane walks' first traces whose triangle hit checked out against the
+    /// title's own top level, in an instance with a table of leaves: the
+    /// walks guided (`bvh::GUIDE_ROOT`).
+    pub const GUIDED: u32 = 8;
+    /// Lane walks' first traces that hit a triangle the title's top level
+    /// does not agree with: the instance node the hit's index names does not
+    /// say it is that one (its dword 28), the walk is not at the header's
+    /// root, the instance lies past a 32-bit pointer, or a page of the
+    /// header, the instance or its second half has no copy. Not 0 means the
+    /// host's instances are not the title's records in order.
+    pub const INSTANCE_BAD: u32 = 9;
+    /// Of the walks guided, those whose hit has no leaf to hand over: an
+    /// entry out of the table, none, one that is not among the bottom
+    /// level's elements, or one the node it names does not hold (a stale or
+    /// unread table).
+    pub const LEAF_REFUSED: u32 = 10;
+    /// Box tests of a guided walk handed its instance at the bottom level's
+    /// root: the title entered the instance the card hit.
+    pub const ENTERED: u32 = 11;
+    /// Of those, the ones handed the hit's leaf (`bvh::GuideBox::Leaf`).
+    pub const LEAF_GIVEN: u32 = 12;
+    /// Guided walks back at their root with the title's own hit at the
+    /// card's (`bvh::GUIDE_DONE`): on, they end there.
+    pub const REVISIT_DONE: u32 = 13;
+    /// Guided walks that gave up their instance without a box test in it:
+    /// back at the root, or a node other than the bottom level's root
+    /// tested first (the title's mask or culling skipped the instance, or
+    /// it took the root before the instance).
+    pub const DECLINED_INSTANCE: u32 = 14;
+    /// Guided walks back at their root from inside the instance with no
+    /// hit at the card's: the title's code let the triangle go (any-hit,
+    /// culling, a ray on an edge).
+    pub const DECLINED_TRIANGLE: u32 = 15;
+    /// Guided walks, done, whose extent at a later node test is below what
+    /// it was when they were done (once a walk): a nearer hit of the
+    /// title's that ending at the card's would have lost. Must be 0.
+    pub const LATE_COMMIT: u32 = 16;
+    /// The title's triangle hits short of the extent in guided walks once
+    /// done: work an ended walk skips (0 for a walk that commits its nearest
+    /// hit; a program that counts every hit on its way finds them here).
+    pub const LATE_CANDIDATE: u32 = 17;
+    /// The title's triangle tests of the triangle the card hit, in the leaf
+    /// it was handed, and again in the bounded walk after a decline: what
+    /// the three counts after it are of. Past `LEAF_GIVEN`, the title's
+    /// candidate block ran twice for one triangle.
+    pub const LEAF_TESTED: u32 = 18;
+    /// Of those, a distance further from the card's than the walks' slack
+    /// (`bvh::hit_t_off`), a miss among them.
+    pub const T_OFF: u32 = 19;
+    /// Of those, barycentrics (the title's I and J over its denominator)
+    /// further than `bvh::UV_SLACK` from the card's (`bvh::uv_off`).
+    pub const UV_OFF: u32 = 20;
+    /// Of those, a face the title's winding and the card's disagree on
+    /// (`bvh::facing_off`).
+    pub const FACING_OFF: u32 = 21;
+    /// Node tests of guided walks until they are done: with
+    /// [`GUIDED`] the tests a walk on makes.
+    pub const VISITS: u32 = 22;
+    /// Guided walks past `bvh::LONG_WALK` node tests before done (a loop
+    /// through the root handed back, or the title's restart).
+    pub const LONG: u32 = 23;
+    /// Walks traced with the native query (`native.rs`): the card drives
+    /// them. Native modes only.
+    pub const NATIVE: u32 = 24;
+    /// Commits passed on to the card: the title's extent shortened at a
+    /// candidate it was handed, at `bvh::arrived`.
+    pub const COMMITS: u32 = 25;
+    /// Lanes that left the driven walk after its trace (an anomaly, or a node
+    /// they were not sent to): the title's own walk ran on from the origin.
+    pub const NAT_OWN: u32 = 26;
+    /// Instances the title entered that the recognised instance mask would
+    /// have hidden (`VICTORY_RT_HW_MASK`).
+    pub const MASK_WRONG: u32 = 27;
+    /// Box and triangle tests of a driven walk in one of its states past the
+    /// first test (`bvh::NAT_TOP`, `NAT_ENTER`, `NAT_LEAF`, `NAT_DONE`).
+    pub const ROUNDS: u32 = 28;
+    /// Walks whose row held the node and whose seal word said the slot is
+    /// not whole: they run as the console's.
+    pub const NOT_WHOLE: u32 = 29;
+    /// Title hits short of the extent in `bvh::NAT_AFTER` (check native):
+    /// an upper bound of what the driven walk lost.
+    pub const NATIVE_LOST: u32 = 30;
+}
+const _: () = assert!(rt_count::NATIVE_LOST + 1 == RT_COUNTS);
+
+/// Ray flags of DXR (`RAY_FLAG_*`), for [`Shader::ray_query`] and
+/// [`Shader::trace_ray_inline`].
+pub mod ray_flags {
+    pub const NONE: u32 = 0;
+    pub const FORCE_OPAQUE: u32 = 0x01;
+    pub const FORCE_NON_OPAQUE: u32 = 0x02;
+    pub const ACCEPT_FIRST_HIT_AND_END_SEARCH: u32 = 0x04;
+    pub const SKIP_CLOSEST_HIT_SHADER: u32 = 0x08;
+    pub const CULL_BACK_FACING_TRIANGLES: u32 = 0x10;
+    pub const CULL_FRONT_FACING_TRIANGLES: u32 = 0x20;
+    pub const CULL_OPAQUE: u32 = 0x40;
+    pub const CULL_NON_OPAQUE: u32 = 0x80;
+    pub const SKIP_TRIANGLES: u32 = 0x100;
+    pub const SKIP_PROCEDURAL_PRIMITIVES: u32 = 0x200;
+}
+
+/// What a ray query's `CommittedStatus` says (`COMMITTED_*`).
+pub mod committed {
+    /// Nothing was committed: `CommittedRayT` is the trace's TMax.
+    pub const NOTHING: u32 = 0;
+    pub const TRIANGLE_HIT: u32 = 1;
+    pub const PROCEDURAL_PRIMITIVE_HIT: u32 = 2;
+}
+
+/// What a ray query's `CandidateType` says (`CANDIDATE_*`).
+pub mod candidate {
+    pub const NON_OPAQUE_TRIANGLE: u32 = 0;
+    pub const PROCEDURAL_PRIMITIVE: u32 = 1;
+}
+
+/// A ray query's state read with one scalar (`dx.op.rayQuery_StateScalar`),
+/// by its DXIL opcode. The result type is [`Query::kind`]'s.
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Query {
+    CommittedStatus = 184,
+    CandidateType = 185,
+    CandidateProceduralPrimitiveNonOpaque = 190,
+    CandidateTriangleFrontFace = 191,
+    CommittedTriangleFrontFace = 192,
+    RayFlags = 195,
+    RayTMin = 198,
+    CandidateTriangleRayT = 199,
+    CommittedRayT = 200,
+    CandidateInstanceIndex = 201,
+    CandidateInstanceId = 202,
+    CandidateGeometryIndex = 203,
+    CandidatePrimitiveIndex = 204,
+    CommittedInstanceIndex = 207,
+    CommittedInstanceId = 208,
+    CommittedGeometryIndex = 209,
+    CommittedPrimitiveIndex = 210,
+    CandidateInstanceContribution = 214,
+    CommittedInstanceContribution = 215,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The states of ray queries this thread's shaders read
+    /// ([`Shader::query`]), in order: the tests take them to see what a
+    /// lowering reads.
+    pub(crate) static TEST_QUERIES: std::cell::RefCell<Vec<Query>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The type a [`Query`] returns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum QueryKind {
+    Bool,
+    Int,
+    Float,
+}
+
+impl Query {
+    /// The result's type, as DXC declares the opcode: the front faces and
+    /// the procedural candidate's opacity are `i1`, TMin and the two
+    /// distances `float`, everything else `i32`.
+    pub fn kind(self) -> QueryKind {
+        match self {
+            Query::CandidateProceduralPrimitiveNonOpaque
+            | Query::CandidateTriangleFrontFace
+            | Query::CommittedTriangleFrontFace => QueryKind::Bool,
+            Query::RayTMin | Query::CandidateTriangleRayT | Query::CommittedRayT => QueryKind::Float,
+            _ => QueryKind::Int,
+        }
+    }
+}
+
+/// A ray query's state read one component at a time
+/// (`dx.op.rayQuery_StateVector.f32`), by its DXIL opcode: barycentrics
+/// have two components, the rest three.
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum QueryVector {
+    CandidateTriangleBarycentrics = 193,
+    CommittedTriangleBarycentrics = 194,
+    WorldRayOrigin = 196,
+    WorldRayDirection = 197,
+    CandidateObjectRayOrigin = 205,
+    CandidateObjectRayDirection = 206,
+    CommittedObjectRayOrigin = 211,
+    CommittedObjectRayDirection = 212,
+}
+
+impl QueryVector {
+    /// How many components it has.
+    pub fn components(self) -> u8 {
+        match self {
+            QueryVector::CandidateTriangleBarycentrics | QueryVector::CommittedTriangleBarycentrics => 2,
+            _ => 3,
+        }
+    }
+}
+
+/// The ray of one [`Shader::trace_ray_inline`], as floats: DXR's `RayDesc`.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct RayDesc {
+    pub origin: [V; 3],
+    pub t_min: V,
+    pub direction: [V; 3],
+    pub t_max: V,
+}
 
 /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
 pub(crate) mod flags {
@@ -121,6 +476,8 @@ pub(crate) mod flags {
     pub const UAVS_EVERY_STAGE: u64 = 1 << 16;
     pub const ROVS: u64 = 1 << 18;
     pub const WAVE_OPS: u64 = 1 << 19;
+    /// Inline ray tracing (RayQuery, raytracing tier 1.1).
+    pub const RAY_QUERY: u64 = 1 << 25;
     pub const BARYCENTRICS: u64 = 1 << 22;
     pub const INT64: u64 = 1 << 20;
     pub const ATOMIC_TYPED64: u64 = 1 << 27;
@@ -198,6 +555,27 @@ thread_local! {
 pub fn set_raw_views(first: u32) {
     debug_assert!(first == 0 || first.is_power_of_two());
     RAW_VIEWS.store(first, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For a test's thread alone: [`constants_raw`].
+    pub(crate) static CONSTANTS_RAW_HERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Renderer port 5 (`VICTORY_PORT_CBV=1`; off by default): constant buffers are read as raw
+/// bytes, a table's through the raw twin of its slot ([`raw_views`]), a root one as a root SRV,
+/// so the host can give the card the title's bytes where they are (16-byte aligned, which a
+/// constant buffer view cannot take) instead of a copy made at every submission. The host's
+/// views must follow: the twin of every constant buffer's slot a raw view of its bytes. Part of
+/// the translation: the shader cache keys on the switch.
+pub fn constants_raw() -> bool {
+    #[cfg(test)]
+    if let Some(on) = CONSTANTS_RAW_HERE.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_PORT_CBV").is_ok_and(|v| v.trim() == "1"))
 }
 
 /// See [`RAW_VIEWS`]: where shaders translated now read the buffers they pick (0: in place).
@@ -540,6 +918,116 @@ impl Shader {
         self.annotate(block, h, props.0, props.1)
     }
 
+}
+
+/// Inline ray tracing (RayQuery): what the walks that ask the card's ray
+/// tracing cores are made of (the tests make them too).
+impl Shader {
+    /// The handle of a DXR acceleration structure (an RTAS view) at view
+    /// heap slot `index`; `nonuniform` when the index may differ between
+    /// lanes. The index is the host word [`USER_RT_VIEWS`] plus a slot below
+    /// [`RT_SLOTS`], inside the host's heap already: it is not clamped to the
+    /// heap's null slot ([`set_view_heap_limit`]), which holds no RTAS view
+    /// and could not be traced.
+    pub fn structure_handle(&mut self, block: usize, index: V, nonuniform: bool) -> V {
+        // (16: the RTAccelerationStructure resource kind, as DXC annotates it)
+        self.heap_handle_at(block, index, false, nonuniform, (16, 0), true)
+    }
+
+    /// A ray query (`dx.op.allocateRayQuery`), made in the entry block as
+    /// DXC makes it: `fixed` the ray flags every trace of it has besides its
+    /// own (HLSL's `RayQuery<flags>`), a constant. The query is the `i32` the
+    /// other ray query calls take.
+    pub fn ray_query(&mut self, fixed: u32) -> V {
+        let block = self.entry;
+        let fixed = self.m.i32(fixed);
+        self.flags |= flags::RAY_QUERY;
+        let i32t = self.t.i32;
+        // (NoUnwind: a call with an effect, never merged with another one)
+        self.op(block, "allocateRayQuery", Attr::NoUnwind, i32t, 178, &[fixed])
+    }
+
+    /// `TraceRayInline`: the query begins a walk of `structure` (a handle
+    /// from [`Shader::structure_handle`]) with `ray_flags` (an `i32`, or'ed
+    /// with the query's own), the instance mask `mask` (an `i32`, its low
+    /// byte counts) and `ray`. Nothing is walked until [`Shader::proceed`].
+    pub fn trace_ray_inline(&mut self, block: usize, query: V, structure: V, ray_flags: V, mask: V, ray: &RayDesc) {
+        self.flags |= flags::RAY_QUERY;
+        let void = self.t.void;
+        let [ox, oy, oz] = ray.origin;
+        let [dx, dy, dz] = ray.direction;
+        let args = [query, structure, ray_flags, mask, ox, oy, oz, ray.t_min, dx, dy, dz, ray.t_max];
+        self.op(block, "rayQuery_TraceRayInline", Attr::NoUnwind, void, 179, &args);
+    }
+
+    /// `Proceed`: walks on to the next candidate the program must decide (a
+    /// non-opaque triangle or a procedural primitive) and says whether there
+    /// is one (`i1`); false once the walk is over. It changes the query's
+    /// state: a read of it before is never the same value as one after.
+    /// Branch on the result and nothing else: read as a value (extended,
+    /// selected on) it was 0 on the RTX 5090 even where the branch on it
+    /// was taken (`rayquery_tests.rs`); what the walk did is learnt from the
+    /// edges taken.
+    pub fn proceed(&mut self, block: usize, query: V) -> V {
+        self.flags |= flags::RAY_QUERY;
+        let i1 = self.t.i1;
+        self.op(block, "rayQuery_Proceed.i1", Attr::NoUnwind, i1, 180, &[query])
+    }
+
+    /// `Abort`: the walk is over; the committed hit stays what it is.
+    pub fn abort(&mut self, block: usize, query: V) {
+        self.flags |= flags::RAY_QUERY;
+        let void = self.t.void;
+        self.op(block, "rayQuery_Abort", Attr::NoUnwind, void, 181, &[query]);
+    }
+
+    /// `CommitNonOpaqueTriangleHit`: the candidate triangle becomes the
+    /// committed hit, at its own distance.
+    pub fn commit_triangle(&mut self, block: usize, query: V) {
+        self.flags |= flags::RAY_QUERY;
+        let void = self.t.void;
+        self.op(block, "rayQuery_CommitNonOpaqueTriangleHit", Attr::NoUnwind, void, 182, &[query]);
+    }
+
+    /// `CommitProceduralPrimitiveHit`: the candidate procedural primitive
+    /// becomes the committed hit at distance `t` (a `float` the program
+    /// works out; DXR takes it between TMin and the committed distance).
+    pub fn commit_procedural(&mut self, block: usize, query: V, t: V) {
+        self.flags |= flags::RAY_QUERY;
+        let void = self.t.void;
+        self.op(block, "rayQuery_CommitProceduralPrimitiveHit", Attr::NoUnwind, void, 183, &[query, t]);
+    }
+
+    /// One scalar of the query's state (`rayQuery_StateScalar`), of
+    /// [`Query::kind`]'s type. A read of the state: two reads in a block
+    /// with nothing between that changes it are one value; a
+    /// [`Shader::proceed`] or a commit between them keeps them apart.
+    pub fn query(&mut self, block: usize, query: V, what: Query) -> V {
+        self.flags |= flags::RAY_QUERY;
+        // (the tests see which states a lowering reads)
+        #[cfg(test)]
+        TEST_QUERIES.with_borrow_mut(|read| read.push(what));
+        let (name, ty) = match what.kind() {
+            QueryKind::Bool => ("rayQuery_StateScalar.i1", self.t.i1),
+            QueryKind::Int => ("rayQuery_StateScalar.i32", self.t.i32),
+            QueryKind::Float => ("rayQuery_StateScalar.f32", self.t.f32),
+        };
+        self.op(block, name, Attr::ReadOnly, ty, what as u32, &[query])
+    }
+
+    /// Component `component` of a vector of the query's state
+    /// (`rayQuery_StateVector.f32`), a `float`. A component past the
+    /// vector's last reads its last one (DXIL refuses one past it).
+    pub fn query_vector(&mut self, block: usize, query: V, what: QueryVector, component: u8) -> V {
+        self.flags |= flags::RAY_QUERY;
+        let component = self.m.i8(component.min(what.components() - 1));
+        let f32t = self.t.f32;
+        self.op(block, "rayQuery_StateVector.f32", Attr::ReadOnly, f32t, what as u32, &[query, component])
+    }
+
+}
+
+impl Shader {
     /// The finished container.
     pub fn finish(mut self) -> Vec<u8> {
         if self.pixel {
@@ -580,6 +1068,7 @@ impl Shader {
                 (flags::RESOURCE_HEAP, used.heap_views),
                 (flags::SAMPLER_HEAP, used.heap_samplers),
                 (flags::ATOMIC_TYPED64 | flags::ATOMIC_HEAP64, used.atomic64),
+                (flags::RAY_QUERY, used.ray_query),
             ] {
                 if !used {
                     self.flags &= !flag;
@@ -805,6 +1294,16 @@ impl Shader {
             self.m.named_md("dx.viewIdState", vec![view_node]);
         }
 
+        // DXIL requires every signature element packed into the same row to
+        // share one interpolation mode. Integer / SV_IsFrontFace elements must
+        // stay constant (1); otherwise a read element's mode wins over unread
+        // siblings in the same row.
+        if self.pixel {
+            reconcile_row_interp(&mut self.inputs);
+        } else if graphics {
+            reconcile_row_interp(&mut self.outputs);
+        }
+
         let sigs = if graphics {
             let ins = self.signature_md(self.inputs.clone());
             let outs = self.signature_md(self.outputs.clone());
@@ -892,6 +1391,7 @@ impl Shader {
         self.m.named_md("dx.shaderModel", vec![sm]);
         self.m.named_md("dx.entryPoints", vec![entry]);
 
+        self.m.single_latches();
         let bitcode = self.m.write();
         super::bitcode::census::note(&self.m, &bitcode);
         let mut dxil = Vec::with_capacity(24 + bitcode.len());
@@ -939,6 +1439,10 @@ impl Shader {
         }
         if self.flags & flags::ATOMIC_HEAP64 != 0 {
             features |= 0x1000_0000;
+        }
+        // (Raytracing_Tier_1_1: the device must have inline ray tracing)
+        if self.flags & flags::RAY_QUERY != 0 {
+            features |= 0x10_0000;
         }
         let sfi0 = features.to_le_bytes();
         let isg1 = container::signature(&self.inputs, true);
@@ -1018,5 +1522,75 @@ impl Shader {
             list.push(Some(self.m.md_node(ops)));
         }
         Some(self.m.md_node(list))
+    }
+}
+
+/// Ensures elements sharing a signature row declare one DXIL interpolation
+/// mode. Any integer or `SV_IsFrontFace` element forces the row to `constant`
+/// (`1`); otherwise, a used element's mode overrides unread siblings.
+fn reconcile_row_interp(elems: &mut [SigElement]) {
+    let mut row_mode: crate::structure::Map<u32, (bool, Option<u8>)> =
+        crate::structure::Map::default();
+    for e in elems.iter() {
+        let Some(row) = e.row else { continue };
+        if e.interp == 0 {
+            continue;
+        }
+        let entry = row_mode.entry(row).or_insert((false, None));
+        if e.kind == 13 || e.comp != 9 {
+            entry.0 = true;
+        } else if e.usage != 0 && entry.1.is_none() {
+            entry.1 = Some(e.interp);
+        }
+    }
+    for e in elems.iter_mut() {
+        let Some(row) = e.row else { continue };
+        if e.interp == 0 {
+            continue;
+        }
+        if let Some(&(force_const, used_mode)) = row_mode.get(&row) {
+            if force_const {
+                e.interp = 1;
+            } else if e.usage == 0
+                && let Some(m) = used_mode
+            {
+                e.interp = m;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn elem(name: &str, kind: u8, comp: u8, interp: u8, row: u32, col: u8, usage: u8) -> SigElement {
+        SigElement {
+            name: name.into(),
+            index: 0,
+            kind,
+            comp,
+            interp,
+            row: Some(row),
+            col,
+            cols: 1,
+            usage,
+            half: false,
+        }
+    }
+
+    #[test]
+    fn reconcile_row_interp_matches_constant_and_used_siblings() {
+        let mut elems = vec![
+            elem("TEXCOORD", 0, 9, 2, 7, 0, 0),
+            elem("SV_IsFrontFace", 13, 5, 1, 7, 1, 1),
+            elem("TEXCOORD", 0, 9, 2, 8, 0, 0),
+            elem("TEXCOORD", 0, 9, 3, 8, 1, 1),
+        ];
+        reconcile_row_interp(&mut elems);
+        assert_eq!(elems[0].interp, 1);
+        assert_eq!(elems[1].interp, 1);
+        assert_eq!(elems[2].interp, 3);
+        assert_eq!(elems[3].interp, 3);
     }
 }

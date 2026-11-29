@@ -21,7 +21,18 @@ memchr.workspace = true
 clap.workspace = true
 walkdir.workspace = true
 
+[dev-dependencies]
+tempfile.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+# The main monitor's size, for the output size's default (`native_1440p::size`).
+windows-sys = { workspace = true, features = ["Win32_UI_WindowsAndMessaging"] }
+
 [features]
+# Kept so the release steps that build victory-win10.exe with it still work.
+# Every build now asks Windows for the D3D12 runtime in a `D3D12` folder beside
+# the exe, at that file's version, or for Windows' own without one (main.rs).
+agility = []
 # Debug-level logs and the debugging switches (frame capture, stack dumps,
 # the host debug layer, scripted keys). Off in a plain release build.
 diagnostics = [
@@ -30,6 +41,10 @@ diagnostics = [
     "victory-loader/diagnostics",
     "victory-shader/diagnostics",
 ]
+# The A/B switches (`VICTORY_AB`) in a build without the rest of diagnostics.
+ab = ["victory-hle/ab"]
+# mimalloc and `VICTORY_HEAP=mi` (victory-gpu's `mimalloc`); not in the shipped build.
+mimalloc = ["victory-hle/mimalloc"]
 
 [lints]
 workspace = true

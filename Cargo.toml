@@ -7,7 +7,7 @@ exclude = ["tests/fixtures"]
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.88"
+rust-version = "1.98"
 license = "GPL-3.0-or-later"
 publish = false
 
@@ -43,48 +43,52 @@ walkdir = "2.5.1"
 tempfile = "3.27.0"
 # Opus decoding for the console's audio decoder (BSD-3-Clause, pure Rust).
 opus-pure = "0.2.4"
+# The allocator `VICTORY_HEAP=mi` selects in builds with victory-gpu's `mimalloc` feature (MIT, C library built by cc; no `override` feature, so only our
+# global allocator uses it).
+mimalloc = { version = "0.1.52", default-features = false }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
 unused_must_use = "deny"
 dead_code = "allow"
-dropping_copy_types = "allow"
-unused_assignments = "allow"
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
-# This fork: style lints let through until the newer code is tidied
+# This fork: two style lints are let through until the newer code is tidied
 # (tuple-heavy signatures and indexed loops in the translator and GPU side).
 type_complexity = "allow"
 needless_range_loop = "allow"
 chunks_exact_to_as_chunks = "allow"
 sliced_string_as_bytes = "allow"
 collapsible_match = "allow"
+collapsible_if = "allow"
 manual_clamp = "allow"
 implicit_saturating_sub = "allow"
 min_max = "allow"
-manual_is_multiple_of = "allow"
 precedence = "allow"
-missing_transmute_annotations = "allow"
-unusual_byte_groupings = "allow"
-unnecessary_sort_by = "allow"
-needless_borrow = "allow"
-doc_lazy_continuation = "allow"
-large_enum_variant = "allow"
-double_ended_iterator_last = "allow"
-too_many_arguments = "allow"
-needless_lifetimes = "allow"
-drop_non_drop = "allow"
-wrong_self_convention = "allow"
-assertions_on_constants = "allow"
-identity_op = "allow"
+while_immutable_condition = "allow"
+redundant_closure = "allow"
 cloned_ref_to_slice_refs = "allow"
-blocks_in_conditions = "allow"
+too_many_arguments = "allow"
+int_plus_one = "allow"
+absurd_extreme_comparisons = "allow"
+assertions_on_constants = "allow"
+bool_assert_comparison = "allow"
+derivable_impls = "allow"
+drop_non_drop = "allow"
+identity_op = "allow"
 items_after_test_module = "allow"
-unnecessary_get_then_check = "allow"
+manual_contains = "allow"
+manual_is_multiple_of = "allow"
+manual_range_patterns = "allow"
+needless_borrow = "allow"
+neg_cmp_op_on_partial_ord = "allow"
+question_mark = "allow"
+result_large_err = "allow"
 unnecessary_cast = "allow"
-mem_replace_with_default = "allow"
-if_same_then_else = "allow"
+unnecessary_lazy_evaluations = "allow"
+unnecessary_sort_by = "allow"
+useless_vec = "allow"
 # Upstream warns on unsafe blocks without a SAFETY comment; eleven blocks in
 # this fork's newer GPU code still lack one.
 undocumented_unsafe_blocks = "allow"
@@ -96,6 +100,13 @@ opt-level = 2
 
 [profile.release]
 debug = "line-tables-only"
+# Thin LTO lets the hot translator calls inline across crates; it changes no output byte.
+lto = "thin"
+
+# One codegen unit for the translator: the lowering and the optimiser call each other all the time and
+# the default 16 units cut inlining between them. The only cost is a longer build of this crate.
+[profile.release.package.victory-shader]
+codegen-units = 1
 
 # The development build: release code generation plus the `diagnostics`
 # feature (`cargo build --profile diag -p victory --features diagnostics`),

@@ -155,7 +155,7 @@ static STALE: Mutex<BTreeMap<(u64, u64), Stale>> = Mutex::new(BTreeMap::new());
 pub(super) fn record(
     host: &Host,
     list: &ID3D12GraphicsCommandList,
-    dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, usize)>)],
+    dirty: &[(std::sync::Arc<Shadow>, crate::shadow::DirtyRanges)],
 ) -> Option<Looks> {
     let mut noted = std::mem::take(&mut *NOTED.lock().unwrap_or_else(|e| e.into_inner()));
     let mut all: Vec<(std::sync::Arc<Shadow>, Taken)> = Vec::new();
@@ -201,7 +201,7 @@ pub(super) fn record(
             .filter(|(s, _)| seen.insert(std::sync::Arc::as_ptr(s) as usize))
             .map(|(s, _)| transition(&s.buffer, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST))
             .collect();
-        list.ResourceBarrier(&done);
+        crate::barstat::rb(list, &done);
     }
     Some(Looks {
         found: (found, answers as usize),
@@ -294,6 +294,14 @@ pub(super) fn fetched(copy: u64, at: usize) {
     known.entry(copy).or_default().fetched.insert(at / PIECE, crate::frame::current());
 }
 
+/// Keeps what is known of the copies `live` names and lets the rest go: an
+/// id is never given to another copy, so what was known of a copy that is
+/// gone is never asked for again.
+fn forget_gone(known: &mut BTreeMap<u64, Known>, live: impl IntoIterator<Item = u64>) {
+    let live: std::collections::HashSet<u64> = live.into_iter().collect();
+    known.retain(|copy, _| live.contains(copy));
+}
+
 fn known(copy: u64, at: usize) -> String {
     let all = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
     let Some(known) = all.get(&copy) else {
@@ -337,19 +345,21 @@ pub(super) fn reads(runs: &[&HostList]) {
         return;
     }
     let mut crossed = CROSSED.lock().unwrap_or_else(|e| e.into_inner());
+    // a set of refreshes is walked once per call, not once per member per
+    // list: this is a diagnostic count, so a repeat of a set is not recounted.
+    let mut once = super::sets::Once::default();
     for list in runs {
         for step in &list.deferred().copies {
-            let Step::Refresh(shadow, at, len) = step else {
-                continue;
-            };
-            let (from, to) = (*at, *at + *len);
-            if !touches(&all, from, to) {
-                continue;
-            }
-            for (writer, a, b) in &writes {
-                if *a < to && from < *b && !std::sync::Arc::ptr_eq(writer, shadow) {
-                    let e = crossed.1.entry((shadow.span(), writer.span())).or_default();
-                    *e = (e.0 + 1, (*a).max(from), (*b).min(to));
+            for (shadow, at, len) in super::sets::refreshes(step, &mut once) {
+                let (from, to) = (at, at + len);
+                if !touches(&all, from, to) {
+                    continue;
+                }
+                for (writer, a, b) in &writes {
+                    if *a < to && from < *b && !std::sync::Arc::ptr_eq(writer, shadow) {
+                        let e = crossed.1.entry((shadow.span(), writer.span())).or_default();
+                        *e = (e.0 + 1, (*a).max(from), (*b).min(to));
+                    }
                 }
             }
         }
@@ -384,10 +394,18 @@ pub(super) fn order(runs: &[&HostList]) {
         (Vec::new(), Vec::new(), Vec::new());
     let meets = |all: &[(usize, usize)], from: usize, to: usize| all.iter().rev().find(|r| r.0 < to && from < r.1).copied();
     let mut misplaced = MISPLACED.lock().unwrap_or_else(|e| e.into_inner());
+    let mut once = super::sets::Once::default();
     for list in runs {
         for step in &list.deferred().copies {
             match step {
-                Step::Refresh(_, at, len) => read.push((*at, *at + *len)),
+                // a repeat of a set adds ranges its first occurrence added
+                // already, and earlier, and `read` is only searched for an
+                // earlier overlapping range, so skipping it changes nothing.
+                Step::Refresh(..) | Step::RefreshSet(_) => {
+                    for (_, at, len) in super::sets::refreshes(step, &mut once) {
+                        read.push((at, at + len));
+                    }
+                }
                 Step::GpuWrite(_, at, len) => written.push((*at, *at + *len)),
                 &Step::Copy(dst, src, len) => {
                     let mut say = |what: &'static str, range: (usize, usize)| {
@@ -499,11 +517,9 @@ fn run(host: &Host, f: impl FnOnce(&ID3D12GraphicsCommandList)) -> Option<()> {
         list.Close().ok()?;
         let fence: ID3D12Fence = host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok()?;
         let event = CreateEventW(None, false, false, None).ok()?;
-        let cmd: windows::Win32::Graphics::Direct3D12::ID3D12CommandList = list.cast().ok()?;
-        let done = host.with_queue(|queue| {
-            queue.ExecuteCommandLists(&[Some(cmd)]);
-            queue.Signal(&fence, 1).and_then(|()| fence.SetEventOnCompletion(1, event))
-        });
+        crate::host::before_send(&host.queue);
+        host.queue.ExecuteCommandLists(&[Some(list.cast().ok()?)]);
+        let done = host.queue.Signal(&fence, 1).and_then(|()| fence.SetEventOnCompletion(1, event));
         if done.is_ok() {
             WaitForSingleObject(event, INFINITE);
         }
@@ -514,8 +530,15 @@ fn run(host: &Host, f: impl FnOnce(&ID3D12GraphicsCommandList)) -> Option<()> {
 
 /// The words that differ.
 fn look(host: &Host) -> Option<u64> {
-    let pass = pass(host)?;
     let copies = crate::shadow::carded_copies();
+    // (Before anything that can fail. Nothing declares or fetches meanwhile:
+    // what is known of copies that are gone is let go, or `KNOWN` would keep
+    // an entry per copy ever written.)
+    {
+        let mut known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
+        forget_gone(&mut known, copies.iter().map(|s| s.id()));
+    }
+    let pass = pass(host)?;
     // (copy, offset, bytes)
     let mut pieces: Vec<(std::sync::Arc<Shadow>, usize, usize)> = Vec::new();
     for shadow in &copies {
@@ -544,7 +567,7 @@ fn look(host: &Host) -> Option<u64> {
             list.SetComputeRootUnorderedAccessView(3, found.GetGPUVirtualAddress());
             let mut bound = 0;
             for (i, (shadow, at, n)) in pieces.iter().enumerate() {
-                let Some((staging, ..)) = shadow.card_sides() else {
+                let Some((Some(staging), ..)) = shadow.card_sides() else {
                     continue;
                 };
                 if bound != shadow.id() {
@@ -661,6 +684,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn private_upload_fallback_snapshots_only_dirty_bytes() {
+        let Some(host) = host() else { return };
+        let (dest, mapped) = host.shared_buffer(16).expect("test destination");
+        let mut source = [0u8, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+        let mut keep = None;
+        // SAFETY: the destination is mapped for 16 bytes and has no GPU users yet.
+        unsafe { std::ptr::write_bytes(mapped, 0xcc, 16) };
+        run(host, |list| {
+            // SAFETY: these ranges fit both buffers; keep holds the upload through the fence.
+            keep = Some(unsafe { host.snapshot_private_ranges(list, &dest, source.as_ptr(), &[(2, 5), (9, 13)]) });
+            source.fill(0xff);
+        }).expect("GPU copy completed");
+        // SAFETY: the fence in run completed and the mapping is still live.
+        let actual = unsafe { std::slice::from_raw_parts(mapped, 16) };
+        assert_eq!(actual, &[0xcc, 0xcc, 2, 3, 4, 0xcc, 0xcc, 0xcc, 0xcc, 9, 10, 11, 12, 0xcc, 0xcc, 0xcc]);
+    }
+
+    #[test]
     fn notes_are_cut_to_whole_words() {
         // Bytes 5..18 of a copy: the words at 8 and 12.
         let (was, new): (Vec<u8>, Vec<u8>) = ((5..18).collect(), (105..118).collect());
@@ -668,6 +709,25 @@ mod tests {
         let noted = NOTED.lock().unwrap_or_else(|e| e.into_inner()).remove(&u64::MAX).expect("noted");
         let [t] = &noted[..] else { panic!("one piece") };
         assert_eq!((t.at, &t.was[..], &t.new[..]), (8, &was[3..11], &new[3..11]));
+    }
+
+    #[test]
+    fn what_is_known_of_a_copy_that_is_gone_is_let_go() {
+        // (A map of its own: `KNOWN` is the process's.)
+        let mut known = BTreeMap::new();
+        for copy in [3u64, 5, 8] {
+            let of: &mut Known = known.entry(copy).or_default();
+            of.declared.push((0, 64));
+            of.fetched.insert(0, copy);
+        }
+        // 5 is gone; 13 lives and nothing is known of it.
+        forget_gone(&mut known, [8, 3, 13]);
+        assert_eq!(known.keys().copied().collect::<Vec<_>>(), [3, 8]);
+        for (copy, of) in &known {
+            assert_eq!((&of.declared[..], of.fetched.get(&0)), (&[(0, 64)][..], Some(copy)));
+        }
+        forget_gone(&mut known, []);
+        assert!(known.is_empty());
     }
 
     /// The tests below want processes of their own with the relay on: each
@@ -720,7 +780,7 @@ mod tests {
             unsafe {
                 for _ in 0..times {
                     list.list.CopyBufferRegion(&self.1, 0, &self.0, 0, 64 << 20);
-                    list.list.ResourceBarrier(&[
+                    crate::barstat::rb(&list.list, &[
                         transition(&self.1, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON),
                     ]);
                 }
@@ -735,8 +795,7 @@ mod tests {
         unsafe {
             std::ptr::copy_nonoverlapping(bytes.as_ptr(), data, bytes.len());
             list.list.CopyBufferRegion(&shadow.buffer, at as u64, &upload, 0, bytes.len() as u64);
-            list.list
-                .ResourceBarrier(&[transition(&shadow.buffer, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON)]);
+            crate::barstat::rb(&list.list, &[transition(&shadow.buffer, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON)]);
         }
         list.keep(&upload);
     }
@@ -963,8 +1022,7 @@ mod tests {
         // SAFETY: an open list; live buffers.
         unsafe {
             list.list.CopyBufferRegion(out.0, out.1, &shadow.buffer, at as u64, n as u64);
-            list.list
-                .ResourceBarrier(&[transition(&shadow.buffer, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON)]);
+            crate::barstat::rb(&list.list, &[transition(&shadow.buffer, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON)]);
         }
     }
 

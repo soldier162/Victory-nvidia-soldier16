@@ -13,6 +13,9 @@
 
 # Local configuration (contains paths to YOUR files)
 /victory.toml
+/game_dir.txt
+# What scripts\play-foxhound.exe is given when started with no arguments (Steam's "Play")
+/scripts/play-args.txt
 
 # Places people tend to drop data into. Keep data outside the repo instead.
 /game/
@@ -84,7 +87,5 @@ Thumbs.db
 # What the F1 menu saved
 /victory-settings.txt
 /victory-settings.*.txt
-
-# Local captures and run logs
-/capture/
-/*.log
+# A mod's overlay settings (DLSS Enabler writes it into the folder the launcher runs from)
+/imgui.ini

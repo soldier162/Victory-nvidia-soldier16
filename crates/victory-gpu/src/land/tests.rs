@@ -25,8 +25,7 @@ impl Title {
     fn new(len: usize) -> Title {
         // SAFETY: a pagefile section of our own and a view of it.
         unsafe {
-            let section =
-                CreateFileMappingW(-1isize as _, std::ptr::null(), PAGE_READWRITE, 0, len as u32, std::ptr::null());
+            let section = CreateFileMappingW(-1isize as _, std::ptr::null(), PAGE_READWRITE, 0, len as u32, std::ptr::null());
             assert!(!section.is_null());
             let at = MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, len).Value as usize;
             assert_ne!(at, 0);
@@ -172,11 +171,7 @@ fn a_piece_lands_what_the_card_wrote_in_its_parts() {
         for _ in 0..round % 4 {
             let a = random.next() % len;
             let b = (a + random.next() % 200).min(len);
-            parts = parts
-                .into_iter()
-                .flat_map(|(x, y)| [(x, y.min(a)), (x.max(b), y)])
-                .filter(|(x, y)| x < y)
-                .collect();
+            parts = parts.into_iter().flat_map(|(x, y)| [(x, y.min(a)), (x.max(b), y)]).filter(|(x, y)| x < y).collect();
         }
         // SAFETY: inside the view; `kernel_will_write`'s rule for our own
         // writes: the guard goes first.
@@ -279,7 +274,7 @@ fn landings_beside_the_title_and_its_refreshes_lose_nothing() {
                 let part = &mut bytes[block * BLOCK..(block + 1) * BLOCK];
                 // SAFETY: inside the view; whoever writes it meanwhile is
                 // noted, and the block taken again.
-                assert!(unsafe { crate::safecopy::copy(part.as_mut_ptr(), (at + block * BLOCK) as *const u8, BLOCK) });
+                assert!(unsafe { crate::safecopy::copy(part.as_mut_ptr(), (at + block * BLOCK) as *const u8, BLOCK,) });
             }
         }
     };
@@ -293,7 +288,7 @@ fn landings_beside_the_title_and_its_refreshes_lose_nothing() {
                     while !stop.load(Ordering::Relaxed) {
                         // Its own dwords, in every other block (in the rest
                         // only landings change anything).
-                        for i in (w..LEN / 4).step_by(4 * 97).filter(|i| i * 4 / BLOCK % 2 == 0) {
+                        for i in (w..LEN / 4).step_by(4 * 97).filter(|i| (i * 4 / BLOCK).is_multiple_of(2)) {
                             assert_eq!(dword(i).swap(value, Ordering::Relaxed), value - 1, "dword {i}: undone");
                         }
                         value += 1;
@@ -343,7 +338,7 @@ fn landings_beside_the_title_and_its_refreshes_lose_nothing() {
         stop.store(true, Ordering::Relaxed);
         for (w, writer) in writers.into_iter().enumerate() {
             let last = writer.join().expect("nothing undone");
-            for i in (w..LEN / 4).step_by(4 * 97).filter(|i| i * 4 / BLOCK % 2 == 0) {
+            for i in (w..LEN / 4).step_by(4 * 97).filter(|i| (i * 4 / BLOCK).is_multiple_of(2)) {
                 assert_eq!(dword(i).load(Ordering::Relaxed), last);
             }
         }
@@ -424,9 +419,7 @@ fn what_landing_costs() {
                 let all: Vec<(usize, usize, usize)> = pieces
                     .iter()
                     .enumerate()
-                    .map(|(k, &block)| {
-                        (title.at + block * BLOCK, card.as_ptr() as usize + k * BLOCK, held.as_mut_ptr() as usize + block * BLOCK)
-                    })
+                    .map(|(k, &block)| (title.at + block * BLOCK, card.as_ptr() as usize + k * BLOCK, held.as_mut_ptr() as usize + block * BLOCK))
                     .collect();
                 let t = std::time::Instant::now();
                 for landing in all.chunks(COUNT / 15 + 1) {
@@ -467,4 +460,255 @@ fn what_landing_costs() {
         }
         busy.store(false, Ordering::Relaxed);
     });
+}
+
+/// Puts `bytes` into the view `title` over its first bytes, guarded first as
+/// a title's own write would be.
+fn fill(title: &Title, bytes: &[u8]) {
+    // SAFETY: inside the view; `kernel_will_write`'s rule for our own writes.
+    unsafe {
+        crate::watch::writing(title.at, title.len);
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), title.at as *mut u8, bytes.len());
+    }
+}
+
+/// `count` pairs over `len` bytes, distinct dwords, values that differ from
+/// `old`'s at the offset, in an order of their own.
+fn pairs_over(random: &mut Random, old: &[u8], count: usize) -> Vec<[u32; 2]> {
+    let dwords = old.len() / 4;
+    let mut taken = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    while out.len() < count {
+        let d = random.next() % dwords;
+        if taken.insert(d) {
+            let was = u32::from_le_bytes(old[d * 4..d * 4 + 4].try_into().unwrap());
+            out.push([(d * 4) as u32, was ^ (random.next() as u32 | 1)]);
+        }
+    }
+    out
+}
+
+/// What `old` holds after `pairs` are put in it.
+fn after(old: &[u8], pairs: &[[u32; 2]]) -> Vec<u8> {
+    let mut out = old.to_vec();
+    for &[at, value] in pairs {
+        out[at as usize..at as usize + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    out
+}
+
+/// Lands `pairs` into `title` (which holds `old`) through a view of ours,
+/// as often as it takes for the runtime to be changing no mapping
+/// (other tests do, now and then, and then the title's own address is used).
+fn land_beside(title: &Title, old: &[u8], pairs: &[[u32; 2]]) -> (u64, u64, Notes) {
+    for _ in 0..500 {
+        fill(title, old);
+        let mut notes = Notes::default();
+        // SAFETY: the view and pairs of this test; no copy.
+        let (put, away) = unsafe { words(title.at, pairs, &mut notes, std::ptr::null()) };
+        if !notes.pages.is_empty() || pairs.is_empty() {
+            return (put, away, notes);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    panic!("the pairs never went through a view of ours");
+}
+
+/// Every pair's dword holds its value afterwards, the rest holds what it
+/// held, pairs given in any order give the same memory, and the dwords put
+/// are those that changed.
+#[test]
+fn words_land_every_pair_in_any_order() {
+    assert!(crate::safecopy::on());
+    let title = Title::new(2 * BLOCK);
+    let mut random = Random(11);
+    for round in 0..40usize {
+        let old: Vec<u8> = (0..2 * BLOCK).map(|_| random.next() as u8).collect();
+        let count = 1 + random.next() % 3000;
+        let mut pairs = pairs_over(&mut random, &old, count);
+        // Some pairs that put what is there already.
+        for _ in 0..round % 5 {
+            let d = random.next() % (old.len() / 4);
+            if !pairs.iter().any(|p| p[0] as usize == d * 4) {
+                pairs.push([(d * 4) as u32, u32::from_le_bytes(old[d * 4..d * 4 + 4].try_into().unwrap())]);
+            }
+        }
+        let same = pairs.iter().filter(|p| old[p[0] as usize..p[0] as usize + 4] == p[1].to_le_bytes()).count();
+        let expect = after(&old, &pairs);
+        let (put, away, first) = land_beside(&title, &old, &pairs);
+        assert_eq!((put, away), ((pairs.len() - same) as u64, 0), "round {round}");
+        assert!(title.bytes() == &expect[..], "round {round}");
+        // Another order, from the same bytes.
+        for i in (1..pairs.len()).rev() {
+            pairs.swap(i, random.next() % (i + 1));
+        }
+        let (put, away, second) = land_beside(&title, &old, &pairs);
+        assert_eq!((put, away), ((pairs.len() - same) as u64, 0), "round {round}");
+        assert!(title.bytes() == &expect[..], "round {round}, shuffled");
+        // The notes do not depend on the order either.
+        assert_eq!(first.pages, second.pages, "round {round}");
+        assert_eq!(first.spans, second.spans, "round {round}");
+        assert_eq!(first.landed, second.landed, "round {round}");
+    }
+}
+
+/// Dwords that hold their value already are not put and leave no note, on
+/// the view of ours (retried until the runtime changes no mapping, proved by
+/// a landing with one differing pair that does leave a note).
+#[test]
+fn words_that_change_nothing_note_nothing() {
+    assert!(crate::safecopy::on());
+    let title = Title::new(BLOCK);
+    let old: Vec<u8> = (0..BLOCK).map(|i| (i * 7) as u8).collect();
+    let pairs: Vec<[u32; 2]> =
+        (0..BLOCK / 4).step_by(37).map(|d| [(d * 4) as u32, u32::from_le_bytes(old[d * 4..d * 4 + 4].try_into().unwrap())]).collect();
+    let first = u32::from_le_bytes(old[0..4].try_into().unwrap());
+    for _ in 0..500 {
+        fill(&title, &old);
+        let mut notes = Notes::default();
+        // SAFETY: the view and pairs of this test.
+        let got = unsafe { words(title.at, &pairs, &mut notes, std::ptr::null()) };
+        assert_eq!(got, (0, 0));
+        assert!(notes.pages.is_empty() && notes.spans.is_empty() && notes.landed.is_empty());
+        assert!(title.bytes() == &old[..]);
+        // The proof that the view was used: a change leaves a note.
+        let mut probe = Notes::default();
+        // SAFETY: as above.
+        let got = unsafe { words(title.at, &[[0, !first]], &mut probe, std::ptr::null()) };
+        assert_eq!(got, (1, 0));
+        if !probe.pages.is_empty() {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    panic!("the pairs never went through a view of ours");
+}
+
+/// A 64 KiB block with a page of our view and a page that is not there and
+/// has no view: the block is noted as landed with no copy (it has a page the
+/// copy does not hold); with the missing page left out it is noted with the
+/// copy.
+#[test]
+fn words_note_no_copy_for_a_block_with_a_missing_page() {
+    assert!(crate::safecopy::on());
+    // A view of two pages: the rest of its 64 KiB block is address space of
+    // ours that nothing is mapped in.
+    let title = Title::new(2 * PAGE);
+    let old = vec![0u8; 2 * PAGE];
+    let marker = 0x1000 as *const crate::shadow::Shadow;
+    let with_missing = [[8u32, 1], [2 * PAGE as u32 + 8, 2]];
+    let without = [[8u32, 1]];
+    let mut seen = (false, false);
+    for _ in 0..500 {
+        fill(&title, &old);
+        let mut notes = Notes::default();
+        // SAFETY: the view of this test and an address of the same block that is not mapped.
+        let (put, away) = unsafe { words(title.at, &with_missing, &mut notes, marker) };
+        if notes.pages.is_empty() {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            continue;
+        }
+        assert_eq!((put, away), (1, 1));
+        assert_eq!(notes.landed, [(title.at / BLOCK, std::ptr::null())]);
+        seen.0 = true;
+        fill(&title, &old);
+        let mut notes = Notes::default();
+        // SAFETY: the view of this test.
+        let (put, away) = unsafe { words(title.at, &without, &mut notes, marker) };
+        if notes.pages.is_empty() {
+            continue;
+        }
+        assert_eq!((put, away), (1, 0));
+        assert_eq!(notes.landed, [(title.at / BLOCK, marker)]);
+        seen.1 = true;
+        break;
+    }
+    assert_eq!(seen, (true, true), "the pairs never went through a view of ours");
+}
+
+/// A pair off 4 bytes, in its offset or in the address it lands at, is
+/// dropped (not counted as missing), and the pairs beside it land.
+#[test]
+fn words_off_four_bytes_are_dropped() {
+    assert!(crate::safecopy::on());
+    let title = Title::new(BLOCK);
+    let old = vec![0u8; BLOCK];
+    let pairs = [[8u32, 0xAAAA_AAAA], [10, 0xBBBB_BBBB], [13, 0xCCCC_CCCC], [16, 0xDDDD_DDDD]];
+    let (put, away, _) = land_beside(&title, &old, &pairs);
+    // (The two dropped are logged, not counted: the caller's counter is of missing pages.)
+    assert_eq!((put, away), (2, 0));
+    let mut expect = old.clone();
+    expect[8..12].copy_from_slice(&0xAAAA_AAAAu32.to_le_bytes());
+    expect[16..20].copy_from_slice(&0xDDDD_DDDDu32.to_le_bytes());
+    assert!(title.bytes() == &expect[..]);
+    // A copy that begins off 4 bytes: nothing of it lands.
+    fill(&title, &old);
+    let mut notes = Notes::default();
+    // SAFETY: the view and pairs of this test.
+    let got = unsafe { words(title.at + 2, &[[0, 1], [4, 2]], &mut notes, std::ptr::null()) };
+    assert_eq!(got, (0, 0));
+    assert!(title.bytes() == &old[..] && notes.pages.is_empty());
+    // And no pairs at all.
+    // SAFETY: as above.
+    assert_eq!(unsafe { words(title.at, &[], &mut notes, std::ptr::null()) }, (0, 0));
+}
+
+/// The notes hold each page that was stored into once, ascending, a span
+/// for each inside the pairs' range, and each 64 KiB block once, noted as
+/// landed through the copy it was given.
+#[test]
+fn words_note_each_page_and_block_once() {
+    assert!(crate::safecopy::on());
+    let title = Title::new(3 * BLOCK);
+    let old = vec![0u8; 3 * BLOCK];
+    // Block 0: pages 1 and 2 (two dwords in page 1); block 1: page 0 alone;
+    // block 2: nothing.
+    let pairs = [[PAGE as u32 + 8, 1], [PAGE as u32 + 100, 2], [2 * PAGE as u32, 3], [BLOCK as u32, 4]];
+    let marker = 0x1000 as *const crate::shadow::Shadow;
+    let mut got = None;
+    for _ in 0..500 {
+        fill(&title, &old);
+        let mut notes = Notes::default();
+        // SAFETY: the view and pairs of this test; `marker` is only noted.
+        let (put, away) = unsafe { words(title.at, &pairs, &mut notes, marker) };
+        assert_eq!((put, away), (4, 0));
+        if !notes.pages.is_empty() {
+            got = Some(notes);
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    let notes = got.expect("a view of ours");
+    let page = title.at / PAGE;
+    assert_eq!(notes.pages, [page + 1, page + 2, page + 16]);
+    let at = title.at;
+    assert_eq!(notes.spans, [(at + PAGE + 8, PAGE - 8), (at + 2 * PAGE, PAGE), (at + BLOCK, 4)]);
+    assert_eq!(notes.landed, [(at / BLOCK, marker), (at / BLOCK + 1, marker)]);
+}
+
+/// Through the title's own address (memory that is no view): pairs land,
+/// the guards are opened first, a page that is not there is counted and the
+/// pairs on it are not stored, and nothing is noted.
+#[test]
+fn words_through_the_titles_address_count_missing_pages() {
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, VirtualAlloc, VirtualFree};
+    assert!(crate::safecopy::on());
+    // SAFETY: a reservation of ours; two pages of it committed, the third not.
+    let at = unsafe { VirtualAlloc(std::ptr::null(), BLOCK, MEM_RESERVE, PAGE_NOACCESS) } as usize;
+    assert_ne!(at, 0);
+    // SAFETY: inside the reservation.
+    assert!(!unsafe { VirtualAlloc(at as _, 2 * PAGE, MEM_COMMIT, PAGE_READWRITE) }.is_null());
+    let mut notes = Notes::default();
+    let pairs = [[4u32, 7], [PAGE as u32 + 4092, 8], [2 * PAGE as u32 + 8, 9], [2 * PAGE as u32 + 16, 10], [0, 0]];
+    // SAFETY: the reservation, with a page of it not committed (it is not a view of the title's, so the title's own address is used).
+    let got = unsafe { words(at, &pairs, &mut notes, std::ptr::null()) };
+    assert_eq!(got, (2, 2));
+    // SAFETY: committed.
+    let held = unsafe { std::slice::from_raw_parts(at as *const u8, 2 * PAGE) };
+    assert_eq!(&held[4..8], &7u32.to_le_bytes());
+    assert_eq!(&held[PAGE + 4092..PAGE + 4096], &8u32.to_le_bytes());
+    assert_eq!(&held[0..4], &[0; 4]);
+    assert!(notes.pages.is_empty() && notes.landed.is_empty());
+    // SAFETY: our reservation.
+    unsafe { VirtualFree(at as _, 0, MEM_RELEASE) };
 }

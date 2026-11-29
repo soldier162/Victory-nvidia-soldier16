@@ -84,6 +84,7 @@ fn build(words: &[u32], buffers: bool) -> HostShader {
         root_srvs: lowered.root_srvs,
         root_uavs: lowered.root_uavs,
         root_indexed_views: Vec::new(),
+        ray_tracing: Default::default(),
     };
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
         v.validate(&mut shader.dxil.clone())
@@ -174,6 +175,22 @@ fn lanes_sample_the_texture_their_if_else_arm_chose() {
         let want: Vec<f32> = (0..32).map(|l| if l < 16 { 1.0 } else { 2.0 }).collect();
         assert_eq!(red, want, "{label}");
     }
+}
+
+/// With `VICTORY_SAMPLED_MARKS=1` a sample through a slot picked from the
+/// heap marks the slot in our root UAV, and the shader still validates
+/// (`build`); without it there is no such view.
+#[test]
+fn a_picked_texture_marks_its_slot_with_sampled_marks() {
+    use super::shader::SLOT_SAMPLED;
+    use crate::resource::tests::WATERFALL_JOINED_MIXED_WAVE32;
+    let off = build(WATERFALL_JOINED_MIXED_WAVE32, false);
+    assert!(!off.root_uavs.contains(&SLOT_SAMPLED));
+    super::lower::SAMPLED_MARKS_HERE.set(Some(true));
+    let on = build(WATERFALL_JOINED_MIXED_WAVE32, false);
+    super::lower::SAMPLED_MARKS_HERE.set(None);
+    assert!(on.root_uavs.contains(&SLOT_SAMPLED));
+    assert_ne!(on.dxil, off.dxil);
 }
 
 #[test]
@@ -386,6 +403,7 @@ fn immediate_sampler_chosen_by_control_flow() {
             root_srvs: lowered.root_srvs,
             root_uavs: lowered.root_uavs,
             root_indexed_views: Vec::new(),
+            ray_tracing: Default::default(),
         };
         if let Ok(mut v) =
             validator::Validator::load(validator::Validator::default_path().as_deref())

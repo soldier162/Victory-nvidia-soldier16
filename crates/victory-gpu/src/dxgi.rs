@@ -193,6 +193,7 @@ static DEVICE_FUNCTIONS: Table<32> = {
     f[7] = device_adapter as *const (); // 0x38
     Table(f)
 };
+const _: () = assert!(object::slots(&DEVICE_FUNCTIONS) >= object::console_slots::DXGI_DEVICE);
 
 /// IUnknown 3, object 4, adapter 3 + 1 + 1.
 static ADAPTER_FUNCTIONS: Table<24> = {
@@ -203,15 +204,17 @@ static ADAPTER_FUNCTIONS: Table<24> = {
     f[8] = adapter_description as *const (); // 0x40
     Table(f)
 };
+const _: () = assert!(object::slots(&ADAPTER_FUNCTIONS) >= object::console_slots::ADAPTER);
 
 /// IUnknown 3, object 4, factory 5 + 2 + 11.
-static FACTORY_FUNCTIONS: Table<32> = {
-    let mut f = object::missing_table::<FACTORY, 32>();
+static FACTORY_FUNCTIONS: Table<40> = {
+    let mut f = object::missing_table::<FACTORY, 40>();
     f[0] = factory_query as *const ();
     f[7] = factory_adapters as *const (); // 0x38
     f[12] = factory_adapters as *const (); // 0x60, the same for version 1
     Table(f)
 };
+const _: () = assert!(object::slots(&FACTORY_FUNCTIONS) >= object::console_slots::FACTORY);
 
 /// A display mode as the console lists it: size, refresh rate (numerator,
 /// denominator), format, scanline order, scaling, flags.
@@ -232,6 +235,10 @@ const _: () = assert!(size_of::<Mode>() == 32);
 /// Series X on a 1080p set lists a 1080p mode), else 3840x2160.
 /// shortcut: not yet the host display's own size by default; make it so
 /// once a title is seen to render for the mode it is given.
+/// draw.rs asks for this size too, because the frontend composite is placed
+/// against the output. the runner sets VICTORY_DISPLAY_MODE before anything
+/// reads it, so the answer is the patched output: 2560x1440, or the wide
+/// size VICTORY_DISPLAY_WIDE asked for.
 pub(crate) fn display_size() -> (u32, u32) {
     static SIZE: std::sync::OnceLock<(u32, u32)> = std::sync::OnceLock::new();
     *SIZE.get_or_init(|| {
@@ -268,17 +275,46 @@ fn refresh_rates() -> &'static [u32] {
     })
 }
 
+/// The formats the title has asked the mode list for, each logged once.
+static ASKED_FORMATS: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
+
+/// With `VICTORY_HDR=1`, log the first eight distinct formats the title asks
+/// the mode list for. This line is how a run tells whether a title that was
+/// told HDR goes on to look for its HDR display mode by format (24 is
+/// R10G10B10A2, 10 is 16-bit float); the list then answers in that format
+/// (see `modes`).
+/// Keep the wording stable: runs are read by it. With the switch off nothing
+/// is locked or said.
+fn note_asked_format(format: u32) {
+    if !crate::hdr::asked() {
+        return;
+    }
+    {
+        // the title asks from its own threads; the list is tiny and the lock is not held while logging
+        let Ok(mut seen) = ASKED_FORMATS.lock() else { return };
+        if seen.len() >= 8 || seen.contains(&format) {
+            return;
+        }
+        seen.push(format);
+    }
+    tracing::info!("display modes asked for format {format}");
+}
+
 /// The console's mode list: the display size at each rate of
-/// [`refresh_rates`] (by default one mode at 60 Hz).
+/// [`refresh_rates`] (by default one mode at 60 Hz). As DXGI's list, the
+/// modes are in the format asked for when the title was told HDR
+/// (`hdr::title`), so its HDR display mode by format is found; otherwise,
+/// as every run before, they answer format 0 whatever is asked.
 /// shortcut: fixed modes, not the host display's; report the host's rates if
 /// a title paces by them.
 extern "system" fn modes(
     _: This,
-    _format: u32,
+    format: u32,
     _flags: u32,
     count: *mut u32,
     out: *mut Mode,
 ) -> HRESULT {
+    note_asked_format(format);
     // SAFETY: the title passes its count (null is tolerated).
     let Some(count) = (unsafe { count.as_mut() }) else {
         return E_INVALIDARG;
@@ -292,12 +328,14 @@ extern "system" fn modes(
     // As DXGI: what fits is written; a short buffer says so and keeps its count.
     let fits = (*count).min(n) as usize;
     let (width, height) = display_size();
+    // (0 asked is 0 answered either way; read once, it is a OnceLock after the first)
+    let mode_format = if crate::hdr::title().is_some() { format } else { 0 };
     for (i, &hz) in rates.iter().take(fits).enumerate() {
         let mode = Mode {
             width,
             height,
             refresh: [hz, 1],
-            format: 0,
+            format: mode_format,
             scanlines: 1, // progressive
             scaling: 0,
             flags: 0,
@@ -320,11 +358,17 @@ static OUTPUT_FUNCTIONS: Table<32> = {
     f[21] = modes as *const (); // 0xa8
     Table(f)
 };
+const _: () = assert!(object::slots(&OUTPUT_FUNCTIONS) >= object::console_slots::OUTPUT);
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::object::{E_NOINTERFACE, slot};
+
+    #[test]
+    fn the_factory_table_has_room_after_its_last_method() {
+        crate::object::assert_room::<{ crate::object::FACTORY }, 40>(&super::FACTORY_FUNCTIONS, 32);
+    }
 
     type Query = extern "system" fn(This, *const Iid, *mut This) -> HRESULT;
     type Get = extern "system" fn(This, *mut This) -> HRESULT;

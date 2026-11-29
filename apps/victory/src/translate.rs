@@ -7,6 +7,8 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use anyhow::Result;
+
+use crate::precompile::may_hold_shaders;
 use victory_shader::emit::host::{self, Host};
 use victory_shader::emit::{self, validator::Validator};
 use victory_shader::structure::{self, Atom, LaneExit};
@@ -141,10 +143,11 @@ impl Tally {
 }
 
 /// Emitted shaders by label, shared between threads.
-type Kept = std::sync::Arc<Mutex<Vec<(String, emit::HostShader)>>>;
+type Kept = std::sync::Arc<Mutex<Vec<(String, emit::HostShader, Vec<u8>)>>>;
 
 /// The optional checks after emission, one set per thread.
-struct Checks {
+struct Checks<'a> {
+    pairs: &'a [(String, String)],
     /// Shaders named in `VICTORY_PAIRS` (`vs+ps,...`, label substrings),
     /// kept to build those pipelines after the walk.
     keep: Option<Kept>,
@@ -179,11 +182,23 @@ pub fn warm(paths: Vec<PathBuf>, file: &Path, jobs: Option<usize>) -> Result<()>
     let paths = crate::default_paths(paths)?;
     let threads = jobs.unwrap_or(4).max(1);
     let began = std::time::Instant::now();
+    // Resolve and validate the optional dump directory once. Doing this inside
+    // every worker iteration performs an environment lookup and repository
+    // policy check for every shader.
+    let shader_save = std::env::var_os("VICTORY_SHADER_SAVE").and_then(|dir| {
+        let path = PathBuf::from(dir);
+        victory_core::ensure_outside_repo(&path).ok().map(|_| path)
+    });
     let done = Mutex::new(HashSet::new());
     let counts = [const { AtomicUsize::new(0) }; 5];
     for root in &paths {
         for entry in walkdir::WalkDir::new(root).into_iter().filter_map(Result::ok) {
-            if !entry.file_type().is_file() || entry.metadata().map_or(0, |m| m.len()) > MAX_FILE {
+            // Avoid reading common texture, media, audio, and metadata packs.
+            // They cannot contain shader containers and are frequent in title dumps.
+            if !entry.file_type().is_file()
+                || !may_hold_shaders(entry.path())
+                || entry.metadata().map_or(0, |m| m.len()) > MAX_FILE
+            {
                 continue;
             }
             let Ok(data) = std::fs::read(entry.path()) else {
@@ -203,8 +218,13 @@ pub fn warm(paths: Vec<PathBuf>, file: &Path, jobs: Option<usize>) -> Result<()>
                                 counts[3].fetch_add(1, Ordering::Relaxed);
                                 break;
                             }
-                            if (!all && !wanted.contains(&hash)) || !lock(&done).insert(hash) {
+                            if (!all && !wanted.contains(&hash)) || !lock(&done).insert(hash.clone()) {
                                 continue;
+                            }
+                            // `VICTORY_SHADER_SAVE=<dir>` (outside the repository): each container asked for,
+                            // as `<hash>.cdxil`, for `shader-info --disasm` and `translate --list`.
+                            if let Some(dir) = shader_save.as_deref() {
+                                let _ = std::fs::write(dir.join(format!("{hash}.cdxil")), &bytes);
                             }
                             let n = counts[4].fetch_add(1, Ordering::Relaxed) + 1;
                             if n.is_multiple_of(1000) {
@@ -280,7 +300,10 @@ pub fn run(
             .into_iter()
             .filter_map(Result::ok)
         {
-            if !entry.file_type().is_file() || entry.metadata().map_or(0, |m| m.len()) > MAX_FILE {
+            if !entry.file_type().is_file()
+                || !may_hold_shaders(entry.path())
+                || entry.metadata().map_or(0, |m| m.len()) > MAX_FILE
+            {
                 continue;
             }
             let Ok(data) = std::fs::read(entry.path()) else {
@@ -296,6 +319,7 @@ pub fn run(
                             ..Tally::default()
                         };
                         let mut checks = Checks {
+                            pairs: &pairs,
                             keep: (!pairs.is_empty()).then(|| kept.clone()),
                             validator: validate
                                 .then(|| Validator::load(dll.as_deref()).ok())
@@ -365,10 +389,23 @@ pub fn run(
     if !pairs.is_empty() {
         let host = Host::new(false).map_err(anyhow::Error::msg)?;
         let kept = lock(&kept);
-        let find = |name: &str| kept.iter().find(|(l, _)| l.contains(name));
+        let find = |name: &str| kept.iter().find(|(l, _, _)| l.contains(name));
         for (v, p) in &pairs {
             let made = match (find(v), find(p)) {
-                (Some((_, vs)), Some((_, ps))) => if vs.stage == HwStage::Ms {
+                (Some((_, vs, source)), Some((_, ps, pixel_source))) => if vs.stage == HwStage::Ms
+                    && emit::mesh_link_enabled()
+                    && emit::mesh_requires_link(&vs.dxil).unwrap_or(false)
+                {
+                    emit::link_pixel(pixel_source).map_err(|e| e.to_string()).and_then(|mut ps| {
+                        let mut ms = emit::link_mesh(source, Some(&ps.dxil)).map_err(|e| e.to_string())?;
+                        if validate {
+                            let mut validator = Validator::load(dll.as_deref())?;
+                            validator.validate(&mut ps.dxil)?;
+                            validator.validate(&mut ms.dxil)?;
+                        }
+                        host.mesh_pipeline(&ms, &ps)
+                    })
+                } else if vs.stage == HwStage::Ms {
                     host.mesh_pipeline(vs, ps)
                 } else {
                     host.pipeline(vs, ps)
@@ -389,77 +426,6 @@ pub fn run(
     failed.sort_by_key(|(_, (n, _))| std::cmp::Reverse(*n));
     for (reason, (n, example)) in failed {
         println!("  {n:>7}  {reason}  (e.g. {example})");
-    }
-    Ok(())
-}
-
-/// Every shader found into the cache runs translate from.
-pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
-    let cfg = victory_core::Config::load()?;
-    let shaders_dir = cfg.cache_subdir("shaders")?;
-    let cache_root = shaders_dir.parent().map(Path::to_path_buf);
-    victory_hle::modules::d3d12x::use_shader_cache(shaders_dir);
-    let paths = crate::default_paths(paths)?;
-    let threads =
-        jobs.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()));
-    let started = std::time::Instant::now();
-    let seen = Mutex::new(HashSet::new());
-    let done = AtomicUsize::new(0);
-    let failed = Mutex::new(BTreeMap::<String, (usize, String)>::new());
-    for root in &paths {
-        let iter = walkdir::WalkDir::new(root)
-            .into_iter()
-            .filter_entry(|e| {
-                !cache_root
-                    .as_deref()
-                    .is_some_and(|c| e.path().as_os_str().eq_ignore_ascii_case(c.as_os_str()))
-            })
-            .filter_map(Result::ok);
-        for entry in iter {
-            if !entry.file_type().is_file() || entry.metadata().map_or(0, |m| m.len()) > MAX_FILE {
-                continue;
-            }
-            let Ok(data) = std::fs::read(entry.path()) else {
-                continue;
-            };
-            let jobs = sources(&data);
-            let next = AtomicUsize::new(0);
-            std::thread::scope(|s| {
-                for _ in 0..threads.min(jobs.len()) {
-                    s.spawn(|| {
-                        while let Some(job) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
-                            let Some(bytes) = job.bytes() else { continue };
-                            let hash = blake3::hash(&bytes);
-                            if !lock(&seen).insert(hash) {
-                                continue;
-                            }
-                            match victory_hle::modules::d3d12x::precompile(&bytes) {
-                                Ok(_) => {
-                                    let n = done.fetch_add(1, Ordering::Relaxed) + 1;
-                                    if n.is_multiple_of(1000) {
-                                        println!("{n} shaders in the cache, {:.0} s", started.elapsed().as_secs_f64());
-                                    }
-                                }
-                                Err(why) => {
-                                    let mut failed = lock(&failed);
-                                    failed.entry(why).or_insert_with(|| (0, hash.to_hex()[..16].to_owned())).0 += 1;
-                                }
-                            }
-                        }
-                    });
-                }
-            });
-        }
-    }
-    let failed = failed.into_inner().unwrap_or_else(|e| e.into_inner());
-    println!(
-        "{} shaders in the cache, {} do not translate, {:.0} s",
-        done.load(Ordering::Relaxed),
-        failed.values().map(|f| f.0).sum::<usize>(),
-        started.elapsed().as_secs_f64()
-    );
-    for (why, (n, hash)) in failed {
-        println!("  {n:>5}  {why}  (e.g. {hash})");
     }
     Ok(())
 }
@@ -538,7 +504,7 @@ fn translate(
     // has them (`.cdxil`), to work on a translator gap offline
     let dump = std::env::var_os("VICTORY_FAIL_DUMP");
     let before: Option<BTreeMap<String, usize>> = dump.as_ref().map(|_| t.failed.iter().map(|(k, v)| (k.clone(), v.0)).collect());
-    translate_programs(&container, programs, &example, t, checks);
+    translate_programs(&container, &bytes, programs, &example, t, checks);
     if let (Some(dir), Some(before)) = (dump, before) {
         for (reason, (n, _)) in &t.failed {
             let was = before.get(reason).copied().unwrap_or(0);
@@ -551,7 +517,14 @@ fn translate(
     }
 }
 
-fn translate_programs(container: &Container, programs: Vec<NativeProgram>, example: &dyn Fn() -> String, t: &mut Tally, checks: &mut Checks) {
+fn translate_programs(
+    container: &Container,
+    bytes: &[u8],
+    programs: Vec<NativeProgram>,
+    example: &dyn Fn() -> String,
+    t: &mut Tally,
+    checks: &mut Checks,
+) {
     for p in programs {
         t.programs += 1;
         match victory_shader::spill::build(&p) {
@@ -618,8 +591,22 @@ fn translate_programs(container: &Container, programs: Vec<NativeProgram>, examp
                     match emit::emit(container, &p, &program, &s, &i, &r) {
                         Ok(shader) => {
                             census_line(&label(), &p, &program, &shader);
+                            // `VICTORY_EMIT_OUT=<dir>`: each emitted shader's DXIL, to read with `dxc -dumpbin`
+                            if let Some(dir) = std::env::var_os("VICTORY_EMIT_OUT") {
+                                let name: String = label().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
+                                let _ = std::fs::create_dir_all(&dir);
+                                let _ = std::fs::write(std::path::Path::new(&dir).join(format!("{name}.dxil")), &shader.dxil);
+                            }
+                            let line = label();
+                            if line.contains("02384a60fda6f2d0") {
+                                let (lds_reads, lds_writes) = emit::defrag_lds_sites();
+                                eprintln!(
+                                    "meet sites={} lds_reads={lds_reads} lds_writes={lds_writes}",
+                                    emit::defrag_meet_sites()
+                                );
+                            }
                             *counter(t, p.stage, 1) += 1;
-                            check(shader, t, checks, label);
+                            check(shader, bytes, t, checks, label);
                         }
                         Err(ShaderError::Unsupported { offset, what }) => t
                             .fail(format!("emit: {what}"), || {
@@ -688,12 +675,30 @@ fn census_line(label: &str, native: &NativeProgram, p: &ir::Program, shader: &em
 /// Validates an emitted shader if asked to.
 fn check(
     mut shader: emit::HostShader,
+    source: &[u8],
     t: &mut Tally,
     checks: &mut Checks,
     label: impl Fn() -> String,
 ) {
+    let oversized = shader.stage == HwStage::Ms
+        && emit::mesh_link_enabled()
+        && emit::mesh_requires_link(&shader.dxil).unwrap_or(false);
     if let Some(keep) = &checks.keep {
-        lock(keep).push((label(), shader.clone()));
+        let name = label();
+        if checks.pairs.iter().any(|(vs, ps)| name.contains(vs) || name.contains(ps)) {
+            lock(keep).push((name, shader.clone(), source.to_vec()));
+        }
+    }
+    if oversized && (checks.validator.is_some() || checks.host.is_some()) {
+        // The standalone check pairs the mesh with a pixel shader reading no
+        // varyings. VICTORY_PAIRS above checks the material-specific link.
+        match emit::link_mesh(source, None) {
+            Ok(linked) => shader = linked,
+            Err(e) => return t.fail(format!("mesh link: {e}"), label),
+        }
+        if t.list {
+            t.lines.push(format!("{}  linked (no pixel inputs)", label()));
+        }
     }
     // With `--list`: a hash of the module and of what the host binds for it,
     // to show which shaders a change to the translator touches.
@@ -852,16 +857,11 @@ fn tally_resources(p: &NativeProgram, r: &resource::Resources, t: &mut Tally) {
                 unreachable!("leaves are no phis, selects or per-lane choices")
             }
         };
-        // Heaps hold dynamic resources, which no used entry lists; code
-        // tables are no root parameter.
-        if let Some(a) = a
-            && a.param != resource::CODE
-            && !matches!(
-                p.layout[a.param].root,
-                RootType::ResourceHeap | RootType::SamplerHeap
-            )
+        // Heaps have no used entry; code tables and raw memory are not root parameters.
+        if let Some(param) = a.and_then(|a| p.layout.get(a.param))
+            && !matches!(param.root, RootType::ResourceHeap | RootType::SamplerHeap)
         {
-            traced.insert(p.layout[a.param].user_data);
+            traced.insert(param.user_data);
         }
     }
     // Root constants are listed as a CBV, read straight from the SGPRs.

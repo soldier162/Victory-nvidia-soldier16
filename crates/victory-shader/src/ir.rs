@@ -16,7 +16,8 @@
 //! operand's whole possible range: from the encoded register up to the
 //! program's VGPR count, all read (and all written, for a destination).
 
-use std::collections::{HashMap, HashSet};
+// fixed-seed tables (structure::Fx): same names as std's, no random order
+use crate::structure::{Map as HashMap, Set as HashSet};
 
 use crate::ShaderError;
 use crate::gfx10::{self, Fields, Flow, Instruction, Operand};
@@ -29,8 +30,13 @@ use crate::gfx10::{self, Fields, Flow, Instruction, Operand};
 pub enum Reg {
     S(u8),
     Scc,
-    V(u8),
+    /// VGPRs 0-255 by machine words, past those through a rewrite's VGPR base
+    /// (`gfx10::Instruction::vgpr_base`), up to [`MAX_VGPRS`].
+    V(u16),
 }
+
+/// The VGPRs the IR can name.
+pub const MAX_VGPRS: u16 = 512;
 
 pub const VCC: u8 = 106;
 pub const M0: u8 = 124;
@@ -130,7 +136,22 @@ impl Inst {
 /// count. Fails on instructions the IR cannot express yet
 /// ([`ShaderError::Unsupported`]).
 pub fn build(code: &[u8], wave64: bool, vgprs: u16) -> Result<Program, ShaderError> {
+    build_decoded(code, wave64, vgprs, true)
+}
+
+/// [`build`]; `reuse` keeps what [`unspill`] decoded for the instructions it left alone, so
+/// they are not decoded a second time below (tests build both ways and compare).
+fn build_decoded(code: &[u8], wave64: bool, vgprs: u16, reuse: bool) -> Result<Program, ShaderError> {
     let mut list = gfx10::decode(code)?;
+    // A folded program's VGPR bases (`crate::fold`)
+    let bases = crate::fold::vgpr_bases(code);
+    if !bases.is_empty() {
+        for inst in &mut list {
+            if let Ok(k) = bases.binary_search_by_key(&inst.offset, |b| b.0) {
+                inst.vgpr_base = bases[k].1;
+            }
+        }
+    }
     let lanes = 1 + u8::from(wave64);
     let isa = |offset, reason| ShaderError::Isa { offset, reason };
 
@@ -152,7 +173,20 @@ pub fn build(code: &[u8], wave64: bool, vgprs: u16) -> Result<Program, ShaderErr
     }
     leaders.sort_unstable();
     leaders.dedup();
-    let parked = unspill(&mut list, &flows, &leaders, wave64, lanes, vgprs);
+    // Only a program with a lane write or read can park a scalar; for any other the search
+    // finds nothing after decoding every instruction (names compared by content).
+    let may_park = list
+        .iter()
+        .any(|i| matches!(i.name(), Some("v_writelane_b32" | "v_readlane_b32")));
+    let mut decoded = Vec::new();
+    let parked = if may_park {
+        unspill(&mut list, &flows, &leaders, wave64, lanes, vgprs, &mut decoded)
+    } else {
+        Vec::new()
+    };
+    if !reuse {
+        decoded.clear();
+    }
     let block_at = |offset: usize| {
         leaders
             .binary_search(&offset)
@@ -178,7 +212,13 @@ pub fn build(code: &[u8], wave64: bool, vgprs: u16) -> Result<Program, ShaderErr
             offset: machine.offset,
             what: "unknown opcode",
         })?;
-        let mut fields = machine.fields(wave64);
+        // What `unspill` decoded of an instruction it did not rewrite is what this decodes
+        // (the word, the bases and the lane counts are the same); a rewritten one is
+        // decoded anew.
+        let (mut fields, cached) = match decoded.get_mut(n).and_then(Option::take) {
+            Some((fields, fx)) => (fields, Some(fx)),
+            None => (machine.fields(wave64), None),
+        };
         // A move to or from a scalar parked in a VGPR lane (`unspill`): its register
         // codes may be ones the machine word cannot hold.
         if let Ok(k) = parked.binary_search_by_key(&n, |m| m.0)
@@ -210,7 +250,11 @@ pub fn build(code: &[u8], wave64: bool, vgprs: u16) -> Result<Program, ShaderErr
                 Flow::Stop => Exit::End,
             };
         }
-        if let Some((mut reads, writes)) = effects(&machine, &fields, name, lanes, vgprs)? {
+        let fx = match cached {
+            Some(fx) => fx,
+            None => effects(&machine, &fields, name, lanes, vgprs)?,
+        };
+        if let Some((mut reads, writes)) = fx {
             // Lanes disabled in EXEC keep the old value.
             for w in writes.iter().filter(|w| matches!(w, Reg::V(_))) {
                 if !reads.contains(w) {
@@ -273,9 +317,10 @@ fn unspill(
     wave64: bool,
     lanes: u8,
     vgprs: u16,
+    decoded: &mut Vec<Option<Decoded>>,
 ) -> Vec<(usize, u8, u8)> {
     /// `v_writelane_b32 vN, sX, K` / `v_readlane_b32 sX, vN, K`: (save, N, X, K).
-    fn parked(inst: &gfx10::Instruction, fields: &Fields) -> Option<(bool, u8, u8, u32)> {
+    fn parked(inst: &gfx10::Instruction, fields: &Fields) -> Option<(bool, u16, u8, u32)> {
         let Fields::Valu(v) = fields else { return None };
         if v.abs != 0 || v.neg != 0 || v.opsel != 0 || v.clamp || v.omod != 0 || v.sdwa.is_some() || v.dpp.is_some() {
             return None;
@@ -296,28 +341,32 @@ fn unspill(
     }
     // VGPRs used by parking alone, the scalar codes the program uses, and
     // per instruction the scalar codes it writes.
-    let mut stores = [false; 256];
-    let mut other: [Option<usize>; 256] = [None; 256]; // the last such use
-    let mut used = [false; 128];
-    let mut parks: Vec<Option<(bool, u8, u8, u32)>> = Vec::with_capacity(list.len());
+    let mut stores = [false; MAX_VGPRS as usize];
+    let mut other: [Option<usize>; MAX_VGPRS as usize] = [None; MAX_VGPRS as usize]; // the last such use
+    let mut used = [false; 256];
+    let mut parks: Vec<Option<(bool, u16, u8, u32)>> = Vec::with_capacity(list.len());
     let mut written: Vec<Vec<u8>> = Vec::with_capacity(list.len());
     let mut read: Vec<Vec<u8>> = Vec::with_capacity(list.len());
     for inst in list.iter() {
-        let Some(name) = inst.name() else { return Vec::new() };
+        let Some(name) = inst.name() else {
+            decoded.clear();
+            return Vec::new();
+        };
         let fields = inst.fields(wave64);
         let park = parked(inst, &fields);
         let Ok(effects) = effects(inst, &fields, name, lanes, vgprs) else {
+            decoded.clear();
             return Vec::new();
         };
         let mut codes = Vec::new();
         let mut from = Vec::new();
-        if let Some((reads, writes)) = effects {
-            for &reg in &writes {
+        if let Some((reads, writes)) = &effects {
+            for &reg in writes {
                 if let Reg::S(c) = reg {
                     codes.push(c);
                 }
             }
-            for &reg in &reads {
+            for &reg in reads {
                 if let Reg::S(c) = reg {
                     from.push(c);
                 }
@@ -328,7 +377,7 @@ fn unspill(
             // ordinary ones. (Relative writes still do.)
             let relative = name == "v_movrels_b32";
             let n_reads = reads.len();
-            for (k, reg) in reads.into_iter().chain(writes).enumerate() {
+            for (k, reg) in reads.iter().chain(writes).copied().enumerate() {
                 if relative && k < n_reads && matches!(reg, Reg::V(_)) {
                     continue;
                 }
@@ -340,14 +389,16 @@ fn unspill(
                 }
             }
         }
+        // kept for `build`, which needs the same of every instruction this does not rewrite
+        decoded.push(Some((fields, effects)));
         parks.push(park);
         written.push(codes);
         read.push(from);
     }
     let leader = |i: usize| leaders.binary_search(&list[i].offset).is_ok();
-    for reg in 0..256 {
+    for reg in 0..MAX_VGPRS as usize {
         let Some(last) = other[reg] else { continue };
-        let of = |p: &Option<(bool, u8, u8, u32)>| p.filter(|p| usize::from(p.1) == reg);
+        let of = |p: &Option<(bool, u16, u8, u32)>| p.filter(|p| usize::from(p.1) == reg);
         let first = parks.iter().position(|p| of(p).is_some_and(|p| p.0));
         let late = first.is_some_and(|first| {
             let end = parks.iter().rposition(|p| of(p).is_some()).unwrap_or(first);
@@ -422,7 +473,7 @@ fn unspill(
     };
     // The store each parking instruction uses, and what the stores are lanes
     // of: one per (VGPR, lane), or (`split`) one per life of it.
-    let stores_of = |split: bool| -> (Vec<usize>, Vec<(u8, u32)>) {
+    let stores_of = |split: bool| -> (Vec<usize>, Vec<(u16, u32)>) {
         let slot = |i: usize| parks[i].map(|p| (p.1, p.3));
         // Instructions of one store, by the first of them.
         let mut first: Vec<usize> = (0..list.len()).collect();
@@ -436,7 +487,7 @@ fn unspill(
             }
             let at = |offset: usize| list.partition_point(|i| i.offset < offset);
             for save in (0..list.len()).filter(|&i| parks[i].is_some_and(|p| p.0)) {
-                let mut seen = HashSet::new();
+                let mut seen = HashSet::default();
                 let mut work = vec![save + 1];
                 while let Some(from) = work.pop() {
                     for i in from..list.len() {
@@ -470,14 +521,14 @@ fn unspill(
                 first[i] = root(&mut first, i);
             }
         } else {
-            let mut of: HashMap<(u8, u32), usize> = HashMap::new();
+            let mut of: HashMap<(u16, u32), usize> = HashMap::default();
             for i in 0..list.len() {
                 if let Some(s) = slot(i) {
                     first[i] = *of.entry(s).or_insert(i);
                 }
             }
         }
-        let mut stores: Vec<((u8, u32), usize)> = (0..list.len())
+        let mut stores: Vec<((u16, u32), usize)> = (0..list.len())
             .filter(|&i| first[i] == i)
             .filter_map(|i| Some((slot(i)?, i)))
             .collect();
@@ -608,6 +659,10 @@ fn unspill(
     }
     let mut moves = Vec::new();
     for (i, edit) in edits {
+        // the word at `i` is a new one (a move, or a nop): decoded again by `build`
+        if let Some(d) = decoded.get_mut(i) {
+            *d = None;
+        }
         match edit {
             Some((wide, dst, src)) => {
                 put(list, i, gfx10::Encoding::Sop1, 3 + u16::from(wide), mov(wide, dst, src));
@@ -785,12 +840,12 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
     };
     // Scalars moved from register to register (a scalar the compiler parked in a VGPR lane
     // comes back by such a move, `unspill`) are the value they copy.
-    let mut copy: std::collections::HashMap<Value, Value> = Default::default();
+    let mut copy: crate::structure::Map<Value, Value> = Default::default();
     // Values something reads, directly or through joins. A scalar operation none of whose
     // results is read reads nothing either (the compiler restores EXEC from a saved mask
     // and overwrites it at once where two branches end together).
-    let mut live: std::collections::HashSet<Value> = Default::default();
-    let idle = |inst: &Inst, live: &std::collections::HashSet<Value>| {
+    let mut live: crate::structure::Set<Value> = Default::default();
+    let idle = |inst: &Inst, live: &crate::structure::Set<Value>| {
         let name = inst.name();
         matches!(inst.fields, crate::gfx10::Fields::Sop { .. })
             && !(name.starts_with("s_setpc")
@@ -853,7 +908,13 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
     // Followed here: what is known with EXEC empty where the region starts (masks saved from
     // it and narrowed from it are empty, SCC of such a narrowing is clear), along the branches
     // that decides; a chain of decided branches that comes back to where it was, knowing the
-    // same, never ends.
+    // same, never ends. A loop whose way out is not decided so ends as the program's scalars
+    // say, the same with lanes as without, unless the region brings a lane's value into the
+    // scalars (`v_readfirstlane` / `v_readlane`): an inactive lane's old contents may then
+    // keep it turning as far as the watchdog where any other value would have ended it. Only
+    // in such a region does a reachable cycle without a proven exit keep the guard. (Keeping
+    // it around every loop left the 32-lane forms of programs with ordinary loops out: the
+    // player could not swim and boats sank near the player, #1914.)
     let stalls = |b: usize, target: usize, first: usize, inside: &[bool]| -> bool {
         use std::collections::{BTreeMap, BTreeSet};
         // (dwords known to hold no lane, SCC values known)
@@ -861,8 +922,8 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
         // (block, the block come from, what is known on the way in)
         type State = (usize, usize, Facts);
         let exec = |r: &(Reg, Value)| matches!(r.0, Reg::S(c) if c == EXEC || c == EXEC + 1);
-        let none_left = |inst: &Inst, facts: &Facts| {
-            let mut dwords = inst.reads.iter().filter(|r| exec(r)).peekable();
+        let empty_mask = |inst: &Inst, facts: &Facts, low: u8| {
+            let mut dwords = inst.reads.iter().filter(|r| matches!(r.0, Reg::S(c) if c == low || c == low + 1)).peekable();
             dwords.peek().is_some() && dwords.all(|r| facts.0.contains(&r.1))
         };
         let Some(branch) = p.blocks[b].insts.last() else {
@@ -906,7 +967,7 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
             }
             for inst in &block.insts {
                 let name = inst.name();
-                let none = none_left(inst, &facts);
+                let none = empty_mask(inst, &facts, EXEC);
                 let mut empty = vec![false; inst.writes.len()];
                 let mut scc = None;
                 if matches!(name, "s_mov_b32" | "s_mov_b64")
@@ -927,7 +988,8 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
                         };
                     }
                     scc = narrows.then_some(false);
-                } else if none && name.starts_with("v_cmpx") {
+                } else if none && name.starts_with("v_cmp") {
+                    // A vector comparison with empty EXEC produces an empty result mask.
                     empty.fill(true);
                 }
                 for (e, w) in empty.into_iter().zip(&inst.writes) {
@@ -939,8 +1001,10 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
                 Exit::Jump(t) => (true, on(t, facts).into_iter().collect()),
                 Exit::Branch { taken, not_taken } => {
                     let decided = block.insts.last().and_then(|last| match last.name() {
-                        "s_cbranch_execz" => none_left(last, &facts).then_some(taken),
-                        "s_cbranch_execnz" => none_left(last, &facts).then_some(not_taken),
+                        "s_cbranch_execz" => empty_mask(last, &facts, EXEC).then_some(taken),
+                        "s_cbranch_execnz" => empty_mask(last, &facts, EXEC).then_some(not_taken),
+                        "s_cbranch_vccz" => empty_mask(last, &facts, VCC).then_some(taken),
+                        "s_cbranch_vccnz" => empty_mask(last, &facts, VCC).then_some(not_taken),
                         name @ ("s_cbranch_scc0" | "s_cbranch_scc1") => last
                             .read(Reg::Scc)
                             .and_then(|v| facts.1.get(&v))
@@ -958,40 +1022,73 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
                 Exit::End | Exit::Indirect => (false, Vec::new()),
             }
         };
-        let mut seen: HashSet<State> = HashSet::new();
-        let mut work = vec![(first, b, facts)];
-        // (states followed in all; past that the region is taken not to stall, as before)
-        let mut budget = 20_000u32;
-        while let Some(start) = work.pop() {
-            if !seen.insert(start.clone()) {
-                continue;
+        // A chain of decided branches that comes back to a state it was in.
+        let decided_cycle = |start: State| -> bool {
+            let mut seen: HashSet<State> = HashSet::default();
+            let mut work = vec![start];
+            // (states followed in all; past that the region is taken not to stall)
+            let mut budget = 20_000u32;
+            while let Some(start) = work.pop() {
+                if !seen.insert(start.clone()) {
+                    continue;
+                }
+                let mut chain = vec![start.clone()];
+                let mut at = start;
+                loop {
+                    budget -= 1;
+                    if budget == 0 {
+                        return false;
+                    }
+                    let (decided, next) = step(at);
+                    if !decided {
+                        work.extend(next);
+                        break;
+                    }
+                    let Some(next) = next.into_iter().next() else {
+                        break;
+                    };
+                    if chain.contains(&next) {
+                        return true;
+                    }
+                    if !seen.insert(next.clone()) {
+                        break;
+                    }
+                    chain.push(next.clone());
+                    at = next;
+                }
             }
-            let mut chain = vec![start.clone()];
-            let mut at = start;
-            loop {
-                budget -= 1;
-                if budget == 0 {
-                    return false;
+            false
+        };
+        // Any cycle reachable without a proven exit (and past the budget, taken to be one).
+        let any_cycle = |start: State| -> bool {
+            let mut visiting = HashSet::default();
+            let mut finished = HashSet::default();
+            let mut work = vec![(false, start)];
+            let mut budget = 20_000u32;
+            while let Some((leaving, state)) = work.pop() {
+                if leaving {
+                    visiting.remove(&state);
+                    finished.insert(state);
+                    continue;
                 }
-                let (decided, next) = step(at);
-                if !decided {
-                    work.extend(next);
-                    break;
+                if finished.contains(&state) {
+                    continue;
                 }
-                let Some(next) = next.into_iter().next() else {
-                    break;
-                };
-                if chain.contains(&next) {
+                if budget == 0 || !visiting.insert(state.clone()) {
                     return true;
                 }
-                if !seen.insert(next.clone()) {
-                    break;
-                }
-                chain.push(next.clone());
-                at = next;
+                budget -= 1;
+                let (_, next) = step(state.clone());
+                work.push((true, state));
+                work.extend(next.into_iter().map(|s| (false, s)));
             }
-        }
-        false
+            false
+        };
+        let reads_lanes = (0..n).filter(|&x| inside[x]).any(|x| {
+            p.blocks[x].insts.iter().any(|i| i.name().starts_with("v_readfirstlane") || i.name().starts_with("v_readlane"))
+        });
+        let start: State = (first, b, facts);
+        decided_cycle(start.clone()) || reads_lanes && any_cycle(start)
     };
     // The region a skip of `b` to `target` leaves out, if it is a pure skip.
     let skipped = |b: usize, target: usize, first: usize| -> Option<Vec<bool>> {
@@ -1042,7 +1139,7 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
             return None;
         }
         if stalls(b, target, first, &inside) {
-            if std::env::var_os("VICTORY_WAVE_WHY").is_some() {
+            if crate::emit::wave_why() {
                 eprintln!(
                     "WAVE64-SKIP kept at {:#x}: a loop behind it does not end with no lane left",
                     p.blocks[target].offset.min(p.blocks[first].offset)
@@ -1081,7 +1178,7 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
 /// Placeholder before renaming.
 const NONE: Value = Value(u32::MAX);
 /// Scalar codes 0-255 (from [`PARKED`] up: parked scalars), SCC, VGPRs 0-255.
-const REGS: usize = 256 + 1 + 256;
+const REGS: usize = 256 + 1 + MAX_VGPRS as usize;
 type RegSet = [u64; REGS.div_ceil(64)];
 
 fn index(reg: Reg) -> usize {
@@ -1096,7 +1193,7 @@ fn reg_at(i: usize) -> Reg {
     match i {
         0..256 => Reg::S(i as u8),
         256 => Reg::Scc,
-        _ => Reg::V((i - 257) as u8),
+        _ => Reg::V((i - 257) as u16),
     }
 }
 
@@ -1110,11 +1207,23 @@ fn contains(set: &RegSet, reg: Reg) -> bool {
     set[i / 64] >> (i % 64) & 1 != 0
 }
 
-/// In [`Reg`] order, which is also index order.
+/// In [`Reg`] order, which is also index order. Walks the set's words by
+/// their lowest bit, not every one of the `REGS` places: a set holds a few
+/// registers, and this runs twice a block (slatefield's change,
+/// Marvisak/VIctory#1833: `ir::build` 4.5 % faster on programs of 12,000
+/// and 24,000 instructions). Only [`insert`] sets bits, so none lies past
+/// `REGS`; one there would end the walk.
 fn members(set: &RegSet) -> impl Iterator<Item = Reg> + '_ {
-    (0..REGS)
-        .filter(|&i| set[i / 64] >> (i % 64) & 1 != 0)
-        .map(reg_at)
+    let (mut word, mut bits) = (0, set[0]);
+    std::iter::from_fn(move || loop {
+        if bits != 0 {
+            let at = word * 64 + bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            return (at < REGS).then(|| reg_at(at));
+        }
+        word += 1;
+        bits = *set.get(word)?;
+    })
 }
 
 /// `outs` is sorted by register, and holds every register live out.
@@ -1486,6 +1595,9 @@ const DROPPED: &[&str] = &[
 /// Registers read, registers written.
 type Effects = (Vec<Reg>, Vec<Reg>);
 
+/// What `build` decodes of an instruction: its fields and its register effects.
+type Decoded = (Fields, Option<Effects>);
+
 /// The registers `inst` of `p` reads as operands: its reads without the old
 /// value of a VGPR it only writes.
 pub(crate) fn operand_reads(p: &Program, inst: &Inst) -> Vec<Reg> {
@@ -1494,6 +1606,13 @@ pub(crate) fn operand_reads(p: &Program, inst: &Inst) -> Vec<Reg> {
         .ok()
         .flatten()
         .map_or_else(Vec::new, |e| e.0)
+}
+
+/// The registers a decoded machine instruction reads and writes, one per
+/// dword (`None`: the IR drops it, or cannot express it).
+pub(crate) fn machine_effects(inst: &Instruction, wave64: bool, vgprs: u16) -> Option<(Vec<Reg>, Vec<Reg>)> {
+    let name = inst.name()?;
+    effects(inst, &inst.fields(wave64), name, 1 + u8::from(wave64), vgprs).ok().flatten()
 }
 
 /// Registers an instruction reads and writes, one per dword, or `None` if
@@ -1610,8 +1729,8 @@ fn effects(
             };
             // v[reg + M0] for any M0 that stays inside the program's VGPRs.
             let indexed = |op: &Operand, out: &mut Vec<Reg>| match *op {
-                Operand::Vector { reg, .. } if u16::from(reg) < vgprs => {
-                    out.extend((u16::from(reg)..vgprs).map(|r| Reg::V(r as u8)));
+                Operand::Vector { reg, .. } if reg < vgprs => {
+                    out.extend((reg..vgprs).map(Reg::V));
                     Ok(())
                 }
                 _ => Err(ShaderError::Isa {
@@ -1850,10 +1969,10 @@ fn add_regs(op: &Operand, lanes: u8, out: &mut Vec<Reg>) -> Result<(), ()> {
             out.extend((u16::from(code)..end).map(|c| Reg::S(c as u8)));
         }
         Operand::Vector { reg, dwords } => {
-            if u16::from(reg) + u16::from(dwords) > 256 {
+            if reg + u16::from(dwords) > MAX_VGPRS {
                 return Err(());
             }
-            out.extend((0..dwords).map(|i| Reg::V(reg + i)));
+            out.extend((0..dwords).map(|i| Reg::V(reg + u16::from(i))));
         }
         Operand::Const(251) => out.extend((0..lanes).map(|i| Reg::S(VCC + i))),
         Operand::Const(252) => out.extend((0..lanes).map(|i| Reg::S(EXEC + i))),
@@ -1870,9 +1989,66 @@ mod tests {
 
     const S_ENDPGM: u32 = 0xBF81_0000;
 
+    /// [`members`] gives what a test of every place gives, in the same order:
+    /// for no register, every one, and random sets of a few to many.
+    #[test]
+    fn a_live_set_walked_by_its_bits_is_every_place_tested() {
+        let every_place = |set: &RegSet| -> Vec<Reg> {
+            (0..REGS).filter(|&i| set[i / 64] >> (i % 64) & 1 != 0).map(reg_at).collect()
+        };
+        let mut sets = vec![[0u64; REGS.div_ceil(64)]];
+        let mut all = [0u64; REGS.div_ceil(64)];
+        for i in 0..REGS {
+            insert(&mut all, reg_at(i));
+        }
+        sets.push(all);
+        let mut seed = 0x2545_F491_4F6C_DD1Du64;
+        for count in [1, 2, 3, 7, 40, 300] {
+            for _ in 0..50 {
+                let mut set = [0u64; REGS.div_ceil(64)];
+                for _ in 0..count {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 7;
+                    seed ^= seed << 17;
+                    insert(&mut set, reg_at(seed as usize % REGS));
+                }
+                sets.push(set);
+            }
+        }
+        // The places at the ends of words, and the first and last register.
+        for i in [0, 63, 64, 255, 256, 257, 319, 320, REGS - 1] {
+            let mut set = [0u64; REGS.div_ceil(64)];
+            insert(&mut set, reg_at(i));
+            sets.push(set);
+        }
+        for set in &sets {
+            assert_eq!(members(set).collect::<Vec<_>>(), every_place(set));
+        }
+        assert_eq!(members(&all).count(), REGS);
+    }
+
     fn build_words(words: &[u32], wave64: bool) -> Program {
         let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
         build(&code, wave64, 256).unwrap()
+    }
+
+    /// A scalar destination field of 128 or more (a constant's code, not a
+    /// register) is refused or ignored, never an index past the scalar
+    /// codes the parking search keeps (found by fuzzing the translator).
+    #[test]
+    fn scalar_codes_past_the_registers_do_not_panic() {
+        // v_writelane_b32 v1, s0, 0: a program that parks a scalar, so the
+        // parking search runs.
+        const PARK: [u32; 2] = [0xD761_0001, 0x0001_0000];
+        for (words, wave64) in [
+            ([0xD4C5_A8D7, 0x9342_BFA0], true),
+            ([0xD401_53FF, 0x0509_8D04], false),
+            ([0xD4EC_FE8B, 0x1234_5678], false),
+        ] {
+            let words = [&PARK[..], &words[..], &[S_ENDPGM]].concat();
+            let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+            let _ = build(&code, wave64, 256);
+        }
     }
 
     fn input(p: &Program, reg: Reg) -> Value {
@@ -1927,6 +2103,41 @@ mod tests {
         let idle = skip(&[SET, USE], &[0xBEFE_0406, 0xBEFE_040C, 0x7E04_0200]);
         assert!(without_skips(&idle, false).is_none());
         assert_eq!(skips(&without_skips(&idle, true).expect("left out")), 0);
+    }
+
+    #[test]
+    fn an_empty_wave_keeps_its_skip_around_a_loop_that_can_reach_the_watchdog() {
+        let vcc = 0x7D88_0000; // v_cmp_gt_u32 vcc, s0, v0
+        let until_any_lane = skip(&[vcc, 0xBF86_FFFE], &[]); // s_cbranch_vccz to the compare
+        let while_any_lane = skip(&[vcc, 0xBF87_FFFE], &[]); // s_cbranch_vccnz to the compare
+        let from_inactive_lane = skip(&[
+            0x7E0C_0500, // v_readfirstlane_b32 s6, v0
+            0x8106_8106, // s_add_i32 s6, s6, 1
+            0xBF03_0006, // s_cmp_ge_i32 s6, s0
+            0xBF84_FFFD, // s_cbranch_scc0 to the increment
+        ], &[]);
+        for deep in [false, true] {
+            assert!(without_skips(&until_any_lane, deep).is_none());
+            assert!(without_skips(&from_inactive_lane, deep).is_none());
+            // With no active lane the comparison clears VCC, so this body executes once.
+            assert_eq!(skips(&without_skips(&while_any_lane, deep).expect("safe to enter")), 0);
+        }
+    }
+
+    /// A loop whose way out depends only on the program's scalars ends the same with no lane
+    /// as with lanes: its skip is left out as before #888, so the 32-lane forms of the
+    /// programs with ordinary loops stay (#1914: the player could not swim, boats sank).
+    #[test]
+    fn a_scalar_counted_loop_behind_a_skip_does_not_keep_it() {
+        let counted = skip(&[
+            0xBE86_0380, // s_mov_b32 s6, 0
+            0x8106_8106, // s_add_i32 s6, s6, 1
+            0xBF03_0006, // s_cmp_ge_i32 s6, s0
+            0xBF84_FFFD, // s_cbranch_scc0 to the increment
+        ], &[]);
+        for deep in [false, true] {
+            assert_eq!(skips(&without_skips(&counted, deep).expect("a counted loop ends")), 0);
+        }
     }
 
     #[test]
@@ -2093,7 +2304,7 @@ mod tests {
         let [movreld, movrels, _] = &p.blocks[0].insts[..] else {
             panic!()
         };
-        let vgprs = |regs: &[(Reg, Value)]| -> Vec<u8> {
+        let vgprs = |regs: &[(Reg, Value)]| -> Vec<u16> {
             regs.iter()
                 .filter_map(|r| match r.0 {
                     Reg::V(v) => Some(v),
@@ -2309,5 +2520,94 @@ mod tests {
         assert_eq!(header.insts[0].read(Reg::S(2)), Some(lp_s2));
         assert_eq!(exit.insts[0].read(Reg::S(1)), Some(next_s1));
         assert_eq!(exit.insts[0].read(Reg::S(2)), Some(lp_s2));
+    }
+
+    /// The old path: every instruction decoded a second time after `unspill`.
+    fn build_redecoding(words: &[u32], wave64: bool) -> Program {
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        build_decoded(&code, wave64, 256, false).unwrap()
+    }
+
+    /// Builds `words` both ways and holds the two programs equal.
+    fn same_both_ways(words: &[u32], wave64: bool) -> Program {
+        let kept = build_words(words, wave64);
+        assert_eq!(kept, build_redecoding(words, wave64));
+        kept
+    }
+
+    /// A program that parks scalars: a save, work and a branch in between, a restore.
+    fn parking_program(pair: bool) -> Vec<u32> {
+        use crate::fold::{Asm, int, sgpr, vgpr};
+        let mut a = Asm::default();
+        a.sop1("s_mov_b32", 20, sgpr(0));
+        a.vop3("v_writelane_b32", 9, 0, &[sgpr(20), int(0)]);
+        if pair {
+            a.sop1("s_mov_b32", 21, sgpr(1));
+            a.vop3("v_writelane_b32", 9, 0, &[sgpr(21), int(1)]);
+        }
+        a.sop1("s_mov_b32", 20, int(0));
+        a.vop1("v_mov_b32", 1, sgpr(2));
+        a.sopc("s_cmp_eq_u32", sgpr(2), sgpr(3));
+        a.sopp("s_cbranch_scc1", 1);
+        a.vop1("v_mov_b32", 1, int(5));
+        a.vop3("v_readlane_b32", 22, 0, &[vgpr(9), int(0)]);
+        if pair {
+            a.vop3("v_readlane_b32", 23, 0, &[vgpr(9), int(1)]);
+        }
+        a.sop2("s_add_u32", 24, sgpr(22), int(1));
+        a.words.push(S_ENDPGM);
+        a.words
+    }
+
+    /// A program that parks gets what it got when every instruction was decoded
+    /// twice, and its parking instructions are scalar moves.
+    #[test]
+    fn a_program_that_parks_builds_the_same_when_its_decodes_are_kept() {
+        for (pair, wave64) in [(false, false), (false, true), (true, false), (true, true)] {
+            let words = parking_program(pair);
+            let p = same_both_ways(&words, wave64);
+            let names: Vec<&str> = p.blocks.iter().flat_map(|b| &b.insts).map(|i| i.name()).collect();
+            assert!(
+                !names.contains(&"v_writelane_b32") && !names.contains(&"v_readlane_b32"),
+                "{names:?}"
+            );
+        }
+    }
+
+    /// A program with no lane write or read skips the parking search and
+    /// builds as it did with the search.
+    #[test]
+    fn a_program_that_cannot_park_builds_the_same_without_the_search() {
+        use crate::fold::{Asm, int, sgpr};
+        let mut a = Asm::default();
+        a.sop1("s_mov_b32", 4, sgpr(0));
+        a.vop1("v_mov_b32", 1, sgpr(4));
+        a.sopc("s_cmp_lg_u32", sgpr(4), int(0));
+        a.sopp("s_cbranch_scc1", 2);
+        a.vop1("v_mov_b32", 2, int(3));
+        a.vop1("v_mov_b32", 3, int(4));
+        a.words.push(S_ENDPGM);
+        for wave64 in [false, true] {
+            same_both_ways(&a.words, wave64);
+        }
+        // a name that merely starts like the two does not search either
+        let words = [0x7E02_0204u32, S_ENDPGM];
+        same_both_ways(&words, false);
+    }
+
+    /// A parked VGPR that is also used as an ordinary one (the search then
+    /// leaves it alone) builds the same both ways.
+    #[test]
+    fn a_vgpr_of_other_uses_builds_the_same_when_its_decodes_are_kept() {
+        use crate::fold::{Asm, int, sgpr, vgpr};
+        let mut a = Asm::default();
+        a.vop1("v_mov_b32", 9, sgpr(1));
+        a.vop3("v_writelane_b32", 9, 0, &[sgpr(0), int(0)]);
+        a.vop3("v_readlane_b32", 22, 0, &[vgpr(9), int(0)]);
+        a.sop2("s_add_u32", 24, sgpr(22), int(1));
+        a.words.push(S_ENDPGM);
+        for wave64 in [false, true] {
+            same_both_ways(&a.words, wave64);
+        }
     }
 }

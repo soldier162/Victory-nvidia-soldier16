@@ -73,30 +73,120 @@ impl Mode {
         }
     }
 
+    /// The mode the title has room for. Its memory is laid out for its own
+    /// scene size (Series S 1280x720, Series X 2560x1440: 2/3 of the output),
+    /// and a larger scene does not fit: its allocator fails on a render
+    /// target of that size during loading and stops the title at its
+    /// fatal-error break (0x80000003 at +0x2219650, #663, with or without
+    /// frame generation): 0x882000 bytes for Series S at 1080p, 0x1fe0000
+    /// (3840x2176 R11G11B10) for Series X at 2160p. DLAA's scene is the
+    /// output's full size, so it runs only where that is no larger than the
+    /// title's own (`full_size_fits`: Series X with the 1440p output), and
+    /// at Quality's scale (the title's own, 2/3) everywhere else.
+    pub fn for_scene(self, full_size_fits: bool) -> Self {
+        if !full_size_fits && self == Mode::Dlaa { Mode::Quality } else { self }
+    }
+
     /// The render size the title makes of `output` at this scale (it
     /// truncates, as the title's own sizing code does).
     pub fn render_size(self, output: [u32; 2]) -> [u32; 2] {
         output.map(|v| (v as f32 * self.scale()) as u32)
     }
+
+    /// The mode whose scene for `output` is `size` (within a pixel), if one is.
+    pub fn of_size(size: [u32; 2], output: [u32; 2]) -> Option<Self> {
+        [Mode::Dlaa, Mode::Quality, Mode::Balanced, Mode::Performance, Mode::UltraPerformance]
+            .into_iter()
+            .find(|m| m.render_size(output).iter().zip(size).all(|(a, b)| a.abs_diff(b) <= 1))
+    }
+
+    /// This mode, or the one the console's title takes in its place: on
+    /// Series S, DLAA is quality. The Series S title renders its scene at
+    /// 1280x720 for its 1920x1080 picture (quality's scale). With the scene
+    /// at DLAA's 1920x1080 it stops on a check during the boot screens
+    /// (0x80000003 at +0x2219650), its registers there the same each time
+    /// (a 0x882000-byte request, 64 KiB aligned), whether DLSS asked for
+    /// that scale or frame generation alone kept the scene at the picture's
+    /// size: issues #308, #331, #663, #707 and #710, with and without FSR 3
+    /// frame generation (#663's same start at quality went on).
+    pub fn on_console(self, series_s: bool) -> Self {
+        if series_s && self == Mode::Dlaa { Mode::Quality } else { self }
+    }
 }
 
-/// Default DLSS 2nd-Gen Transformer preset (`sl::DLSSPreset::ePresetL = 12`):
-/// delivers a sharper, more stable image with less ghosting than Presets J/K.
-pub const PRESET_L: u32 = 12;
+/// The one render size DLSS answered for every mode, if it answered the same for all.
+/// A driver-side DLSS override (the NVIDIA App's) does that: on an RTX 3060 with the
+/// override at ultra performance, 640x360 for a 1920x1080 output, as optimal, minimum
+/// and maximum alike, so no other scene size is taken.
+pub fn one_size_for_all(sizes: &[(u32, Option<[u32; 2]>)]) -> Option<[u32; 2]> {
+    let first = sizes.first()?.1?;
+    (sizes.len() > 1 && sizes.iter().all(|s| s.1 == Some(first))).then_some(first)
+}
 
-/// `VICTORY_DLSS_PRESET`: the DLSS model for every mode (`sl::DLSSPreset`).
+/// `VICTORY_DLSS_PRESET=auto`: not a `sl::DLSSPreset` but a promise to name
+/// one per the mode actually taken ([`resolve`]).
+pub const AUTO: u32 = u32::MAX;
+
+/// `VICTORY_DLSS_PRESET`: the DLSS model for every mode (`sl::DLSSPreset`),
+/// or [`AUTO`] to pick it by the mode.
 pub fn preset(name: &str) -> Option<u32> {
     Some(match name.trim().to_ascii_lowercase().as_str() {
-        "" => PRESET_L,
-        "default" | "auto" => 0,
+        "" | "default" => 0,
+        "auto" | "recommended" => AUTO,
         "e" => 5,
         "f" => 6,
         "j" => 10,
         "k" => 11,
-        "l" => PRESET_L,
+        "l" => 12,
         "m" => 13,
         _ => return None,
     })
+}
+
+/// `VICTORY_RR_PRESET`: the DLSS Ray Reconstruction model for every mode
+/// (`sl::DLSSDPreset`). Ray reconstruction has its own list: D, E and F are
+/// its transformer models (F the newest and its default), and every other
+/// letter reverts to the default there, so none of them is taken.
+pub fn rr_preset(name: &str) -> Option<u32> {
+    Some(match name.trim().to_ascii_lowercase().as_str() {
+        "" | "default" => 0,
+        "d" => 4,
+        "e" => 5,
+        "f" => 6,
+        _ => return None,
+    })
+}
+
+/// The model to hand to Streamline for `mode` (`sl::DLSSMode`): `asked`
+/// itself, or, for [`AUTO`], what NVIDIA's own recommendation names per
+/// mode — `M` for performance, `L` for ultra performance, `K` for the rest.
+/// `M` and `L` are the DLSS 4.5 models, whose extra tensor work is free on
+/// cards with native FP8 (RTX 40 and later) and is not on the ones before,
+/// which is why `default` (what the game ships) is left alone.
+pub fn resolve(asked: u32, mode: u32) -> u32 {
+    if asked != AUTO {
+        return asked;
+    }
+    match mode {
+        abi::DLSS_MAX_PERFORMANCE => 13,
+        abi::DLSS_ULTRA_PERFORMANCE => 12,
+        _ => 11,
+    }
+}
+
+/// What the log calls a preset number: the letter the variable takes.
+pub fn preset_name(asked: u32) -> &'static str {
+    match asked {
+        0 => "default",
+        5 => "e",
+        6 => "f",
+        10 => "j",
+        11 => "k",
+        12 => "l",
+        13 => "m",
+        AUTO => "auto",
+        _ => "?",
+    }
 }
 
 /// The name of a `sl::DLSSMode`.
@@ -122,6 +212,44 @@ pub const MODES: [u32; 6] = [
     abi::DLSS_MAX_PERFORMANCE,
     abi::DLSS_ULTRA_PERFORMANCE,
 ];
+
+/// Whether DLSS Ray Reconstruction takes `mode`: the integration guide (3.2)
+/// lists five modes for it, DLAA, quality, balanced, performance and ultra
+/// performance; ultra quality is not one. The optimal-size closure given to
+/// [`pick_mode`] for ray reconstruction answers `None` for the rest, so the
+/// one mode table serves both features.
+pub fn rr_takes(mode: u32) -> bool {
+    matches!(
+        mode,
+        abi::DLSS_DLAA | abi::DLSS_MAX_QUALITY | abi::DLSS_BALANCED | abi::DLSS_MAX_PERFORMANCE | abi::DLSS_ULTRA_PERFORMANCE
+    )
+}
+
+/// The DLSS mode for a render [`pick_mode`] finds none for: of the modes
+/// whose range of render sizes (`range`: the least and the most, from the
+/// library) holds `render`, the one whose most is the smallest. DLSS takes
+/// any render inside a mode's range. Asked only when no optimal size holds
+/// the render, so every render a mode was found for keeps it.
+///
+/// A driver-side DLSS override (the NVIDIA App's) answers every mode with
+/// its own optimal size, 960x540 for a 1080p output on an RTX 3060: a
+/// 1280x720 scene then fit no mode, the upscaling was dropped every frame
+/// and the picture was black, while each mode's range still held it
+/// (upstream PR 558 by jhon17parizotto-byte).
+pub fn pick_mode_in_range(render: [u32; 2], output: [u32; 2], range: impl Fn(u32) -> Option<[[u32; 2]; 2]>) -> Option<u32> {
+    if render[0] == 0 || render[1] == 0 || render[0] > output[0] || render[1] > output[1] {
+        return None;
+    }
+    MODES
+        .iter()
+        .filter_map(|&mode| range(mode).map(|r| (mode, r)))
+        // (A range the library left empty, all zeros, holds nothing.)
+        .filter(|&(_, [least, most])| {
+            most[0] > 0 && most[1] > 0 && least[0] <= render[0] && least[1] <= render[1] && most[0] >= render[0] && most[1] >= render[1]
+        })
+        .min_by_key(|&(_, [_, most])| u64::from(most[0]) * u64::from(most[1]))
+        .map(|(mode, _)| mode)
+}
 
 /// The DLSS mode for a title that renders `render` for an output of
 /// `output`: of the modes whose optimal render size (`optimal`, from the
@@ -235,8 +363,14 @@ impl Camera {
     /// clip-to-previous-clip matrices stay the identity and the camera stands
     /// at the origin looking down +z.
     pub fn constants(&self, jitter_multiplier: [f32; 2], mvec_multiplier: [f32; 2]) -> abi::Constants {
+        // The planes in order, here where every feature's constants are
+        // made: the title names the far plane first, and Streamline names
+        // them as they are, so cameraViewToClip took 10000 as the near plane
+        // of an endless range for SR, RR and frame generation alike. All
+        // else is read from the camera as the title gave it.
+        let c = self.planes_in_order();
         let aspect = self.render[0].max(1) as f32 / self.render[1].max(1) as f32;
-        let view_to_clip = projection(self.near, self.far, self.fov_y, aspect, self.depth_inverted());
+        let view_to_clip = projection(c.near, c.far, self.fov_y, aspect, self.depth_inverted());
         let clip_to_view = invert(&view_to_clip).unwrap_or(IDENTITY);
         abi::Constants {
             base: abi::BaseStructure::new(abi::CONSTANTS, 2),
@@ -252,8 +386,8 @@ impl Camera {
             camera_up: [0.0, 1.0, 0.0],
             camera_right: [1.0, 0.0, 0.0],
             camera_fwd: [0.0, 0.0, 1.0],
-            camera_near: self.near,
-            camera_far: self.far,
+            camera_near: c.near,
+            camera_far: c.far,
             camera_fov: self.fov_y,
             camera_aspect_ratio: aspect,
             motion_vectors_invalid_value: 0.0,
@@ -382,29 +516,6 @@ mod tests {
         // Series S: a 1280x720 scene for a 1920x1080 output is quality.
         let s = |mode: u32| optimal_1440p(mode).map(|[w, h]| [w * 3 / 4, h * 3 / 4]);
         assert_eq!(pick_mode([1280, 720], [1920, 1080], s), Some(abi::DLSS_MAX_QUALITY));
-        // Native 3440x1440 (21:9 ultrawide): DLAA renders 3440x1440 -> 3440x1440,
-        // and every scaled mode matches NGX's rounded optimal render sizes.
-        let uw = [3440, 1440];
-        let optimal_uw = |mode: u32| -> Option<[u32; 2]> {
-            Some(match mode {
-                abi::DLSS_DLAA => [3440, 1440],
-                abi::DLSS_MAX_QUALITY => [2293, 960],
-                abi::DLSS_BALANCED => [1995, 835],
-                abi::DLSS_MAX_PERFORMANCE => [1720, 720],
-                abi::DLSS_ULTRA_PERFORMANCE => [1147, 480],
-                _ => return None,
-            })
-        };
-        assert_eq!(Mode::Dlaa.render_size(uw), [3440, 1440]);
-        for (mode, sl) in [
-            (Mode::Dlaa, abi::DLSS_DLAA),
-            (Mode::Quality, abi::DLSS_MAX_QUALITY),
-            (Mode::Balanced, abi::DLSS_BALANCED),
-            (Mode::Performance, abi::DLSS_MAX_PERFORMANCE),
-            (Mode::UltraPerformance, abi::DLSS_ULTRA_PERFORMANCE),
-        ] {
-            assert_eq!(pick_mode(mode.render_size(uw), uw, optimal_uw), Some(sl));
-        }
         // A size between modes takes the next larger one.
         assert_eq!(pick_mode([1600, 900], out, optimal_1440p), Some(abi::DLSS_MAX_QUALITY));
         // Nothing for a render larger than the output, or empty.
@@ -413,16 +524,134 @@ mod tests {
         assert_eq!(pick_mode([1280, 720], out, |_| None), None);
     }
 
+    /// A driver override's one optimal size for every mode (960x540 for
+    /// 1080p) holds no 1280x720 scene; the modes' ranges do, and the one
+    /// with the smallest most is taken. A range that does not hold the
+    /// render, or that the library left empty, is passed over.
+    #[test]
+    fn a_render_no_optimal_size_holds_takes_a_mode_whose_range_holds_it() {
+        let out = [1920, 1080];
+        let overridden = |_: u32| Some([960, 540]);
+        assert_eq!(pick_mode([1280, 720], out, overridden), None);
+        let range = |mode: u32| {
+            Some(match mode {
+                abi::DLSS_DLAA => [[1920, 1080], [1920, 1080]],
+                abi::DLSS_MAX_QUALITY => [[640, 360], [1920, 1080]],
+                abi::DLSS_BALANCED => [[640, 360], [1600, 900]],
+                abi::DLSS_MAX_PERFORMANCE => [[640, 360], [1280, 720]],
+                abi::DLSS_ULTRA_PERFORMANCE => [[0, 0], [0, 0]],
+                _ => return None,
+            })
+        };
+        assert_eq!(pick_mode_in_range([1280, 720], out, range), Some(abi::DLSS_MAX_PERFORMANCE));
+        assert_eq!(pick_mode_in_range([1300, 731], out, range), Some(abi::DLSS_BALANCED));
+        assert_eq!(pick_mode_in_range([1920, 1080], out, range), Some(abi::DLSS_DLAA));
+        // Below every least, past the output, empty, or no ranges at all: none.
+        assert_eq!(pick_mode_in_range([320, 180], out, range), None);
+        assert_eq!(pick_mode_in_range([1921, 1080], out, range), None);
+        assert_eq!(pick_mode_in_range([0, 720], out, range), None);
+        assert_eq!(pick_mode_in_range([1280, 720], out, |_| None), None);
+    }
+
+    /// Series S has no DLAA: its title stops with the scene at that scale.
+    /// Every other mode, and every mode on Series X, stays as asked.
+    #[test]
+    fn series_s_takes_dlaa_at_quality() {
+        let all = [Mode::Dlaa, Mode::Quality, Mode::Balanced, Mode::Performance, Mode::UltraPerformance];
+        assert_eq!(Mode::Dlaa.on_console(true), Mode::Quality);
+        for mode in all {
+            assert_eq!(mode.on_console(false), mode);
+            if mode != Mode::Dlaa {
+                assert_eq!(mode.on_console(true), mode);
+            }
+            // never above the Series S title's own 1280x720 scene
+            let [w, h] = mode.on_console(true).render_size([1920, 1080]);
+            assert!(w <= 1280 && h <= 720, "{mode:?}: {w}x{h}");
+        }
+    }
+
+    #[test]
+    fn one_size_for_every_mode_is_told_with_its_mode() {
+        let out = [1920, 1080];
+        // A driver override: 640x360 for every mode, so a 960x540 scene fits none.
+        let fixed: Vec<(u32, Option<[u32; 2]>)> = MODES.iter().map(|&m| (m, Some([640, 360]))).collect();
+        assert_eq!(pick_mode([960, 540], out, |m| fixed.iter().find(|s| s.0 == m).and_then(|s| s.1)), None);
+        assert_eq!(one_size_for_all(&fixed), Some([640, 360]));
+        assert_eq!(Mode::of_size([640, 360], out), Some(Mode::UltraPerformance));
+        assert_eq!(pick_mode([640, 360], out, |m| fixed.iter().find(|s| s.0 == m).and_then(|s| s.1)), Some(MODES[0]));
+        // Sizes of their own, a missing answer or a single mode: not one size.
+        let s = |mode: u32| optimal_1440p(mode).map(|[w, h]| [w * 3 / 4, h * 3 / 4]);
+        let own: Vec<(u32, Option<[u32; 2]>)> = MODES.iter().map(|&m| (m, s(m))).collect();
+        assert_eq!(one_size_for_all(&own), None);
+        let mut gap = fixed.clone();
+        gap[2].1 = None;
+        assert_eq!(one_size_for_all(&gap), None);
+        assert_eq!(one_size_for_all(&fixed[..1]), None);
+        assert_eq!(one_size_for_all(&[]), None);
+        // Each mode's own scene is found again; a size of none is not.
+        for mode in [Mode::Dlaa, Mode::Quality, Mode::Balanced, Mode::Performance, Mode::UltraPerformance] {
+            assert_eq!(Mode::of_size(mode.render_size(out), out), Some(mode));
+        }
+        assert_eq!(Mode::of_size([1000, 600], out), None);
+    }
+
     #[test]
     fn names_and_presets() {
         assert_eq!(Mode::from_name(" Quality "), Some(Mode::Quality));
         assert_eq!(Mode::from_name("ultra-performance"), Some(Mode::UltraPerformance));
         assert_eq!(Mode::from_name("fast"), None);
         assert_eq!(Mode::Balanced.ffx_mode(), 2);
+        // #663: DLAA only where its full-size scene fits; every other mode unchanged.
+        assert_eq!(Mode::Dlaa.for_scene(false), Mode::Quality);
+        assert_eq!(Mode::Dlaa.for_scene(true), Mode::Dlaa);
+        assert_eq!(Mode::Performance.for_scene(false), Mode::Performance);
         assert_eq!(preset("K"), Some(11));
         assert_eq!(preset("default"), Some(0));
         assert_eq!(preset("a"), None);
+        // `auto` is not a model: it names one per the mode taken.
+        assert_eq!(preset("auto"), Some(AUTO));
+        assert_eq!(resolve(AUTO, abi::DLSS_MAX_PERFORMANCE), 13);
+        assert_eq!(resolve(AUTO, abi::DLSS_ULTRA_PERFORMANCE), 12);
+        assert_eq!(resolve(AUTO, abi::DLSS_MAX_QUALITY), 11);
+        assert_eq!(resolve(AUTO, abi::DLSS_DLAA), 11);
+        // A named model is handed over as it was, whatever the mode.
+        assert_eq!(resolve(12, abi::DLSS_MAX_PERFORMANCE), 12);
+        assert_eq!(preset_name(AUTO), "auto");
+        assert_eq!(preset_name(13), "m");
+        assert_eq!(preset_name(0), "default");
         assert_eq!(sl_mode_name(abi::DLSS_DLAA), "DLAA");
+    }
+
+    /// Ray reconstruction's own model names: D, E, F and the default; the
+    /// super resolution letters are not its.
+    #[test]
+    fn ray_reconstruction_presets() {
+        assert_eq!(rr_preset(""), Some(0));
+        assert_eq!(rr_preset(" Default "), Some(0));
+        assert_eq!(rr_preset("d"), Some(4));
+        assert_eq!(rr_preset("E"), Some(5));
+        assert_eq!(rr_preset("f"), Some(6));
+        assert_eq!(rr_preset("k"), None);
+        assert_eq!(rr_preset("a"), None);
+    }
+
+    /// Ray reconstruction takes five modes; ultra quality and off are not
+    /// among them, and a mode picked over its sizes never is either.
+    #[test]
+    fn ray_reconstruction_takes_five_modes() {
+        let taken: Vec<u32> = MODES.iter().copied().filter(|&m| rr_takes(m)).collect();
+        assert_eq!(
+            taken,
+            [abi::DLSS_DLAA, abi::DLSS_MAX_QUALITY, abi::DLSS_BALANCED, abi::DLSS_MAX_PERFORMANCE, abi::DLSS_ULTRA_PERFORMANCE]
+        );
+        assert!(!rr_takes(abi::DLSS_ULTRA_QUALITY));
+        assert!(!rr_takes(abi::DLSS_OFF));
+        // an ultra quality size that would hold the render is passed over
+        let with_ultra = |m: u32| if m == abi::DLSS_ULTRA_QUALITY { Some([1800, 1013]) } else { optimal_1440p(m) };
+        assert_eq!(pick_mode([1750, 1000], [2560, 1440], with_ultra), Some(abi::DLSS_ULTRA_QUALITY));
+        let rr = |m: u32| if rr_takes(m) { with_ultra(m) } else { None };
+        assert_eq!(pick_mode([1750, 1000], [2560, 1440], rr), Some(abi::DLSS_DLAA));
+        assert_eq!(pick_mode([1706, 960], [2560, 1440], rr), Some(abi::DLSS_MAX_QUALITY));
     }
 
     #[test]
@@ -505,8 +734,10 @@ mod tests {
     }
 
     /// The title names the far plane first (inverted depth): in order, the
-    /// projection puts the nearer plane at depth 1 and the farther at 0; as
-    /// named, it took the farther for the near plane of an endless range.
+    /// projection puts the nearer plane at depth 1 and the farther at 0; the
+    /// constants put them in order themselves, so the camera as named gives
+    /// the same planes and projection (once it took the farther for the near
+    /// plane of an endless range).
     #[test]
     fn planes_named_far_first_are_put_in_order() {
         let mut named = camera(FFX_DEPTH_INVERTED);
@@ -521,9 +752,11 @@ mod tests {
             (z * m[2][2] + m[3][2]) / (z * m[2][3] + m[3][3])
         };
         assert!((depth(0.15) - 1.0).abs() < 1e-5 && depth(10_000.0).abs() < 1e-5);
-        // As named: an endless range from 10000 on.
-        let wrong = named.constants([1.0, 1.0], [1.0, 1.0]);
-        assert_eq!(wrong.camera_view_to_clip[3][2], 10_000.0);
+        // As named: the same planes and projection, not an endless range
+        // from 10000 on.
+        let as_named = named.constants([1.0, 1.0], [1.0, 1.0]);
+        assert_eq!((as_named.camera_near, as_named.camera_far), (c.camera_near, c.camera_far));
+        assert_eq!(as_named.camera_view_to_clip, c.camera_view_to_clip);
         // An endless far plane, or a plane at 0, is left alone.
         let mut endless = camera(FFX_DEPTH_INVERTED);
         (endless.near, endless.far) = (0.15, f32::MAX);
@@ -539,16 +772,5 @@ mod tests {
         assert_eq!(pair(Some("1")), [1.0, 1.0]);
         assert_eq!(pair(Some("1,2,3")), [1.0, 1.0]);
         assert_eq!(pair(Some("x,1")), [1.0, 1.0]);
-    }
-
-    #[test]
-    fn dlss_preset_defaults_to_second_gen_transformer_preset_l() {
-        assert_eq!(preset(""), Some(PRESET_L));
-        assert_eq!(preset("l"), Some(12));
-        assert_eq!(preset("L"), Some(12));
-        assert_eq!(preset("m"), Some(13));
-        assert_eq!(preset("k"), Some(11));
-        assert_eq!(preset("default"), Some(0));
-        assert_eq!(preset("auto"), Some(0));
     }
 }

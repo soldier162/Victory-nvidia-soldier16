@@ -47,6 +47,10 @@ pub(super) static STATS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync:
 pub(super) struct Suspects(HashSet<Piece>);
 
 impl Suspects {
+    pub(super) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
     /// Whether a flight that may write `piece` fetches it, its compare
     /// having flagged it or not.
     pub(super) fn wanted(&self, piece: Piece, flagged: bool) -> bool {
@@ -183,19 +187,12 @@ fn step(h: &mut [u32; 4], with: [u32; 4]) {
     *h = std::array::from_fn(|i| x[(i + 1) % 4] ^ (x[i] >> 15));
 }
 
-/// The 64 threads' hashes as one (matching `CARD_COMPARE`'s 6-step parallel
-/// tree reduction), folded to 31 bits.
+/// The 64 threads' hashes as one, folded to 31 bits.
 fn finish(parts: &[[u32; 4]; 64]) -> u32 {
-    let mut p = *parts;
-    let mut stride = 32;
-    while stride > 0 {
-        for t in 0..stride {
-            let other = p[t + stride];
-            step(&mut p[t], other);
-        }
-        stride >>= 1;
+    let mut h = parts[0];
+    for part in &parts[1..] {
+        step(&mut h, *part);
     }
-    let h = p[0];
     let f = h[0] ^ h[1].wrapping_mul(3) ^ h[2].wrapping_mul(5) ^ h[3].wrapping_mul(7);
     f & 0x7FFF_FFFF
 }

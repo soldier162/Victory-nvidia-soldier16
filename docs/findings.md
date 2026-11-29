@@ -109,3 +109,515 @@ each commit naming its source. In short:
 - Belobug: pipeline workers for screen passes, the ambient stand-in's idea, pipeline and
   constant buffer bookkeeping (romainhedouin).
 - ZJOU: render targets not set again; some shader corrections are being looked at.
+- Zeitad/VIctory-NVIDIA-MemoryStack (read 2026-11-27): one commit (397e584) porting three
+  pieces of skornuta/victory-memory-stack (allocator trim, spare scratch trim, budget
+  packing) onto upstream's .7. Upstream's own port of the same source, one commit later, is
+  what this tree has, fitted to pooled preludes and with slot eviction, so no mechanism was
+  taken. Taken as ideas: the memory sample line, the one-use guard for packed budgets, and
+  an F1 row instead of its profile switch. Left: its launcher, its second cache and log
+  folders (the cache does not move), its per-list prelude shape, and its defaults, which
+  are unmeasured (its own README says the effect on memory and frame rate still needs a
+  matched comparison).
+
+The memory sample, on by default. `VICTORY_MEMORY_SAMPLE_S` (60 by default; 0 off; 1 to
+3600) sets how often every build logs a `memory sample` line (search the log for those
+words): the process's committed and physical MB, the card's MB and budget, lists and
+preludes, and what each switch below has done since the start. The memory switches, off
+when unset and set by `victory play` and the launchers since the upstream merge of
+2026-11-29 (upstream turned them on the day before; `VICTORY_SAMPLED_MARKS` stays off, as
+it is in the translation's key): `VICTORY_ALLOCATOR_TRIM=1`, or the F1 row
+TRIM LIST MEMORY (LONG PLAY), gives lists and preludes new allocators when theirs are
+`VICTORY_ALLOCATOR_TRIM_S` old (30; 5 to 3600), destroys idle pooled lists after that time
+(`VICTORY_LIST_POOL_IDLE_S` sets it alone) and frees spare scratch: the switch for item 5
+of "What is next" (lists' allocators). `VICTORY_BUDGET_PACK=1` (indirect budgets in slots
+of shared buffers) and `VICTORY_SLOT_EVICT=1` (idle texture copies let go under card
+pressure) have no F1 row; `--set VICTORY_BUDGET_PACK=` (empty) turns one off. To compare:
+two runs of the same place, with and without the switch, and the committed MB and the fps
+lines read at the same marks.
+
+Spares under memory pressure (upstream #1520, after the MemoryStack fork's spare trim): the
+once-a-second check no longer wipes the spare scratch chunks and pooled copy sources whole.
+With 8 GiB or more of the PC's memory free they are kept down to 128 MB (the pressure is
+then the commit limit's); with memory short down to a 16 MB floor; all of them go only when
+commit is critical (`spare_trim_to` in `crate::host`). On a 16 GB PC the pressure never
+clears, and wiping them at 1 Hz made each second's first copies wait for new buffers.
+
+Trial on 2026-11-27 (release build, windowed, 1440 with DLSS quality, samples every 10 s,
+about 180 s in the world; a short run on a PC with a lot of memory, so it shows that the
+switches work, not what they save under pressure). All runs reached world frames and none
+logged a failure. At the last common sample, without the trim (A, 175 s): 38012 committed
+MB, 15477 card MB; with the F1 row's setting (B, 181 s): 37086 and 15168, after 10859 list
+and 2172 prelude allocators taken anew, 121 idle lists destroyed and 1074 MB of spare
+scratch freed. Settled median 31.4 ms/frame for A, 36.0 for B; a repeat pair, cut short
+when the window was closed by hand (64 and 130 s in the world), gave 39.8 with the trim
+and 41.0 without, so the gap is the scene's run-to-run spread, not the trim. A stress run
+(trim every 5 s and packed budgets) stayed stable, with 7 packed buffers in the world.
+With the launcher's fast switches (DLSS performance, about 150 s in the world, same draws
+in each: 4807 to 4853 a frame), none, the trim and packed budgets each gave no failure and
+the same kinds of warnings. At about 145 s: none 37507 committed MB, 14761 card MB, list
+scratch 790 chunks of 1074 MB; trim 36752 and 14692, list scratch 482 chunks of 300 MB;
+packing 37257 and 14755, 7 packed buffers. A few minutes cannot show a long-session fix:
+over hours, the committed MB and the list scratch MB of the `memory sample` lines should
+level off with the trim and keep climbing without it.
+
+# What was learned on the RTX 5090 (2026-11-27/28)
+
+One PC: 32 logical CPUs, GeForce RTX 5090, one 5120x1440 239 Hz HDR display, Windows 11.
+Release builds, read from the lines every run writes once a second; no new run was made
+for this section. Two sets of switches:
+
+- **The players' set**: `victory play` with the saved settings, DLSS performance, no
+  rays (runs of 2026-11-28 02:23 and 02:27).
+- **The ray-traced set**: `VICTORY_RT_NATIVE=1`, DLSS quality, Ray Reconstruction loaded,
+  `VICTORY_LATE_WAIT=2` (runs of 2026-11-27 00:34, 01:16 and 01:41; 01:35 for the refusals
+  only), and once through `victory play` (2026-11-28 02:33).
+
+Numbers are medians of the in-game seconds (the submitting thread over 15 ms a frame),
+per frame. The means are higher where the waits come in bursts.
+
+## Where a frame goes
+
+The card is not the wall: the thread that prepares submissions is. Its frame,
+`preparing per frame, the submitting thread`: 27-30 ms in the players' set, 72-89 ms
+ray-traced. In order of size:
+
+| What | Players' | Ray-traced | Line |
+|---|---|---|---|
+| Waiting for flights after the card's steps refuse | 0.1 (mean 0.2-0.3) | 0.7-6.0 (mean 17-21) | `... waiting for flights` |
+| Refreshes of host copies | 8.4-8.7 | 12.4-22.0 | `in the lists' steps (refreshes ...` |
+| Copies in the card's memory | 5.2-5.4 | 6.9-10.5 | `... for copies in the card's memory` |
+| Asking the write watch | 3.3-3.4 | 5.7-7.9 | `... asking the write watch` |
+| Planning the steps done on the card | 3.2-3.4 | 6.1-9.1 | `... planning steps done on the card` |
+| Title bytes under flights' writes | 1.4-2.7 | 4.3-6.1 | `... putting the title's bytes under flights' writes` |
+| Copies and fills of the steps | 1.0-1.3 | 2.0-4.2 | `... copies and fills` |
+
+Off the wall thread, `list calls translated by threads of ours (VICTORY_THIN)`: 42,000
+calls a frame, 150-160 ms on eight threads in the players' set (3.6-4.0 us a call);
+41,000-49,000 calls and 266-318 ms ray-traced (5.7-7.3 us a call).
+
+The refreshes, `host copies' refreshes, per frame (VICTORY_REFRESH_SPLIT=1)`, players'
+set: 41 MB of pages never taken before in about 935 runs, and 6,000 checks of 'nothing
+new' that take 6 ms on all threads together. Each such check takes three locks of the
+copy and the journal's shared lock.
+
+The copies by kind. The split of `crates/victory-gpu/src/copystat.rs` (`copies per frame:
+... title copies ... refreshes ...`) is compiled only with the `diagnostics` feature, so
+none of these release logs has it. What a release log does show is the frame-rate line's
+`preparing: copies ... textures ...; ... copying back ...`, medians of the same seconds:
+
+| Kind | Players' | Ray-traced | Where it runs |
+|---|---|---|---|
+| Title memory into host copies (`copies`) | 9.5-9.6 ms, 46 MB | 13.1-25.1 ms, 44-47 MB | the submitting thread and its helpers; the refreshes above are most of it |
+| Textures uploaded or detiled (`textures`) | 0.3 ms, 6-7 MB | 0.3-1.9 ms, 6-13 MB | the submitting thread |
+| Copied back after a landing (`copying back`) | 5.6-6.4 ms, 0.9 MB | 9.6-11.8 ms, 1.0-1.2 MB | the relay's thread, beside the submitting one (`the relay per frame`: 9.4-19.0 ms landing in all) |
+
+So of the card candidates, texture conversion and detiling is too small to move (under
+2 ms a frame); the title copies are the refreshes ranked above; and the copying back is
+off the wall thread, its time being the landings rather than the 1 MB. Vertex expansion,
+comparisons of big copies and structure unpacking have no release line, so they are not
+ranked here; a diagnostics run is what would rank them.
+
+Planning costs 1.6-2.7 us a fill ray-traced (5.7 in the 01:35 run) and 0.9-1.2 in the
+players' set, so it grows with the steps done on the card.
+
+## What the waits are
+
+A submission the card's steps refuse waits until the flights have landed: about 20 ms
+each in the players' set, 85-150 ms ray-traced.
+Pairing every second's refusals (`submissions refused by the card's steps, per frame, by
+reason`) with that second's waiting:
+
+| Run | Seconds with only "a copy at its place" | its share of the waiting | Seconds with only "too many steps" | its share |
+|---|---|---|---|---|
+| 00:34 | 88, 0.37 refused a frame, 44 ms | 96 % | 15, 0.23, 6 ms | 2 % |
+| 01:16 | 91, 0.27, 41 ms | 66 % | 32, 0.55, 59 ms | 35 % |
+| 01:41 | 67, 0.43, 37 ms | 94 % | 9, 0.58, 16 ms | 6 % |
+| 01:35 | 17, 0.18, 27 ms | 98 % | none | 0 % |
+| 02:33 (`victory play`) | 142, 0.23, 30 ms | 100 % | none | 0 % |
+
+So the first reason, "a copy at its place in a list writes what it reads, or reads or
+writes what it writes", carries the waiting; the step limit matters in one run of five.
+In the players' set only the first reason comes up, and seldom (5 seconds of 128 and 14
+of 139 with a refusal, 0.06-0.08 a frame).
+
+## What was added, and what each is for
+
+Every new switch is off (or at today's value) unless set, and has a row in the F1 menu.
+
+- **Every refusal is counted by name.** With `VICTORY_PLACED_READS=1` the refusal "a step
+  other than a fill done on the card reads what a copy at its place writes" used to print
+  as "another reason". A new line splits the refusals for a copy at its place: those with
+  no step done on the card behind the first such copy (at most what
+  `VICTORY_PLACED_ORDER=1` takes) and those with one (the cut behind the copy's list, or
+  `VICTORY_PLACED_READS=1`). This says which switch to try first.
+- **`VICTORY_CARD_STEPS_MOST`** (12288; 49152 in the menu): the step limit. The card
+  memory between the steps grows with it (16 MB at 49152), and copies times steps stays
+  under today's worst case, so planning cannot run away. Judge it by the "too many steps"
+  count and the waiting in a run like 01:16.
+- **`VICTORY_PLACED_READS`, `VICTORY_PLACED_ORDER`** (UNTESTED in the menu): the two
+  switches that answer the first reason. READS showed a character's skin as coloured
+  noise in two runs before that case was refused; ORDER's case had never come up.
+- **`VICTORY_REFRESH_SPANS=1`**: one refresh step per host copy between title writes,
+  over the span of its ranges, instead of one per range. Same bytes in the end; a flush
+  may read again unchanged bytes inside the span. The gain is bounded by the refreshes'
+  share of the walks over the steps (about 5 ms a frame) and is not measured. Compare the
+  `steps run by run_deferred` count with and without it.
+- **`VICTORY_TARGETS_ONCE=1`**: a draw brings its targets and depth to their states once
+  per list epoch, not every draw. The epoch moves at the first use of every texture, so
+  it saves less than the draw count suggests. Diagnostics builds check every skip against
+  the list's states and warn once if one was wrong. Judge it by microseconds a call in the
+  list calls line.
+- **Without a switch**: the host command signatures of indirect executions are kept per
+  thread (4,900-7,300 askings a frame no longer queue on one lock), and descriptor writes
+  go straight to a heap's host heap once it is there (11,000-19,000 a frame, no lock on
+  the heap's waiting list). The signatures run inside the indirect executions, so the
+  list calls line is theirs. The descriptor writes run on the title's own threads,
+  outside that line: `descriptor writes mirrored to shader-visible heaps, per frame`
+  counts those that went straight to the host heap (gathered per thread, 1024 at a time,
+  so approximate) and those that still took the lock.
+- **New lines** for what the frame line could not split: the five parts of planning
+  (before choosing, choosing, finding what holds their bytes, recording, pointing the
+  slots), the front refreshes' own clock against the threads' sums, the bytes under
+  flights' writes in four parts (with `VICTORY_LATE_WAIT=2`), the kernel's written pages
+  in the asking once a submission, the guards' blocks told written and how many of them
+  rest open with no write known, and why parts were not prepared together (with
+  `VICTORY_JOIN_PARTS` above 1).
+
+## The card's walks (`VICTORY_RT_HW`)
+
+- **A bottom level the title builds every frame never reached the card's top levels.**
+  Ours not yet named (8 frames after a move to new memory) was never built over, so each
+  of the title's builds moved it again and held it back another 8 frames: once moved it was
+  never named, and every top level over it got the veto (4 of 5 world top levels, some 330
+  instances each, in `victory-nvidia-play-20261128-100348-4400`). Since 23683a3 such memory
+  is reused unless a retried static's, and the veto says why each instance has no bottom
+  level of ours. Not yet seen in the world: the runs after it were all vetoed for
+  `instances` first (docs/fork-ray-tracing.md, "The card's ray tracing cores").
+
+## What is next
+
+1. A trial of each switch against two runs without it, the same scene, through
+   `victory play` with the whole switch set passed as `--set` lines (it clears every
+   other `VICTORY_*` variable). A difference under the spread of the two baseline runs is
+   nothing, and no default changes without one.
+2. The first refusal reason: the split line above says whether ORDER or READS would take
+   it; then find what the copy at its place is and do it on the card.
+3. The refreshes and the write watch cannot be fixed at the cause from these lines; the
+   new split lines are what make the next round exact.
+
+# What was learned on an RTX 5070 Ti Laptop (2026-11-27 to 2026-11-28)
+
+One PC: i9-14900HX, 32 GB, RTX 5070 Ti Laptop 12 GB, Windows 11 26100, Series X profile
+(and Series S for the DLSS runs), release and diagnostics builds. Windows are aligned by
+index and kept only where `draws/frame` agrees within 5 %, and medians are used, never
+means — the same run's own fps average has read 7.76 where its median read 2.44.
+
+## Where a frame goes here
+
+Series X, in the world: **383-410 ms median**. Of it, `preparing` on the submitting thread
+161-375 ms, the card 177-290 ms, copying back 57-85 ms, and the three overlap.
+
+Inside `preparing`, the largest single item is a settle waiting for the card — **226-326 ms**
+— and a microsecond breakdown by what was read (added while measuring this) shows it is
+**all one thing: a fill of upload memory**. The blame line then names the blocker: a fill of
+`0x20` bytes waits for shader writes declared over `0x11600000+0xae00000` — 174 MB. That
+range is the view's own extent (`descriptor/host.rs` `buffer_copy`), not an over-wide guess,
+so tightening it is not available; `VICTORY_ROOT_UAV_MB` only bounds the root path and
+changes nothing here (310.5 / 334.5 / 341.8 ms at default / 4 MB / 1 MB).
+
+`card_steps.rs` describes the same phenomenon from the AMD side (a 480-byte constant buffer
+waiting on eleven skinning dispatches that write through one 174 MB heap view).
+`VICTORY_FILL_TITLE=1` moves the wait — read-wait 310 -> 226 ms and preparing 236 -> 117 ms
+— but the frame median stays at 404 ms: the buckets trade places.
+
+## Five things that did not move this frame, and the numbers
+
+Each of these shortens work the frame does not wait on here. Reporting them so the next
+person does not spend the days again:
+
+| What was tried | What it changed | Frame |
+|---|---|---|
+| Leaving both shadow masks out | GPU -44 ms, fps 5.02 -> 6.46 | interiors and hair go dark, so not a fix |
+| Halving the non-hair mask's dispatch | nothing measurable | the switch was not reaching that pass (indirect), retracted |
+| Another branch's pipeline group (`-Fast`) | GPU -21 % (389 -> 308 ms) | 2.40 -> 2.40 fps |
+| Striping the mapping lock, 4 stripes | GPU -24 %, and submit lock wait 202 -> 23 ms | 2.44 -> 2.36 fps; the win is only in **loading** frames: 499 -> 258 ms |
+| DLSS Super Resolution, once the files were complete | 1.00 upscalings a frame, 375 done, none failed | 400 ms against 399 without it |
+| The title's own upscaler set lower (`fsrQuality` 2 -> 4) | internal resolution clearly lower | 406 ms against 400 |
+
+The last two make the point best: **lowering what the card renders changes nothing**, so
+this frame is not limited by pixel work, and the `on the GPU` figure is not pure execution
+time either — it moves with the queue.
+
+## Faults found
+
+- **No DLSS at all, for days, without a word.** `victory.exe upscaler-check` said
+  "DLSS NOT supported ... feature missing" against a Streamline folder that had
+  `sl.dlss_g.dll` but no `sl.dlss.dll` or `nvngx_dlss.dll`. `victory.exe get-dlss` fixed it
+  and the same check then said "DLSS supported, frame generation supported". Worth having
+  the check say which file is missing, not just which feature.
+- **A MiB count that wrapped.** `VICTORY_UPLOAD_QUEUE` parsed a MiB count with
+  `mebibytes << 20`, so a large enough setting became a small gate. `checked_mul` now, with a
+  test, found by ANDREANIADS reading the pull request.
+- **A pad that was never there.** The title's XInput slot asked the system `XInputGetState`,
+  which answers 1167 on all four slots for a GameInput synthetic pad; loading
+  `Microsoft GameInput\x64\XInput1_3.dll` first makes the pad appear.
+
+## The one lever left
+
+Since neither GPU work nor internal resolution moves the frame, what is left is the
+submission pipeline itself: every submission is prepared, sent, waited for and copied back
+before the next is looked at (`VICTORY_LATE_WAIT` off by default, and its two stages moved
+preparing 105 -> 69 ms while the frame stayed put). Two frames in flight end to end —
+`settle`, the relay that lands flights, `copied_read`, the queue behind — is the next thing
+worth measuring, and the only one of these that can plausibly reach 15 fps at Series X.
+
+# What was learned on an RTX 5080 (2026-11-27)
+
+One PC: Ryzen 9 9950X3D (16 cores, 32 threads), 64 GB, RTX 5080 16 GB (driver 621.24),
+Windows 11 26300, NVMe SSD. Series X profile, 2560x1440 output, DLSS Performance, frame
+generation off, diagnostics build at `df2daaf`, pipelines made ahead with `victory warm`.
+Two runs over the same stretch of the title, from the same save: the cutscenes of Lucia's
+arrest, the café and the prison interview, then Jason's introduction on the boat and a
+minute standing still on it. Run A with the launcher's settings, run B the same plus
+`VICTORY_BVH_BUILDER=1` (and `VICTORY_BVH_TRACE=1`). Figures are the log's ten-second lines;
+"steady" is the last 70 s of each run, on the boat, where `draws/frame` agrees within 5 %.
+
+## Without the builder: the card waits for us
+
+| Run A | Median of the run | Steady (boat) |
+|---|---|---|
+| Frames a second | 35.2 (p10 26.1, p90 45.2) | 34-38 |
+| Frame | 28.4 ms | 26-29 ms |
+| `preparing` | 21.1 ms | 20-22 ms |
+| The card busy, by its own clock | 71 % | 68-87 % |
+| Draws dropped without a host pipeline | 127 a frame | 80-90 |
+
+The card is idle 8-9 ms of a frame, and the log names that time as "while the submitting
+thread was working (the card idle behind us)". On this card the frame is the submitting
+thread's, as on the 7900 XTX.
+
+## With the builder: the cost is on the CPU here, not on the card
+
+| Steady, on the boat | A | B (`VICTORY_BVH_BUILDER=1`) |
+|---|---|---|
+| Frames a second | ~35 | ~23.5 |
+| Frame | ~28 ms | ~42 ms |
+| `preparing` | 20.5 ms | 31 ms |
+| The submitting thread worked | 26.5 ms | 44.4 ms |
+| The card busy | 68-87 % | 62-84 % |
+| The card idle behind us | ~8 ms | 8-15 ms |
+| Copies (frame line) | 10.0 ms, 37 MB | 15.1 ms, 41 MB |
+| Copying back (relay) | 5.2 ms | 9.1 ms |
+| Landing: merging what was fetched | 1.6 ms | 4.9 ms |
+| Landing threads waiting for the title's bytes going in | 1.1 ms | 9.5 ms |
+| Draws dropped without a host pipeline | 80-90 a frame | 1 |
+
+On the 7900 XTX the builder cost some 40 ms of the card a frame (`fork-ray-tracing.md`).
+On the RTX 5080 the card keeps its headroom and is still idle behind the submitting thread;
+what grows is our side of title memory by address (23,810 pages, 1.5 GB in 25 arenas, about
+24 pages a frame touched with no copy): copies, copying back and landing. So here 30 fps
+with the title's ray tracing is the same problem as 30 fps without it, the submitting
+thread, plus about 10 ms of landing and copies.
+
+The 127 draws a frame dropped in run A are 1 in run B: they are passes that need the
+builder's pipelines.
+
+## The first minutes with the builder
+
+Run B was made twice; the second time after a `victory warm` that found nothing left to
+make (88,605 pipelines known, all made before). Both times the first three minutes of the
+cutscenes ran at 1-4 frames a second (frames of 270-930 ms), and both times the boat settled
+at the same figures (second run: 21-25 fps, 39-47 ms, `preparing` 27-31 ms). So the slow
+start is not pipelines missing from the driver's cache. What the log shows in it:
+
+- The builder unpacking the shipped static structures: 700-1,040 builder dispatches a
+  frame, 30-75 MB of packed structures arriving every ten seconds, 500-1,050 pages a frame
+  touched that had no copy yet. After about two minutes it falls to 180-280 dispatches.
+- Pipelines still being made: about 1,100 in flight at the start, drained after 3.5 min
+  (run A, same build and book: about 830, drained in one minute).
+- The card 6-20 % busy and, of a 270 ms frame, about 190 ms "while the title had not
+  submitted": the title itself is not giving us work then. What it waits for is not shown
+  by these lines.
+
+Cutscene audio ran on meanwhile while the picture stood still for seconds (for less time in
+the second run). The picture, both times: blown-out light and black patches, more broken
+than without the builder; milder in the second run.
+## The structures' sizes
+
+Of the copies of dynamic structures `VICTORY_BVH_TRACE` recorded, 175 of 2,972 (first run)
+and 63 of 2,967 (second) were of a structure whose compacted size it had seen arrive; it saw
+each size arrive one frame after it was asked (`0x0 -> 0x21300`). Whether the other copies
+used a stale size, or the trace does not tie them to their ask, is not settled by these runs.
+
+## Shaders on 32-lane waves
+
+`victory shaders` with `VICTORY_HOST_WAVE=32`: 25,760 in the cache, 225 do not translate:
+198 containers without a vertex, pixel, compute or mesh program, 22 wave64 programs with no
+wave32 lowering, 5 with a descriptor read only as data. Two of the 22 were created in these
+runs (`6b82bc7d22016cb5`, `a10179ab7eda0dc3`, both compute).
+
+# What was learned on an RTX 5090 D (2026-11-28)
+
+One PC: Ryzen 7 9800X3D (8 cores, 16 threads), 48 GB, RTX 5090 D 32 GB (driver 621.14),
+Windows 11 28000, NVMe SSD. Series X profile, 3840x2160 output, DLSS Balanced (Preset K),
+DLSS Frame Generation 4x (Streamline 2.14.16, NGX 310.9.16), release build at `a4d05e7`,
+25,758 shaders translated ahead (`victory shaders`) and 4,010 used pipelines warmed ahead
+(`victory warm --used`) on one shared `victory.exe` path so every run hits the same driver
+cache.
+
+Three runs over the same outdoor stretch from the Jason's House post-first-mission save
+(discussion #573), restored from an identical snapshot before each start and driven by the
+same 120 s `VICTORY_KEYS_FILE` camera and walk sequence. Run A is unmodified `a4d05e7`;
+run B adds #666 (splitting `VIEW_SHAPES` out of `VIEWS`, 64-bit `FxHasher` maps and a
+read-check in `forget`); run C combines #548 (gating the `Counting` global allocator on
+`diagnostics`) with #542 (`VICTORY_CARD_AWAKE=0`). All 51 `VICTORY_*` switches are identical
+across A and B; only `VICTORY_CARD_AWAKE` differs in C.
+
+Run A ran first while `host-pipelines.bin` grew from 17 KB to 35.5 MB; runs B and C loaded
+the saved 35.5-36.0 MB library at start. To keep first-run library saves out of the frame
+comparison, "clean" figures below skip the first 25 s and exclude every five-second line
+within 10 s of a library save or with GPU wait >= 1.0 ms (0 pipeline waits >= 50 ms in all
+three runs).
+
+## At 4K on a 32 GB card, the submitting thread and locks hold the frame
+
+In this 7,500-10,000 `draws/frame` outdoor stretch at 3840x2160, the card wait reported on
+the frame line stays at 0.0-0.2 ms in clean windows (`preparing` 35.9-38.9 ms, `copying
+back` 6.9-8.9 ms). In the warm tail (last 100 s of each run), the submitting thread averages
+47.6 ms a frame in A, 46.5 ms in B, and 42.8 ms in C:
+
+| Submitting thread work (warm tail, per frame) | Run B (`a4d05e7` + #666) | Run C (`a4d05e7` + #548 + #542) |
+|---|---|---|
+| Total in submissions | 46.5 ms | 42.8 ms |
+| Lists' steps (refreshes inside it) | 24.6 ms (16.7 ms) | 23.0 ms (15.0 ms) |
+| Planning steps done on the card | 7.8 ms | 6.7 ms |
+| Copies in the card's memory | 7.0 ms | 6.5 ms |
+| Asking the write watch | 4.7 ms | 4.2 ms |
+| Putting the title's bytes under flights' writes | 3.4 ms | 2.5 ms |
+| Sending the lists | 1.5 ms | 1.3 ms |
+
+Roughly 85-88 % of the refresh flushes (6,100-8,400 of 7,150-9,600 per frame) are logged as
+"known to copy nothing".
+
+## What moved the outdoor frame (#666 and #548 + #542)
+
+| Clean metric (no library save within 10 s, GPU < 1.0 ms) | A (`a4d05e7`) | B (+ #666) | C (+ #548, #542) |
+|---|---|---|---|
+| All clean ticks (avg 7,513 / 7,517 / 7,651 draws) | 20.15 fps / 51.1 ms (med 18.60) | 21.78 fps / 47.7 ms (med 19.70) | 22.07 fps / 46.8 ms (med 21.45) |
+| Heavy `draws >= 9,000` (avg 9,642 / 9,542 / 9,539) | 18.16 fps / 55.3 ms (max 62.6) | 19.06 fps / 52.5 ms (max 57.4) | 18.93 fps / 53.1 ms (max 57.8) |
+| Medium-heavy `7,000-8,999` draws | 17.60 fps / 56.9 ms | 18.77 fps / 53.4 ms | 21.39 fps / 46.8 ms |
+| `the views' lock` wait (warm last 100 s) | 38.3 ms / 5 s (max 96) | 18.4 ms / 5 s (max 83) | 29.9 ms / 5 s (max 92) |
+| DLSS FG 4x output (warm run average) | 72.3 fps | 80.4 fps | 86.7 fps |
+
+The two changes hit different bottlenecks. In B, splitting `VIEW_SHAPES` and switching
+`VIEWS` maps from `BTreeMap` to 64-bit `FxHasher` halves `the views' lock` wait (-52 % in the
+warm tail, -51 % over the full run) and gives the largest drop in the heaviest `9,000+`
+bucket (-2.8 ms). In C, removing the unconditional `Counting` global allocator from release
+builds (#548, paired with `VICTORY_CARD_AWAKE=0`) cuts submitting-thread work by 4.8 ms a
+frame (-10.1 %) while leaving `the views' lock` at 29.9 ms / 5 s — confirming the lock
+reduction in B is independent of library warmth and that B and C are complementary.
+
+## The biggest lock left: the texture queue
+
+In the same outdoor runs, `the texture queue's lock` (`TextureQueue` in
+`crates/victory-gpu/src/descriptor/host.rs`) dwarfs `the views' lock` by 6-10x:
+
+- Warm tail average wait: **226.4 ms / 5 s** in run B (73.0 ms pass + 153.4 ms other
+  threads, peak **666 ms**) and **277.6 ms / 5 s** in run C (75.3 ms pass + 202.3 ms other
+  threads, peak **593 ms**).
+- In busy five-second windows, the lock is taken **34,000-78,591 times** (up to 63,666
+  `noting a slot's record` calls even with `QueueMarks` skipping ~2.0 million no-op calls).
+- Most of the wait (up to 286 ms of 365 ms in a single 5 s window) is recording threads
+  piling up behind `due_and_census`, which holds the `Mutex` for **51-70 ms / 5 s** (~200
+  calls) scanning `BTreeMap<u32, Waiting>`. Replacing `BTreeMap` with a contiguous dense
+  array and `O(1)` index (and separating the cold 40-byte `Checked` tuple from the hot scan
+  fields) is an uncontested next target.
+
+## Shaders on 32-lane waves (`a4d05e7`)
+
+`victory shaders` with `VICTORY_EARLY_DEPTH=1` on RTX 5090 D (`Wave32`): 25,758 in the
+cache, 227 do not translate (198 non-graphics/compute containers, 24 wave64 programs with no
+wave32 lowering, 5 with a descriptor read only as data), finished in 155 s on the 9800X3D.
+`victory warm --used --jobs 8` compiled 4,010 used pipelines in 567 s (0 crashes, 6 without
+a host pipeline; median 202 ms, p90 2,977 ms, p99 10,764 ms, max 19,421 ms).
+
+# Clipping GPU-read-only sub-ranges from shader UAV writes (2026-11-28)
+
+## Cause of the 174 MB heap read-after-write waits
+
+On the console, a title can reserve one virtual placeholder (`MEM_RESERVE_PLACEHOLDER`),
+split it with `VirtualFree(..., MEM_PRESERVE_PLACEHOLDER)`, replace each sub-range with
+`XMemVirtualAlloc(..., MEM_REPLACE_PLACEHOLDER, protect)` carrying distinct Xbox GDK
+`PAGE_GRAPHICS_*` protection bits, and then place a single large buffer and raw UAV across
+adjacent regions of mixed GPU protection.
+
+In particular, the 174 MiB (`0xae00000`) heap noted above spans a 27 MiB (`0x1b00000`)
+prefix allocated with `PAGE_GRAPHICS_EXECUTE_READ` (a CPU-written constant/upload ring)
+followed by 147 MiB (`0x9300000`) allocated with `PAGE_GRAPHICS_READWRITE`. Previously,
+`XMemVirtualAlloc` returned early on `MEM_REPLACE_PLACEHOLDER` without recording GPU
+protection bits, so binding a raw UAV over all 174 MiB declared the read-only 27 MiB prefix
+as shader-writable. Every CPU upload-buffer fill reading from that prefix then either
+stalled waiting for in-flight submissions or was diverted into `card_steps` (~4,000-7,500
+fills/frame).
+
+Tracking `PAGE_GRAPHICS_READONLY`, `PAGE_GRAPHICS_EXECUTE`, and
+`PAGE_GRAPHICS_EXECUTE_READ` (without `PAGE_GRAPHICS_READWRITE` /
+`PAGE_GRAPHICS_EXECUTE_READWRITE`, and excluding `PAGE_GRAPHICS_NOACCESS`, which is passed
+on empty placeholder reservations) in `xmem.rs` and subtracting those intervals in
+`Shadow::shader_writes` (`VICTORY_GPU_RO_SKIP`, on by default; `VICTORY_GPU_RO_SKIP=0`
+disables) clips only the 27 MiB read-only prefix while leaving the 147 MiB writable suffix
+and explicit `CopyBufferRegion` destinations (`Shadow::gpu_writes`) untouched.
+
+## Verification and RTX 3080 A/B measurements
+
+One PC: Windows 11, NVIDIA GeForce RTX 3080 10 GB (driver 621.14), Series X profile,
+2560x1440 output, release build, warm shader/pipeline cache (`0` pipelines compiling),
+frame generation off, identical scripted startup/cutscene/world sequence (115-120 s per
+run).
+
+- **Verification (`VICTORY_GPU_RO_CHECK=1`, diagnostics build):** leaves full UAV ranges
+  declared and checks every flagged 64 KiB piece in `CardPlan::check_gpu_ro` against
+  recorded GPU-read-only ranges. **0 warnings** across boot, menu, cutscene, and gameplay
+  (~320 compare passes/frame).
+
+### DLSS Performance (2560x1440 output, 1280x720 internal — CPU/submission-bound)
+
+| Metric (3D world & cutscene) | `VICTORY_GPU_RO_SKIP=0` | `VICTORY_GPU_RO_SKIP=1` | Change |
+|---|---:|---:|---:|
+| Median FPS | 20.80 | 24.15 | +16.1 % |
+| Median frame time | 48.00 ms | 41.45 ms | -6.55 ms |
+| Steady gameplay (~5,050 draws/frame) | 21.7 fps (46.0 ms) | 24.6-25.2 fps (39.8-40.6 ms) | +15-16 % |
+| Total DLSS frames rendered (115 s) | 1,547 | 1,828 | +18.2 % |
+| Submit-thread `preparing` (median / late) | 44.30 / 49.0 ms | 40.00 / 35.5 ms | -4.3 to -13.5 ms |
+| `waiting for flights` (median / gameplay) | 2.90 / 8.6 ms | 0.90 / 0.4-0.6 ms | -69 % to -94 % |
+| `planning card_steps` (median) | 3.10 ms | 1.60 ms | -48.4 % |
+| `card_steps` fills/frame (median) | 3,986 | 1,023 | -74.3 % |
+| `merge_under_writes` (median) | 2.30 ms | 1.50 ms | -34.8 % |
+| Card upload ranges/frame (median) | 16,383 | 4,855 | -70.4 % |
+| Card pieces compared/frame (median) | 6,421 | 5,555 | -13.5 % |
+| GPU-read-only UAV bytes clipped (median) | 0.0 MB/frame | 206.4 MB/frame | — |
+
+### Native 2560x1440 (`--dlss off` — heavily GPU-bound in 5,000-draw scenes)
+
+| Metric (3D world & cutscene) | `VICTORY_GPU_RO_SKIP=0` | `VICTORY_GPU_RO_SKIP=1` | Change |
+|---|---:|---:|---:|
+| Median FPS | 13.70 | 14.50 | +5.8 % |
+| Submit-thread `preparing` (median) | 75.60 ms | 65.00 ms | -10.60 ms (-14.0 %) |
+| `waiting for flights` (median) | 35.70 ms | 20.50 ms | -15.20 ms (-42.6 %) |
+| `planning card_steps` (median) | 4.50 ms | 2.40 ms | -46.7 % |
+| `card_steps` fills/frame (median) | 6,499 | 1,510 | -76.8 % |
+| Card upload ranges/frame (median) | 3,462 | 656 | -81.0 % |
+
+- **Window and taskbar icon** (`VICTORY_ICON`; on by default, `0`: off). At the first top-level
+  window a worker thread reads the logo files the user's own `MicrosoftGame.config` names in
+  `ShellVisuals`, scales them with WIC to the DPI-correct big and small icon sizes and posts
+  `WM_SETICON`. `VICTORY_ICON=<file.ico|file.png>` uses that file instead. Nothing of the
+  title is stored in the repository. Not yet checked in a run (title bar, Alt+Tab, taskbar).
+
+- **Title bar follows the system theme** (`VICTORY_DARK_TITLE`: unset/`auto` follows the apps
+  setting, `1` always dark, `0` off). Sets `DWMWA_USE_IMMERSIVE_DARK_MODE` at the first top-level
+  window and again on a live theme switch. Not yet checked in a run.
+
+## Warm once per translator (VICTORY_WARM_SHARED=1, off by default)
+
+Every new worktree re-warmed ~4,250 used pipelines (about 6.5 min) because the warm mark hashed the running victory.exe path. With VICTORY_WARM_SHARED=1, `warm --used` also stores what it makes in host-pipelines.bin, marks each pipeline done only after a save that holds it, and the mark leaves the program path out (translator, driver, samplers, card only). A second worktree on the same cache folder with the same translator then finds every mark and the library and makes nothing. Not measured yet.

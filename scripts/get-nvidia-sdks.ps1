@@ -3,10 +3,17 @@
 # NVIDIA's, under NVIDIA's licences (saved beside them: read them); this repository does not and may not carry
 # them, so each person gets them from NVIDIA directly. Get-NVIDIA-DLSS.cmd in the repository's folder runs this.
 # Nothing of NVIDIA's is needed to build the layer: the files are loaded when the game runs.
+#   get-nvidia-sdks.ps1 -RayReconstruction    also DLSS Ray Reconstruction's plugin and model (46 MB more)
 param(
     [string]$StreamlineTag = 'v2.14.16',
     # Another folder for them than nvidia-sdk here (`victory get-dlss` names one under %LOCALAPPDATA%\victory).
-    [string]$To = ''
+    [string]$To = '',
+    # Also the two files of DLSS Ray Reconstruction, from the same archive: only VICTORY_DLSS_RR=1 loads them
+    # (`victory play --ray-reconstruction`, or RAY RECONSTRUCTION in the F1 menu; `victory get-dlss
+    # --ray-reconstruction` and the launcher's start with it on pass this switch).
+    [switch]$RayReconstruction,
+    # Skip the signature check below (only if NVIDIA's files fail it for a reason you have looked into).
+    [switch]$SkipSignatureCheck
 )
 $ProgressPreference = 'SilentlyContinue'   # Invoke-WebRequest's progress bar makes it many times slower
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
@@ -15,6 +22,13 @@ $sl = Join-Path $sdk 'Streamline'
 $bin = Join-Path $sl 'bin\x64'
 # What is loaded when the game runs: Streamline's interposer and plugins, DLSS and the frame generation model.
 $dlls = 'sl.interposer.dll', 'sl.common.dll', 'sl.dlss.dll', 'sl.dlss_g.dll', 'sl.reflex.dll', 'sl.pcl.dll', 'nvngx_dlss.dll', 'nvngx_dlssg.dll'
+if ($RayReconstruction) { $dlls += 'sl.dlss_d.dll', 'nvngx_dlssd.dll' }
+# How big each is, in MB (v2.14.16's; another tag's are close to these): the first line says how much a run
+# has to get, which is 46 MB and not 70 where only Ray Reconstruction's two are missing.
+$mb = @{
+    'sl.interposer.dll' = 0.6; 'sl.common.dll' = 0.8; 'sl.dlss.dll' = 0.4; 'sl.dlss_g.dll' = 0.6; 'sl.reflex.dll' = 0.4
+    'sl.pcl.dll' = 0.3; 'nvngx_dlss.dll' = 56.2; 'nvngx_dlssg.dll' = 7.2; 'sl.dlss_d.dll' = 0.4; 'nvngx_dlssd.dll' = 46.1
+}
 
 # One file from a URL, with curl's progress line where Windows has curl (it has since Windows 10 1803).
 function Get-File([string]$Url, [string]$To) {
@@ -99,13 +113,38 @@ function Get-FromZip([string]$Url, [string]$Want, [string]$Into) {
     $got
 }
 
-Write-Host "NVIDIA Streamline $StreamlineTag with DLSS and frame generation, from github.com/NVIDIA-RTX/Streamline (about 70 MB):"
+# These DLLs are loaded into the game's process, so each one must carry a valid Authenticode signature
+# from NVIDIA before it is kept. A file that fails is deleted, so a bad download is never used by accident.
+function Assert-NvidiaSigned([string[]]$Names) {
+    if ($SkipSignatureCheck) { Write-Host '  signature check skipped (-SkipSignatureCheck)'; return }
+    $bad = @()
+    foreach ($n in $Names) {
+        $f = Join-Path $bin $n
+        if (-not (Test-Path $f)) { continue }
+        $sig = Get-AuthenticodeSignature -FilePath $f
+        $who = if ($sig.SignerCertificate) { $sig.SignerCertificate.Subject } else { '' }
+        if ($sig.Status -ne 'Valid' -or $who -notmatch 'NVIDIA') {
+            $bad += "$n ($($sig.Status)$(if ($who) { ', ' + $who }))"
+            Remove-Item $f -Force -ErrorAction SilentlyContinue
+        }
+    }
+    if ($bad) { throw "Not signed by NVIDIA, removed: $($bad -join '; '). Run again, or see -SkipSignatureCheck." }
+    Write-Host '  signatures: all valid, signed by NVIDIA'
+}
+
 $missing = @($dlls | Where-Object { -not (Test-Path (Join-Path $bin $_)) })
+# What this run is for and how much of it is still to come (nothing said of size when all is there).
+$what = if ($RayReconstruction) { 'DLSS, frame generation and Ray Reconstruction' } else { 'DLSS and frame generation' }
+$size = 0.0
+foreach ($m in $missing) { if ($mb.ContainsKey($m)) { $size += $mb[$m] } }
+$toGet = if ($missing) { " ($($missing.Count) of $($dlls.Count) files to get, about $([int][Math]::Floor($size)) MB)" } else { '' }
+Write-Host "NVIDIA Streamline $StreamlineTag with $what, from github.com/NVIDIA-RTX/Streamline${toGet}:"
 if (-not $missing) {
     Write-Host "  all there already: $bin"
 } else {
     $url = "https://github.com/NVIDIA-RTX/Streamline/releases/download/$StreamlineTag/streamline-sdk-$StreamlineTag.zip"
-    $names = ($dlls | ForEach-Object { [regex]::Escape($_) }) -join '|'
+    # Only what is not there yet: a file a running game has loaded cannot be written over.
+    $names = ($missing | ForEach-Object { [regex]::Escape($_) }) -join '|'
     $want = "(^|/)bin/x64/($names|[^/]*license[^/]*\.txt)$|^([^/]+/)?license\.txt$"
     try { [void](Get-FromZip $url $want $sl) }
     catch { Write-Host "  Taking the files out of the archive in place did not work ($($_.Exception.Message))." }
@@ -130,6 +169,7 @@ if (-not $missing) {
         Remove-Item $zip -Force
     }
 }
+Assert-NvidiaSigned $dlls
 $still = @($dlls | Where-Object { -not (Test-Path (Join-Path $bin $_)) })
 if ($still) { throw "Not there after all: $($still -join ', ')" }
 Write-Host "  licences: $(Join-Path $sl 'license.txt') (Streamline) and the *.license.txt files in $bin (DLSS, Reflex)"

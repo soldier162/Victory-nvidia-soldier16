@@ -22,12 +22,14 @@ use std::ffi::c_void;
 use std::sync::{Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard};
 use std::time::Instant;
 
-use super::xasync::E_INVALIDARG;
+use super::xasync::{E_INVALIDARG, E_NOTIMPL};
 use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleModule, hle_export};
 
 #[cfg(all(windows, feature = "diagnostics"))]
 pub mod capture;
+#[cfg(windows)]
+pub mod output;
 
 const E_FAIL: HRESULT = 0x8000_4005_u32 as i32;
 const E_OUTOFMEMORY: HRESULT = 0x8007_000E_u32 as i32;
@@ -42,6 +44,8 @@ struct Block {
     size: usize,
     apu: u32,
     layout: Layout,
+    /// From the non-cached heap (`APU_ALLOC_NONCACHED`).
+    non_cached: bool,
 }
 
 struct Heap {
@@ -53,6 +57,9 @@ struct Heap {
     free: BTreeMap<u32, u32>,
     /// Set by `ApuCreateHeap` or the first allocation: the heap exists.
     created: bool,
+    /// The cached and non-cached sizes `ApuCreateHeap` was given (0 for a
+    /// heap made by the first allocation).
+    sizes: [u32; 2],
 }
 
 static HEAP: Mutex<Heap> = Mutex::new(Heap {
@@ -60,6 +67,7 @@ static HEAP: Mutex<Heap> = Mutex::new(Heap {
     by_apu: BTreeMap::new(),
     free: BTreeMap::new(),
     created: false,
+    sizes: [0; 2],
 });
 
 /// Device addresses start above 0, which means "none" to titles.
@@ -100,26 +108,60 @@ impl Heap {
     }
 }
 
+/// Why the APU heap could not give a block.
+#[derive(Debug)]
+enum HeapRefusal {
+    /// No free device-address range fits the request.
+    NoDeviceRange { size: usize, align: usize },
+    /// The host allocator returned null for the block.
+    HostAllocator { len_bytes: usize },
+}
+
+impl HeapRefusal {
+    /// Reports the refusal. Called with no lock held: a host refusal is
+    /// written to `crashes.log`, so its cause is on record if the title fails
+    /// after it.
+    fn report(&self) {
+        match *self {
+            Self::NoDeviceRange { size, align } => tracing::warn!(
+                size,
+                align,
+                "no free APU device-address range fits the request"
+            ),
+            Self::HostAllocator { len_bytes } => super::xmem::report_allocator_refusal(len_bytes),
+        }
+    }
+}
+
 /// Zeroed host memory and its device address.
-fn heap_alloc(size: usize, align: usize) -> Option<(*mut u8, u32)> {
-    let layout = Layout::from_size_align(size.max(1), align.max(16)).ok()?;
+fn heap_alloc(size: usize, align: usize, non_cached: bool) -> Result<(*mut u8, u32), HeapRefusal> {
     let mut heap = lock(&HEAP);
-    let apu = heap.take(u32::try_from(layout.size()).ok()?, align as u32)?;
+    let fit = Layout::from_size_align(size.max(1), align.max(16))
+        .ok()
+        .and_then(|layout| {
+            let apu = heap.take(u32::try_from(layout.size()).ok()?, align as u32)?;
+            Some((layout, apu))
+        });
+    let Some((layout, apu)) = fit else {
+        return Err(HeapRefusal::NoDeviceRange { size, align });
+    };
     // SAFETY: non-zero size.
     let ptr = unsafe { std::alloc::alloc_zeroed(layout) };
     if ptr.is_null() {
         heap.give_back(apu, apu + layout.size() as u32);
-        return None;
+        return Err(HeapRefusal::HostAllocator {
+            len_bytes: layout.size(),
+        });
     }
     heap.blocks
-        .insert(ptr as usize, Block { size, apu, layout });
+        .insert(ptr as usize, Block { size, apu, layout, non_cached });
     heap.by_apu.insert(apu, ptr as usize);
     // The big ones are named in the log: they are the title's audio memory
     // given out of our allocator, which the memory line counts as ours.
     if size >= 32 << 20 {
         tracing::info!(mb = size >> 20, at = ?ptr, "audio memory for the title from our allocator");
     }
-    Some((ptr, apu))
+    Ok((ptr, apu))
 }
 
 fn heap_free(ptr: *mut u8) {
@@ -139,7 +181,7 @@ fn heap_free(ptr: *mut u8) {
 /// decide whether the call is valid.
 // shortcut: the cached and non-cached sizes are not enforced as limits;
 // enforce them if a title relies on running out.
-pub extern "system" fn ApuCreateHeap(cached: u32, _non_cached: u32) -> HRESULT {
+pub extern "system" fn ApuCreateHeap(cached: u32, non_cached: u32) -> HRESULT {
     const ALREADY_ALLOCATED: HRESULT = 0x8ACA_0001_u32 as i32;
     if cached == 0 {
         return E_INVALIDARG;
@@ -149,6 +191,7 @@ pub extern "system" fn ApuCreateHeap(cached: u32, _non_cached: u32) -> HRESULT {
         return ALREADY_ALLOCATED;
     }
     heap.created = true;
+    heap.sizes = [cached, non_cached];
     heap.free.insert(APU_BASE, u32::MAX);
     S_OK
 }
@@ -195,13 +238,18 @@ pub extern "system" fn ApuAlloc(
     apu: *mut u32,
     size: u32,
     align: u32,
-    _flags: u32,
+    flags: u32,
 ) -> HRESULT {
     if out.is_null() || size == 0 || align < 4 || !align.is_power_of_two() {
         return E_INVALIDARG;
     }
-    let Some((ptr, address)) = heap_alloc(size as usize, align as usize) else {
-        return E_OUTOFMEMORY;
+    const NON_CACHED: u32 = 2;
+    let (ptr, address) = match heap_alloc(size as usize, align as usize, flags & NON_CACHED != 0) {
+        Ok(block) => block,
+        Err(refusal) => {
+            refusal.report();
+            return E_OUTOFMEMORY;
+        }
     };
     // SAFETY: checked non-null; optional out parameter checked below.
     unsafe {
@@ -210,6 +258,52 @@ pub extern "system" fn ApuAlloc(
             apu.write(address);
         }
     }
+    S_OK
+}
+
+/// `ApuHeapState`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ApuHeapState {
+    pub bytes_free: u32,
+    pub bytes_allocated: u32,
+    pub bytes_lost: u32,
+    pub largest_free_block: u32,
+    pub allocations: u32,
+}
+
+/// `ApuHeapGetState(state out, APU_ALLOC_CACHED or _NONCACHED)`: what the
+/// title allocated from that heap; free is what is left of the size it
+/// created the heap with (nothing for a heap made by the first
+/// allocation), lost what blocks were rounded up by.
+// shortcut: blocks are separate host allocations, so the free space is one
+// block, as large as all of it.
+pub extern "system" fn ApuHeapGetState(state: *mut ApuHeapState, flags: u32) -> HRESULT {
+    const NOT_ALLOCATED: HRESULT = 0x8ACA_0002_u32 as i32;
+    let non_cached = match flags {
+        1 => false,
+        2 => true,
+        _ => return E_INVALIDARG,
+    };
+    if state.is_null() {
+        return E_INVALIDARG;
+    }
+    let heap = lock(&HEAP);
+    if !heap.created {
+        return NOT_ALLOCATED;
+    }
+    let mut s = ApuHeapState::default();
+    let mut used = 0u64;
+    for block in heap.blocks.values().filter(|b| b.non_cached == non_cached) {
+        s.allocations += 1;
+        s.bytes_allocated = s.bytes_allocated.saturating_add(block.size as u32);
+        s.bytes_lost = s.bytes_lost.saturating_add((block.layout.size() - block.size) as u32);
+        used += block.layout.size() as u64;
+    }
+    s.bytes_free = u64::from(heap.sizes[usize::from(non_cached)]).saturating_sub(used) as u32;
+    s.largest_free_block = s.bytes_free;
+    // SAFETY: checked non-null.
+    unsafe { state.write(s) };
     S_OK
 }
 
@@ -259,9 +353,14 @@ pub extern "system" fn AcpHalAllocateShapeContexts(contexts: *mut ShapeContexts)
         if counts[i] == 0 {
             continue;
         }
-        let Some((ptr, apu)) = heap_alloc(counts[i] as usize * CONTEXT_BYTES[i], 256) else {
-            arrays.iter().for_each(|&p| heap_free(p.cast()));
-            return E_OUTOFMEMORY;
+        let (ptr, apu) = match heap_alloc(counts[i] as usize * CONTEXT_BYTES[i], 256, false) {
+            Ok(block) => block,
+            Err(refusal) => {
+                arrays.iter().for_each(|&p| heap_free(p.cast()));
+                drop(allocated);
+                refusal.report();
+                return E_OUTOFMEMORY;
+            }
         };
         (arrays[i], addresses[i]) = (ptr.cast(), apu);
     }
@@ -306,9 +405,17 @@ pub extern "system" fn AcpHalReleaseShapeContexts() -> HRESULT {
 //    9: read block (0-4).
 // Titles read back only the write block, "writable" and the read block,
 // and take whatever lies between read and write.
-// shortcut: each enabled context decodes from a cold state and the overlap
-// buffer is ignored (titles copy it between consecutive contexts of one
-// voice); keep decoder state there if a title's seams turn out audible.
+//
+// The overlap buffer (word 8) is how one voice's consecutive contexts go
+// on from each other: the title copies it from one to the next. A context
+// with one keeps what its decoder carries there when its input runs out
+// (`Carry`, in a layout of ours: the title copies it as bytes), instead of
+// flushing it into the output; a context enabled with one written so goes
+// on from it, so the seam is not decoded from a cold state. Only inside
+// the heap block holding the buffer.
+// shortcut: a voice that ends on a context with an overlap buffer loses
+// its last half frame (5 ms at 48 kHz), which the next context would have
+// added to.
 
 use victory_formats::xma;
 
@@ -323,79 +430,73 @@ const SAMPLES_PER_BLOCK: usize = BLOCK_BYTES / 2;
 /// Error status: the input ran out.
 const INPUT_INVALID: u32 = 4;
 
+/// The overlap buffer's layout: a tag, the channel count, a byte unused,
+/// each of two channels' last block length, then half a frame per channel,
+/// interleaved.
+const CARRY_TAG: [u8; 4] = *b"VXO1";
+const CARRY_HEADER: usize = 10;
+
+fn carry_bytes(channels: usize) -> usize {
+    CARRY_HEADER + xma::FRAME_SAMPLES / 2 * channels * 2
+}
+
+/// Keeps what `decoder` carries in the context's overlap buffer: whether
+/// it was kept (there is a buffer, and its heap block holds all of it).
+fn save_carry(context: Context, decoder: &xma::Decoder) -> bool {
+    let address = context.get(8);
+    let channels = decoder.channels();
+    if address == 0 {
+        return false;
+    }
+    let Some(out) = heap_bytes(address, carry_bytes(channels)) else {
+        return false;
+    };
+    let carry = decoder.carry();
+    out[..4].copy_from_slice(&CARRY_TAG);
+    out[4] = channels as u8;
+    out[5] = 0;
+    out[6..8].copy_from_slice(&carry.block_len[0].to_le_bytes());
+    out[8..10].copy_from_slice(&carry.block_len[1].to_le_bytes());
+    for (pair, s) in out[CARRY_HEADER..].as_chunks_mut::<2>().0.iter_mut().zip(&carry.samples) {
+        pair.copy_from_slice(&s.to_le_bytes());
+    }
+    true
+}
+
+/// A decoder that goes on from what the context's overlap buffer holds, if
+/// a context of the same channels kept it there; the tag is cleared, so a
+/// buffer is gone on from once.
+fn resume_carry(context: Context, channels: usize, rate: u32) -> Option<xma::Decoder> {
+    let address = context.get(8);
+    if address == 0 {
+        return None;
+    }
+    let bytes = heap_bytes(address, carry_bytes(channels))?;
+    if bytes[..4] != CARRY_TAG || usize::from(bytes[4]) != channels {
+        return None;
+    }
+    let carry = xma::Carry {
+        block_len: [u16::from_le_bytes([bytes[6], bytes[7]]), u16::from_le_bytes([bytes[8], bytes[9]])],
+        samples: bytes[CARRY_HEADER..].as_chunks::<2>().0.iter().map(|p| i16::from_le_bytes(*p)).collect(),
+    };
+    bytes[..4].fill(0);
+    let mut decoder = xma::Decoder::new(channels, rate);
+    decoder.resume(&carry).then_some(decoder)
+}
+
+/// The context's sample rate (word 1, bits 27-28).
+fn rate(context: Context) -> u32 {
+    const RATES: [u32; 4] = [24_000, 32_000, 44_100, 48_000];
+    RATES[context.field(1, 27, 2) as usize]
+}
+
 struct Voice {
     decoder: Option<xma::Decoder>,
-    /// Warm decoder state saved right before an end-of-input `flush()`, in case
-    /// the title refills `valid` on this still-enabled streaming context.
-    pre_flush: Option<xma::Decoder>,
     pcm: VecDeque<i16>,
     /// Samples per channel still to drop (start or loop subframe skips).
     skip: usize,
     ended: bool,
     trace: Trace,
-}
-
-const OVERLAP_MAGIC: u64 = 0x5649_4354_584d_4132; // "VICTXMA2"
-const MAX_OVERLAP_ENTRIES: usize = 256;
-
-struct OverlapStore {
-    next_token: u64,
-    entries: VecDeque<(u64, usize, u32, xma::Decoder)>,
-}
-
-static OVERLAPS: Mutex<OverlapStore> = Mutex::new(OverlapStore {
-    next_token: 1,
-    entries: VecDeque::new(),
-});
-
-fn load_overlap(context: Context, channels: usize, rate: u32) -> Option<xma::Decoder> {
-    let apu = context.get(8);
-    if apu == 0 {
-        return None;
-    }
-    let bytes = heap_bytes(apu, 16)?;
-    let magic = u64::from_le_bytes(bytes[..8].try_into().ok()?);
-    let token = u64::from_le_bytes(bytes[8..16].try_into().ok()?);
-    if magic != OVERLAP_MAGIC || token == 0 {
-        return None;
-    }
-    let store = lock(&OVERLAPS);
-    store
-        .entries
-        .iter()
-        .rev()
-        .find(|&&(t, ch, r, _)| t == token && ch == channels && r == rate)
-        .map(|(_, _, _, dec)| dec.clone())
-}
-
-fn save_overlap(context: Context, channels: usize, rate: u32, decoder: &xma::Decoder) {
-    let apu = context.get(8);
-    if apu == 0 {
-        return;
-    }
-    let Some(bytes) = heap_bytes(apu, 16) else {
-        return;
-    };
-    let existing = (u64::from_le_bytes(bytes[..8].try_into().unwrap()) == OVERLAP_MAGIC)
-        .then(|| u64::from_le_bytes(bytes[8..16].try_into().unwrap()))
-        .filter(|&t| t != 0);
-    let mut store = lock(&OVERLAPS);
-    if let Some(token) = existing
-        && let Some(entry) = store.entries.iter_mut().rev().find(|e| e.0 == token)
-    {
-        entry.1 = channels;
-        entry.2 = rate;
-        entry.3 = decoder.clone();
-        return;
-    }
-    let token = store.next_token;
-    store.next_token = store.next_token.wrapping_add(1).max(1);
-    if store.entries.len() >= MAX_OVERLAP_ENTRIES {
-        store.entries.pop_front();
-    }
-    store.entries.push_back((token, channels, rate, decoder.clone()));
-    bytes[..8].copy_from_slice(&OVERLAP_MAGIC.to_le_bytes());
-    bytes[8..16].copy_from_slice(&token.to_le_bytes());
 }
 
 /// What a voice did, for the debug log when it is disabled.
@@ -456,7 +557,7 @@ impl Context {
     }
 
     fn set(self, word: usize, value: u32) {
-        self.word_atomic(word).store(value, std::sync::atomic::Ordering::Release);
+        self.word_atomic(word).store(value, std::sync::atomic::Ordering::Release)
     }
 
     fn field(self, word: usize, shift: u32, bits: u32) -> u32 {
@@ -496,9 +597,13 @@ impl Xma {
         );
         #[cfg(feature = "diagnostics")]
         dump_input(index, context);
+        // Going on from the context before it, if that one kept its carry.
+        let decoder = resume_carry(context, context.channels(), rate(context));
+        if decoder.is_some() {
+            tracing::debug!(index, "XMA voice goes on from its overlap buffer");
+        }
         *slot = Some(Voice {
-            decoder: None,
-            pre_flush: None,
+            decoder,
             pcm: VecDeque::new(),
             skip: context.field(1, 24, 3) as usize * xma::SUBFRAME_SAMPLES,
             ended: false,
@@ -514,9 +619,6 @@ impl Xma {
                 ended_ms: None,
             },
         });
-        if let Some(voice) = &mut *slot {
-            pump(context, voice);
-        }
         drop(slot);
         wake_decoder();
     }
@@ -565,9 +667,6 @@ impl Xma {
             t.taken += blocks as usize;
             t.takes += 1;
             t.partial_takes += u32::from(blocks < size);
-            if blocks > 0 {
-                pump(context, voice);
-            }
         }
         drop(slot);
         wake_decoder();
@@ -642,15 +741,12 @@ fn decode(context: Context, voice: &mut Voice) -> bool {
     let valid = context.field(0, 20, 2);
     if voice.ended {
         // The title can refill either input while the context stays enabled.
-        // Restore the pre-flush warm decoder if it did so seamless streaming
-        // continues without an MDCT overlap reset click.
+        // Flush the previous tail once and leave the ring idle until a valid
+        // buffer is published. The decoder resets its overlap when flushed.
         if valid == 0 {
             return false;
         }
         voice.ended = false;
-        if let Some(warm) = voice.pre_flush.take() {
-            voice.decoder = Some(warm);
-        }
         if context.field(2, 26, 5) == INPUT_INVALID {
             context.set_field(2, 26, 6, 0);
         }
@@ -659,9 +755,13 @@ fn decode(context: Context, voice: &mut Voice) -> bool {
     let mut current = context.field(4, 31, 1);
     if valid & (1 << current) == 0 {
         if valid & (1 << (1 - current)) == 0 {
-            // Out of input: the overlap tail, then nothing.
-            if let Some(decoder) = &mut voice.decoder {
-                voice.pre_flush = Some(decoder.clone());
+            // Out of input: what the decoder carries goes to the overlap
+            // buffer for the context after this one (the decoder keeps it
+            // too, should the title refill this one); without a buffer, the
+            // overlap tail, then nothing.
+            if let Some(decoder) = &mut voice.decoder
+                && !save_carry(context, decoder)
+            {
                 let mut tail = Vec::new();
                 decoder.flush(&mut tail);
                 voice.pcm.extend(tail);
@@ -693,11 +793,7 @@ fn decode(context: Context, voice: &mut Voice) -> bool {
         context.set_field(0, 20 + current, 1, 0);
         return true;
     };
-    const RATES: [u32; 4] = [24_000, 32_000, 44_100, 48_000];
-    let rate = RATES[context.field(1, 27, 2) as usize];
-    let decoder = voice
-        .decoder
-        .get_or_insert_with(|| load_overlap(context, channels, rate).unwrap_or_else(|| xma::Decoder::new(channels, rate)));
+    let decoder = voice.decoder.get_or_insert_with(|| xma::Decoder::new(channels, rate(context)));
     let mut pcm = Vec::with_capacity(xma::FRAME_SAMPLES * channels);
     voice.trace.frames += 1;
     if let Err(e) = decoder.decode(&frame.data, frame.bits, &mut pcm) {
@@ -711,8 +807,6 @@ fn decode(context: Context, voice: &mut Voice) -> bool {
                 "XMA frame did not decode"
             );
         }
-    } else {
-        save_overlap(context, channels, rate, decoder);
     }
     let mut next = frame.next.unwrap_or(0);
     let loops = context.field(0, 12, 8);
@@ -770,81 +864,104 @@ fn dump_input(index: u32, context: Context) {
     let _ = std::fs::write(dir.join(format!("{n:02}-{index}.xma")), input.unwrap_or_default());
 }
 
-/// Elevates real-time audio decoder and mixer threads to MMCSS `"Pro Audio"`
-/// and `THREAD_PRIORITY_TIME_CRITICAL` so a 1.33 ms stereo XMA block or Opus/DSP
-/// WASAPI quantum is never preempted by GPU submit or refresh worker pools.
-#[cfg(windows)]
-pub(super) fn boost_audio_thread() {
-    use std::cell::Cell;
-    use windows_sys::Win32::System::Threading::{
-        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL,
-    };
-    #[link(name = "avrt")]
-    unsafe extern "system" {
-        fn AvSetMmThreadCharacteristicsW(task_name: *const u16, task_index: *mut u32) -> *mut c_void;
-    }
-    thread_local! {
-        static BOOSTED: Cell<bool> = const { Cell::new(false) };
-    }
-    BOOSTED.with(|done| {
-        if !done.get() {
-            done.set(true);
-            const PRO_AUDIO: [u16; 10] = [
-                b'P' as u16,
-                b'r' as u16,
-                b'o' as u16,
-                b' ' as u16,
-                b'A' as u16,
-                b'u' as u16,
-                b'd' as u16,
-                b'i' as u16,
-                b'o' as u16,
-                0,
-            ];
-            let mut task_index = 0u32;
-            // SAFETY: registers the calling audio thread with MMCSS "Pro Audio" and sets time-critical priority.
-            unsafe {
-                let _ = AvSetMmThreadCharacteristicsW(PRO_AUDIO.as_ptr(), &mut task_index);
-                SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
-            }
-        }
-    });
+/// The ms of `VICTORY_VOICE_LOG=<ms>`, shared with the Opus decoder's log.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn voice_log_ms() -> Option<u128> {
+    static MS: OnceLock<Option<u128>> = OnceLock::new();
+    *MS.get_or_init(|| {
+        std::env::var("VICTORY_VOICE_LOG")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .filter(|&ms| ms > 0)
+    })
 }
 
-#[cfg(not(windows))]
-pub(super) fn boost_audio_thread() {}
+/// `VICTORY_VOICE_LOG=<ms>`: every `ms`, a line per enabled voice with the
+/// samples per channel decoded into its ring and taken from it by the title
+/// since it was enabled. A voice heard while these stand still would hold a
+/// lip sync clip that follows its play position.
+#[cfg(feature = "diagnostics")]
+fn voice_log(xma: &Xma) {
+    static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+    let Some(ms) = voice_log_ms() else {
+        return;
+    };
+    let mut last = lock(&LAST);
+    if last.is_some_and(|t| t.elapsed().as_millis() < ms) {
+        return;
+    }
+    *last = Some(Instant::now());
+    drop(last);
+    for (index, slot) in xma.voices.iter().enumerate() {
+        let Some(context) = xma.context(index as u32) else {
+            continue;
+        };
+        let voice = lock(slot);
+        let Some(voice) = voice.as_ref() else {
+            continue;
+        };
+        let taken = voice.trace.taken * SAMPLES_PER_BLOCK / context.channels();
+        tracing::info!(
+            index,
+            ms = voice.trace.since.elapsed().as_millis(),
+            produced = voice.trace.produced,
+            taken,
+            read_bit = context.field(2, 0, 26),
+            ended = voice.ended,
+            "XMA voice position"
+        );
+    }
+}
+
+/// The decoder thread's priority from `VICTORY_XMA_PRIORITY`: a thread
+/// priority level, clamped to -2..=2; not given or not a number is 1 (above
+/// normal).
+fn decoder_priority(value: Option<&str>) -> i32 {
+    value.and_then(|v| v.trim().parse::<i32>().ok()).map_or(1, |p| p.clamp(-2, 2))
+}
 
 /// Starts the decoding thread on the first enabled voice, and has it fill
-/// rings now: a voice just enabled or read from. Uses a Windows high-resolution
-/// waitable timer (0.5 ms) instead of `park_timeout`, which otherwise rounds up
-/// to the 15.625 ms system clock tick and underruns 1.33 ms stereo XMA blocks.
+/// rings now: a voice just enabled or read from. The thread runs at
+/// `VICTORY_XMA_PRIORITY=<-2..2>` (not given: above normal). The GPU's
+/// helper and submission threads run above normal too
+/// (`VICTORY_HELPER_PRIORITY`), and on a CPU of few cores their many
+/// threads starved the decoder: a voice's output ring ran dry under a
+/// submission's load and the audio lagged and stuttered. At the helpers'
+/// level it takes its turn again; a user of many cores who rather keeps the
+/// decoder out of the way of everything sets 0.
 #[cfg(windows)]
 fn wake_decoder() {
-    use windows_sys::Win32::System::Threading::{
-        CreateEventW, SetEvent, SetWaitableTimer, WaitForMultipleObjects,
-    };
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn CreateWaitableTimerExW(
-            attrs: *const c_void,
-            name: *const u16,
-            flags: u32,
-            access: u32,
-        ) -> *mut c_void;
-    }
-    const CREATE_WAITABLE_TIMER_HIGH_RESOLUTION: u32 = 0x0000_0002;
-    const TIMER_ALL_ACCESS: u32 = 0x001F_0003;
-
     static WAKE_EVENT: OnceLock<usize> = OnceLock::new();
     let event = *WAKE_EVENT.get_or_init(|| {
-        // SAFETY: unnamed auto-reset event for waking the XMA decoder thread.
+        use windows_sys::Win32::System::Threading::{
+            CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateEventW, CreateWaitableTimerExW,
+            GetCurrentThread, SetThreadPriority, SetWaitableTimer, TIMER_ALL_ACCESS,
+            WaitForMultipleObjects,
+        };
+        let priority = decoder_priority(std::env::var("VICTORY_XMA_PRIORITY").ok().as_deref());
+        tracing::info!(priority, "XMA decoder: high-resolution thread (VICTORY_XMA_PRIORITY)");
+        // SAFETY: anonymous auto-reset event alive for the lifetime of the process.
         let ev = unsafe { CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()) };
         let ev_addr = ev as usize;
         let _ = std::thread::Builder::new()
             .name("victory XMA decoder".into())
             .spawn(move || {
-                boost_audio_thread();
-                // SAFETY: creates a private high-resolution waitable timer (Windows 10 1803+).
+                if priority != 0 {
+                    // SAFETY: register MMCSS "Pro Audio" when available and set thread priority.
+                    unsafe {
+                        #[link(name = "avrt")]
+                        unsafe extern "system" {
+                            fn AvSetMmThreadCharacteristicsW(task_name: *const u16, task_index: *mut u32) -> *mut c_void;
+                        }
+                        if priority > 0 {
+                            let pro_audio: [u16; 10] = [b'P' as u16, b'r' as u16, b'o' as u16, b' ' as u16, b'A' as u16, b'u' as u16, b'd' as u16, b'i' as u16, b'o' as u16, 0];
+                            let mut task_idx = 0u32;
+                            let _ = AvSetMmThreadCharacteristicsW(pro_audio.as_ptr(), &mut task_idx);
+                        }
+                        SetThreadPriority(GetCurrentThread(), priority.max(2));
+                    }
+                }
+                // SAFETY: anonymous high-resolution waitable timer so XMA rings never wait for a 15.6 ms OS tick.
                 let timer = unsafe {
                     CreateWaitableTimerExW(
                         std::ptr::null(),
@@ -855,6 +972,8 @@ fn wake_decoder() {
                 };
                 let handles = [ev_addr as *mut c_void, timer];
                 loop {
+                    #[cfg(feature = "diagnostics")]
+                    voice_log(&xma());
                     xma().pump();
                     if !timer.is_null() && ev_addr != 0 {
                         // -5_000 in 100 ns intervals = 0.5 ms relative timeout.
@@ -874,7 +993,7 @@ fn wake_decoder() {
     if event != 0 {
         // SAFETY: valid auto-reset event handle stored in `WAKE_EVENT`.
         unsafe {
-            let _ = SetEvent(event as *mut c_void);
+            let _ = windows_sys::Win32::System::Threading::SetEvent(event as *mut c_void);
         }
     }
 }
@@ -884,10 +1003,14 @@ fn wake_decoder() {
     static DECODER: OnceLock<std::thread::Thread> = OnceLock::new();
     DECODER
         .get_or_init(|| {
+            let priority = decoder_priority(std::env::var("VICTORY_XMA_PRIORITY").ok().as_deref());
+            tracing::info!(priority, "XMA decoder: thread (VICTORY_XMA_PRIORITY)");
             std::thread::Builder::new()
                 .name("victory XMA decoder".into())
-                .spawn(|| {
+                .spawn(move || {
                     loop {
+                        #[cfg(feature = "diagnostics")]
+                        voice_log(&xma());
                         xma().pump();
                         std::thread::park_timeout(std::time::Duration::from_millis(1));
                     }
@@ -991,6 +1114,15 @@ pub struct Acp {
     state: Mutex<State>,
 }
 
+/// Past the methods we know: a newer title's.
+extern "system" fn beyond<const SLOT: usize>(_: *mut Acp) -> HRESULT {
+    tracing::warn!(
+        slot = format_args!("{SLOT:#x}"),
+        "audio coprocessor method not implemented"
+    );
+    E_NOTIMPL
+}
+
 #[repr(C)]
 struct AcpMethods {
     connect: extern "system" fn(*mut Acp, u32, u32) -> HRESULT,
@@ -999,6 +1131,9 @@ struct AcpMethods {
     pop_message: extern "system" fn(*mut Acp, *mut Message) -> bool,
     message_count: extern "system" fn(*mut Acp) -> u32,
     release: extern "system" fn(*mut Acp),
+    /// So that a method a newer title adds logs instead of jumping into
+    /// whatever follows the table.
+    spare: [extern "system" fn(*mut Acp) -> HRESULT; 8],
 }
 
 static ACP_METHODS: AcpMethods = AcpMethods {
@@ -1008,6 +1143,16 @@ static ACP_METHODS: AcpMethods = AcpMethods {
     pop_message,
     message_count,
     release,
+    spare: [
+        beyond::<0x30>,
+        beyond::<0x38>,
+        beyond::<0x40>,
+        beyond::<0x48>,
+        beyond::<0x50>,
+        beyond::<0x58>,
+        beyond::<0x60>,
+        beyond::<0x68>,
+    ],
 };
 
 fn state(this: *mut Acp) -> MutexGuard<'static, State> {
@@ -1047,7 +1192,6 @@ extern "system" fn submit(
     data: *const c_void,
     notification: u32,
 ) -> HRESULT {
-    boost_audio_thread();
     static SEEN: Mutex<u64> = Mutex::new(0);
     if command < 64 && *lock(&SEEN) & 1 << command == 0 {
         *lock(&SEEN) |= 1 << command;
@@ -1145,6 +1289,7 @@ pub(crate) fn module() -> HleModule {
             hle_export!(ApuAlloc),
             hle_export!(ApuCreateHeap),
             hle_export!(ApuFree),
+            hle_export!(ApuHeapGetState),
             hle_export!(ApuIsVirtualAddressValid),
             hle_export!(ApuMapApuAddress),
             hle_export!(ApuMapVirtualAddress),
@@ -1155,6 +1300,42 @@ pub(crate) fn module() -> HleModule {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The decoder's priority: above normal unless given, clamped to the
+    /// range of a normal thread's levels.
+    #[test]
+    fn decoder_priority_parses_and_clamps() {
+        assert_eq!(decoder_priority(None), 1);
+        assert_eq!(decoder_priority(Some("")), 1);
+        assert_eq!(decoder_priority(Some("high")), 1);
+        assert_eq!(decoder_priority(Some("0")), 0);
+        assert_eq!(decoder_priority(Some(" -1 ")), -1);
+        assert_eq!(decoder_priority(Some("2")), 2);
+        assert_eq!(decoder_priority(Some("15")), 2);
+        assert_eq!(decoder_priority(Some("-15")), -2);
+    }
+
+    #[test]
+    fn the_coprocessor_table_has_room_after_its_last_method() {
+        let bytes = size_of::<AcpMethods>();
+        assert!(bytes >= (6 + 8) * 8, "{bytes} bytes of table");
+        let table = std::ptr::from_ref(&ACP_METHODS).cast::<*const ()>();
+        let mut seen = Vec::new();
+        for index in 6..6 + 8 {
+            // SAFETY: a `repr(C)` table of function pointers, of at least this many.
+            let entry = unsafe { table.add(index).read() };
+            assert!(!entry.is_null(), "entry {index}");
+            assert!(!seen.contains(&entry), "entry {index} repeats");
+            seen.push(entry);
+            type Spare = extern "system" fn(*mut Acp) -> HRESULT;
+            // SAFETY: a spare entry, which takes the object and returns a result.
+            let spare: Spare = unsafe { std::mem::transmute(entry) };
+            assert_eq!(
+                spare(std::ptr::null_mut()),
+                crate::modules::xasync::E_NOTIMPL
+            );
+        }
+    }
 
     #[test]
     fn heap_maps_every_byte_of_a_block() {
@@ -1209,6 +1390,21 @@ mod tests {
         );
         ApuFree(b);
         ApuFree(c);
+    }
+
+    /// The state of each heap counts what was allocated from it. (Other
+    /// tests share the heap, so the counts are lower bounds.)
+    #[test]
+    fn heap_state_counts_each_heap() {
+        let mut ptr = std::ptr::null_mut();
+        assert_eq!(ApuAlloc(&mut ptr, std::ptr::null_mut(), 100, 64, 2), S_OK);
+        let mut state = ApuHeapState::default();
+        assert_eq!(ApuHeapGetState(&mut state, 2), S_OK);
+        assert!(state.allocations >= 1 && state.bytes_allocated >= 100, "{state:?}");
+        assert_eq!(ApuHeapGetState(&mut state, 3), E_INVALIDARG);
+        assert_eq!(ApuHeapGetState(std::ptr::null_mut(), 1), E_INVALIDARG);
+        assert_eq!(size_of::<ApuHeapState>(), 20);
+        ApuFree(ptr);
     }
 
     /// Two packets of three silent mono frames each: a fixed one-subframe
@@ -1481,6 +1677,71 @@ mod tests {
         assert_eq!(AcpHalReleaseShapeContexts(), S_OK);
     }
 
+    /// A context with an overlap buffer keeps its carry there when its
+    /// input runs out, instead of flushing it; the next context of the voice
+    /// goes on from it, once.
+    #[test]
+    fn consecutive_contexts_go_on_through_the_overlap_buffer() {
+        let _serial = lock(&CONTEXT_TESTS);
+        let (mut input, mut input_apu) = (std::ptr::null_mut(), 0);
+        assert_eq!(ApuAlloc(&mut input, &mut input_apu, 0x1000, 0x800, 1), S_OK);
+        let stream = silent_stream();
+        // SAFETY: two packets were allocated.
+        unsafe { std::ptr::copy_nonoverlapping(stream.as_ptr(), input.cast(), stream.len()) };
+        let (mut overlap, mut overlap_apu) = (std::ptr::null_mut(), 0);
+        assert_eq!(ApuAlloc(&mut overlap, &mut overlap_apu, 0x800, 0x100, 1), S_OK);
+
+        let mut words = [0u32; 16];
+        let context = Context(words.as_mut_ptr());
+        // Two packets, input 0 valid, 48 kHz mono, an overlap buffer.
+        context.set(0, 2 | 1 << 20 | 4 << 22);
+        context.set(1, 1 << 31 | 3 << 27);
+        context.set(2, 32);
+        context.set(5, input_apu);
+        context.set(8, overlap_apu);
+        let mut voice = Voice {
+            decoder: None,
+            pcm: VecDeque::new(),
+            skip: 0,
+            ended: false,
+            trace: Trace {
+                since: Instant::now(),
+                produced: 0,
+                taken: 0,
+                takes: 0,
+                partial_takes: 0,
+                frames: 0,
+                bad_frames: 0,
+                peak: 0,
+                ended_ms: None,
+            },
+        };
+        for _ in 0..32 {
+            if !decode(context, &mut voice) || voice.ended {
+                break;
+            }
+        }
+        assert!(voice.ended);
+        // Six frames, and no tail: it went to the buffer.
+        assert_eq!(voice.pcm.len(), 6 * xma::FRAME_SAMPLES);
+        // SAFETY: the buffer just allocated.
+        let kept = unsafe { std::slice::from_raw_parts(overlap.cast::<u8>(), carry_bytes(1)) };
+        assert_eq!((&kept[..4], kept[4]), (&CARRY_TAG[..], 1));
+
+        // The next context, given the same buffer, goes on from it; once.
+        let mut next = [0u32; 16];
+        let following = Context(next.as_mut_ptr());
+        following.set(1, 3 << 27);
+        following.set(8, overlap_apu);
+        assert!(resume_carry(following, 1, rate(following)).is_some());
+        assert!(resume_carry(following, 1, rate(following)).is_none(), "gone on from once");
+        // A context of other channels does not take it.
+        save_carry(context, voice.decoder.as_ref().unwrap());
+        assert!(resume_carry(following, 2, 48_000).is_none());
+        ApuFree(input);
+        ApuFree(overlap);
+    }
+
     /// A loop over the first two frames, which ends after the second
     /// frame's second subframe and starts two subframes into the first.
     /// Each end of the loop is cut in its own frame.
@@ -1510,7 +1771,6 @@ mod tests {
         context.set(5, input_apu);
         let mut voice = Voice {
             decoder: None,
-            pre_flush: None,
             pcm: VecDeque::new(),
             skip: 0,
             ended: false,
@@ -1630,5 +1890,17 @@ mod tests {
         assert_eq!((m.message_count)(acp), 1, "disconnected");
         (m.release)(acp);
         assert_eq!(AcpHalReleaseShapeContexts(), S_OK);
+    }
+}
+
+/// Sizes and offsets as the console lays them out.
+#[cfg(test)]
+mod abi {
+    use super::*;
+
+    #[test]
+    fn layouts_match_the_console() {
+        assert_layout!(ShapeContexts, 96, { counts: 0, arrays: 24, apu: 72 });
+        assert_layout!(Message, 28, { kind: 0, dropped: 4, usec: 8, data: 12 });
     }
 }

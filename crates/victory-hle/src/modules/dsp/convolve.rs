@@ -100,9 +100,7 @@ unsafe fn mac_bins_avx2(
     hr: &[f32; B],
     hi: &[f32; B],
 ) {
-    use std::arch::x86_64::{
-        _mm256_fmadd_ps, _mm256_fnmadd_ps, _mm256_loadu_ps, _mm256_storeu_ps,
-    };
+    use std::arch::x86_64::{_mm256_fmadd_ps, _mm256_fnmadd_ps, _mm256_loadu_ps, _mm256_storeu_ps};
     let mut bin = 0;
     while bin < B {
         // SAFETY: `B == 1024` is a multiple of 8 and all slices have exact length `B`.
@@ -135,8 +133,7 @@ fn mac_bins(
     {
         static HAS_AVX2_FMA: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if *HAS_AVX2_FMA.get_or_init(|| {
-            std::arch::is_x86_feature_detected!("avx2")
-                && std::arch::is_x86_feature_detected!("fma")
+            std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
         }) {
             // SAFETY: runtime feature check confirmed AVX2 and FMA support.
             unsafe { mac_bins_avx2(yr, yi, xr, xi, hr, hi) };
@@ -152,7 +149,7 @@ fn mac_bins(
 impl Convolver {
     /// `None` when the response is not in the layout described above.
     pub(super) fn new(ir: &[f32]) -> Option<Self> {
-        if ir.is_empty() || ir.len() % N != 0 {
+        if ir.is_empty() || !ir.len().is_multiple_of(N) {
             return None;
         }
         let mut blocks = ir.len() / N;

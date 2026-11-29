@@ -8,7 +8,8 @@
 //! command list instead, from the same textures into the same output. With
 //! frame generation alone the title's own upscaling runs and its depth and
 //! motion vectors are noted for the present. Without either switch, or
-//! without Streamline, the imports are bound as before.
+//! without Streamline, the imports are bound as before. The API looked up
+//! with `GetProcAddress` is served the same way ([`wrap`]).
 //!
 //! The title's upscaler context stays the title's own (its FidelityFX makes
 //! it), so the title's upscaling runs again on any frame DLSS does not take.
@@ -40,6 +41,19 @@ const PARAMETER: u32 = 6;
 // Description types.
 const CREATE_UPSCALE: u64 = 0x1_0000;
 const DISPATCH_UPSCALE: u64 = 0x1_0001;
+const QUERY_JITTER_PHASE_COUNT: u64 = 0x1_0004;
+
+
+/// Preflights the signed PC upscaler on the render device before using its path.
+pub fn init_pc(dir: &std::path::Path) -> bool {
+    match pc::init(dir) {
+        Ok(()) => true,
+        Err(error) => {
+            tracing::warn!(%error, "PC FidelityFX is unavailable; retaining the title renderer");
+            false
+        }
+    }
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -96,6 +110,20 @@ struct DispatchUpscale {
     flags: u32,
 }
 
+/// The jitter phase count query: render width, display width, and where
+/// the answer goes. The title (game+0x28ef2e7) passes its upscaler's
+/// render and output widths and keeps the answer as the length of its
+/// jitter ring, which it later takes the frame's index modulo.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+struct QueryJitterPhaseCount {
+    header: Header,
+    render_width: u32,
+    display_width: u32,
+    phase_count: *mut i32,
+}
+
+const _: () = assert!(size_of::<QueryJitterPhaseCount>() == 0x20);
 const _: () = assert!(size_of::<CreateUpscale>() == 0x30);
 const _: () = assert!(size_of::<Resource>() == 0x30);
 const _: () = assert!(size_of::<DispatchUpscale>() == 0x1b0);
@@ -130,6 +158,8 @@ macro_rules! once {
     }};
 }
 
+mod pc;
+
 /// Binds the title's imports of [`LOADER_DLL`] to the functions here when
 /// DLSS or frame generation is on, keeping what `inner` binds them to (the
 /// title's own DLL) for them to call; otherwise binds as `inner` does.
@@ -140,7 +170,7 @@ pub struct Interpose<'a> {
 impl ImportResolver for Interpose<'_> {
     fn resolve(&self, dll: &str, symbol: &ImportSymbol) -> Resolution {
         let found = self.inner.resolve(dll, symbol);
-        if !dll.eq_ignore_ascii_case(LOADER_DLL) || !streamline::serving() {
+        if !dll.eq_ignore_ascii_case(LOADER_DLL) || !(streamline::serving() || pc::active()) {
             return found;
         }
         match (&found, symbol) {
@@ -151,6 +181,17 @@ impl ImportResolver for Interpose<'_> {
             _ => found,
         }
     }
+}
+
+/// What a lookup of `dll!name` that found `address` gives the title: ours
+/// when [`Interpose`] would bind an import of it to ours. For
+/// `GetProcAddress` (`modules::kernel`), so that a title that looks the
+/// API up rather than importing it is served the same.
+pub fn wrap(dll: &str, name: &str, address: usize) -> usize {
+    if address == 0 || !dll.eq_ignore_ascii_case(LOADER_DLL) || !streamline::serving() {
+        return address;
+    }
+    interpose(name, address).unwrap_or(address)
 }
 
 /// Keeps `original` as the title's `name` and gives ours, if we have one.
@@ -194,17 +235,37 @@ fn shipping_sizes(render: [u32; 2], output: [u32; 2]) -> Option<([u32; 2], [u32;
     ((render, output) != (SHIPPING_MAX_RENDER, SHIPPING_MAX_OUTPUT)).then_some((SHIPPING_MAX_RENDER, SHIPPING_MAX_OUTPUT))
 }
 
+/// The description of type `kind` in the chain from `desc` (the API lets
+/// the main one be anywhere in it; titles put it first), at most 16 deep.
+fn find(desc: *mut Header, kind: u64) -> Option<*mut Header> {
+    let mut at = desc;
+    for _ in 0..16 {
+        if at.is_null() {
+            return None;
+        }
+        // SAFETY: the title passes a chain of descriptions, each starting
+        // with its type and the next one's address.
+        let header = unsafe { at.read() };
+        if header.kind == kind {
+            return Some(at);
+        }
+        at = header.next;
+    }
+    None
+}
+
 extern "C" fn ffxCreateContext(context: *mut *mut c_void, desc: *mut Header, memory: *const c_void) -> u32 {
     let Some(create) = original(0) else { return PARAMETER };
     // SAFETY: the title's own function, with its arguments.
     let call = |desc: *mut Header| unsafe { std::mem::transmute::<*const (), Create>(create)(context, desc, memory) };
-    // SAFETY: the title passes a chain of descriptions.
-    let upscaler = !desc.is_null() && unsafe { (*desc).kind } == CREATE_UPSCALE;
-    if !upscaler {
+    let Some(upscale) = find(desc, CREATE_UPSCALE) else {
         return call(desc);
-    }
+    };
     // SAFETY: an upscaler description, by its type.
-    let asked = unsafe { desc.cast::<CreateUpscale>().read() };
+    let asked = unsafe { upscale.cast::<CreateUpscale>().read() };
+    if pc::active() && !streamline::upscaling() {
+        return pc::create(context, asked, memory);
+    }
     // With DLSS taking the upscalings, the title's own context only has to
     // exist (for its queries and our bookkeeping): it is made at a size its
     // shipping tables accept, and DLSS gets the sizes the title asked for.
@@ -214,11 +275,12 @@ extern "C" fn ffxCreateContext(context: *mut *mut c_void, desc: *mut Header, mem
         let mut fitted = asked;
         fitted.max_render = render;
         fitted.max_output = output;
-        // SAFETY: the title's description, rewritten for the call and put back.
-        unsafe { desc.cast::<CreateUpscale>().write(fitted) };
+        // SAFETY: the title's description, rewritten for the call and put
+        // back; the chain is passed as the title gave it.
+        unsafe { upscale.cast::<CreateUpscale>().write(fitted) };
         let code = call(desc);
         // SAFETY: as above.
-        unsafe { desc.cast::<CreateUpscale>().write(asked) };
+        unsafe { upscale.cast::<CreateUpscale>().write(asked) };
         tracing::info!(
             asked_render = ?asked.max_render,
             asked_output = ?asked.max_output,
@@ -259,6 +321,9 @@ extern "C" fn ffxCreateContext(context: *mut *mut c_void, desc: *mut Header, mem
 }
 
 extern "C" fn ffxDestroyContext(context: *mut *mut c_void, memory: *const c_void) -> u32 {
+    if let Some(code) = pc::destroy(context) {
+        return code;
+    }
     let Some(destroy) = original(1) else { return PARAMETER };
     if !context.is_null() {
         // SAFETY: the title passes its context.
@@ -272,12 +337,18 @@ extern "C" fn ffxDestroyContext(context: *mut *mut c_void, memory: *const c_void
 }
 
 extern "C" fn ffxConfigure(context: *mut *mut c_void, desc: *mut Header) -> u32 {
+    if let Some(code) = pc::call(context, desc, false) {
+        return code;
+    }
     let Some(configure) = original(2) else { return PARAMETER };
     // SAFETY: the title's own function, with its arguments.
     unsafe { std::mem::transmute::<*const (), Call>(configure)(context, desc) }
 }
 
 extern "C" fn ffxQuery(context: *mut *mut c_void, desc: *mut Header) -> u32 {
+    if let Some(code) = pc::call(context, desc, true) {
+        return code;
+    }
     let Some(query) = original(3) else { return PARAMETER };
     if !desc.is_null() {
         // SAFETY: the title passes a description.
@@ -290,27 +361,79 @@ extern "C" fn ffxQuery(context: *mut *mut c_void, desc: *mut Header) -> u32 {
         }
     }
     // SAFETY: the title's own function, with its arguments.
-    unsafe { std::mem::transmute::<*const (), Call>(query)(context, desc) }
+    let code = unsafe { std::mem::transmute::<*const (), Call>(query)(context, desc) };
+    // SAFETY: the kind was read above from the same non-null description.
+    if !desc.is_null() && unsafe { (*desc).kind } == QUERY_JITTER_PHASE_COUNT {
+        // SAFETY: a phase count query, by its type.
+        return answer_phase_count(unsafe { desc.cast::<QueryJitterPhaseCount>().read_unaligned() }, code);
+    }
+    code
+}
+
+/// FidelityFX's jitter phase count for an upscaling from `render_width` to
+/// `display_width`: 8 times the square of the scale (the SDK's
+/// `ffxFsr3GetJitterPhaseCount`), at least 1.
+fn phase_count(render_width: u32, display_width: u32) -> i32 {
+    if render_width == 0 {
+        return 8;
+    }
+    let scale = f64::from(display_width) / f64::from(render_width);
+    ((8.0 * scale * scale) as i32).max(1)
+}
+
+/// Makes sure the title's phase count query leaves a count of 1 or more.
+/// The shipping FSR4 refuses sizes it has no tables for, and a context it
+/// failed to make: then it writes nothing, the title's ring stays 0 long,
+/// and the title divides by zero in its next frame (a player's crash,
+/// 2026-11-27, integer division at game+0x28f03e8). Its own answer is kept
+/// whenever it gave one.
+fn answer_phase_count(q: QueryJitterPhaseCount, code: u32) -> u32 {
+    if q.phase_count.is_null() {
+        return code;
+    }
+    // SAFETY: the title's answer slot, which it passed for this call.
+    let given = unsafe { q.phase_count.read_unaligned() };
+    if code == OK && given > 0 {
+        return code;
+    }
+    let ours = phase_count(q.render_width, q.display_width);
+    // SAFETY: as above.
+    unsafe { q.phase_count.write_unaligned(ours) };
+    static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !SAID.swap(true, Relaxed) {
+        tracing::warn!(
+            code,
+            given,
+            ours,
+            render_width = q.render_width,
+            display_width = q.display_width,
+            "FidelityFX: the title's upscaler gave no jitter phase count; answered with FidelityFX's own formula"
+        );
+    }
+    OK
 }
 
 extern "C" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u32 {
+    if let Some(code) = pc::dispatch(context, desc) {
+        return code;
+    }
     let Some(dispatch) = original(4) else { return PARAMETER };
     // SAFETY: the title's own function, with its arguments.
     let own = || unsafe { std::mem::transmute::<*const (), Call>(dispatch)(context, desc) };
     if context.is_null() || desc.is_null() {
         return own();
     }
-    // SAFETY: the title passes a description and its context.
-    let (kind, handle) = unsafe { ((*desc).kind, *context as usize) };
-    if kind != DISPATCH_UPSCALE {
+    // SAFETY: the title passes its context.
+    let handle = unsafe { *context as usize };
+    let Some(asked) = find(desc, DISPATCH_UPSCALE) else {
         return own();
-    }
+    };
     let Some(created) = contexts(|c| c.get(&handle).copied()) else {
         once!(warn, "FidelityFX: an upscale dispatch on a context we did not see made; the title's own runs");
         return own();
     };
     // SAFETY: an upscaling, by its type.
-    let d = unsafe { desc.cast::<DispatchUpscale>().read() };
+    let d = unsafe { asked.cast::<DispatchUpscale>().read() };
     first_dispatch(&d, &created);
     let up = upscale(&d, &created, handle);
     match streamline::upscale(&up) {
@@ -318,10 +441,16 @@ extern "C" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u32 {
         Taken::Noted => own(),
         Taken::No(why) if created.clamped => {
             // The title's FidelityFX on a context made for 1080p at the
-            // output size asked would read past its tables: no upscaling
-            // this frame (the output keeps the last one) rather than that.
+            // output size asked would read past its tables. A plain
+            // upscaling (bilinear, `victory_gpu::upscale_fallback`) keeps
+            // the picture moving; where even that cannot run, none does and
+            // the output keeps the last frame.
             refused(why);
-            once!(warn, "FidelityFX: DLSS did not take an upscaling on a context made smaller than asked; none ran");
+            if victory_gpu::upscale_fallback::upscale(&up) {
+                once!(warn, "FidelityFX: DLSS did not take an upscaling on a context made smaller than asked; a plain (bilinear) one ran");
+            } else {
+                once!(warn, "FidelityFX: DLSS did not take an upscaling on a context made smaller than asked; none ran");
+            }
             OK
         }
         Taken::No(why) => {
@@ -387,6 +516,7 @@ fn upscale(d: &DispatchUpscale, created: &Created, context: usize) -> Upscale {
         },
         pre_exposure: d.pre_exposure,
         frame_ms: d.frame_time_delta,
+        view_space_to_meters: d.view_space_to_meters_factor,
     }
 }
 
@@ -395,6 +525,29 @@ mod tests {
     use super::*;
     use std::mem::offset_of;
     use std::ptr::null_mut;
+
+    #[test]
+    fn a_missing_phase_count_is_answered() {
+        // the SDK's values: 8 at 1x, 18 at 1.5x, 32 at 2x
+        assert_eq!(phase_count(2560, 2560), 8);
+        assert_eq!(phase_count(1706, 2560), 18);
+        assert_eq!(phase_count(1280, 2560), 32);
+        assert_eq!(phase_count(0, 2560), 8);
+        let mut slot = 0i32;
+        let q = QueryJitterPhaseCount {
+            header: Header { kind: QUERY_JITTER_PHASE_COUNT, next: std::ptr::null_mut() },
+            render_width: 1280,
+            display_width: 2560,
+            phase_count: &raw mut slot,
+        };
+        // a refusal leaves nothing: ours goes in, and the call reads as done
+        assert_eq!(answer_phase_count(q, PARAMETER), OK);
+        assert_eq!(slot, 32);
+        // an answer of the title's own stays
+        slot = 5;
+        assert_eq!(answer_phase_count(q, OK), OK);
+        assert_eq!(slot, 5);
+    }
 
     #[test]
     fn descriptions_lay_out_as_the_sdk() {
@@ -487,6 +640,34 @@ mod tests {
                 Resolution::Missing
             }
         }
+    }
+
+    /// A lookup by name is left alone where an import would be: without
+    /// Streamline serving, for other DLLs and for a missing export.
+    #[test]
+    fn lookups_by_name_bind_as_imports_do() {
+        if streamline::serving() {
+            return;
+        }
+        assert_eq!(wrap(LOADER_DLL, "ffxDispatch", 0x1234), 0x1234);
+        assert_eq!(wrap("other.dll", "ffxDispatch", 0x1234), 0x1234);
+        assert_eq!(wrap(LOADER_DLL, "ffxDispatch", 0), 0);
+    }
+
+    /// The upscale description is found wherever it is in the chain.
+    #[test]
+    fn the_upscale_description_is_found_along_the_chain() {
+        let mut upscale = Header { kind: CREATE_UPSCALE, next: null_mut() };
+        let mut backend = Header { kind: 0x7, next: &mut upscale };
+        let head: *mut Header = &mut backend;
+        assert_eq!(find(head, CREATE_UPSCALE), Some(&raw mut upscale));
+        assert_eq!(find(head, 0x7), Some(head));
+        assert_eq!(find(head, DISPATCH_UPSCALE), None);
+        assert_eq!(find(null_mut(), CREATE_UPSCALE), None);
+        // A chain that loops back is given up on.
+        // SAFETY: the chain's second element, `upscale`.
+        unsafe { backend.next.write(Header { kind: 0x8, next: head }) };
+        assert_eq!(find(head, CREATE_UPSCALE), None);
     }
 
     /// Without Streamline the title's imports bind as before; the names we

@@ -206,11 +206,11 @@ pub fn raise(p: &Program, native: &NativeProgram) -> Result<Io, ShaderError> {
             // A pixel shader exports no parameters; `[]` never reaches `Unread`.
             let loaded = ps_vgprs(*input_addr)
                 .into_iter()
-                .map(|(r, i)| (Reg::V(r), i))
+                .map(|(r, i)| (Reg::V(u16::from(r)), i))
                 .collect();
             (loaded, &inputs[..], &[][..])
         }
-        (StageIo::Vs { inputs, outputs }, HwStage::Vs) => {
+        (StageIo::Vs { inputs, outputs, .. }, HwStage::Vs) => {
             let mut loaded = vec![
                 (Reg::V(0), Input::VertexId),
                 (Reg::V(2), Input::PrimitiveId),
@@ -222,7 +222,7 @@ pub fn raise(p: &Program, native: &NativeProgram) -> Result<Io, ShaderError> {
                         row: i.row,
                         channel,
                     };
-                    loaded.push((Reg::V(i.vgpr + channel), input));
+                    loaded.push((Reg::V(u16::from(i.vgpr + channel)), input));
                 }
             }
             (loaded, &[][..], &outputs[..])
@@ -232,7 +232,7 @@ pub fn raise(p: &Program, native: &NativeProgram) -> Result<Io, ShaderError> {
         (StageIo::Cs(cs), HwStage::Cs) => {
             let (ids, info) = cs.system_sgprs();
             let mut loaded: Vec<(Reg, Input)> = (0..cs.thread_id_vgprs())
-                .map(|c| (Reg::V(c), Input::ThreadIdInGroup(c)))
+                .map(|c| (Reg::V(u16::from(c)), Input::ThreadIdInGroup(c)))
                 .collect();
             for (c, s) in ids.into_iter().enumerate() {
                 if let Some(s) = s {
@@ -340,7 +340,7 @@ pub fn raise(p: &Program, native: &NativeProgram) -> Result<Io, ShaderError> {
         },
         ..Io::default()
     };
-    let defs: std::collections::HashMap<Value, Site> = p
+    let defs: crate::structure::Map<Value, Site> = p
         .blocks
         .iter()
         .enumerate()
@@ -352,7 +352,7 @@ pub fn raise(p: &Program, native: &NativeProgram) -> Result<Io, ShaderError> {
                 .flat_map(move |(i, inst)| inst.writes.iter().map(move |w| (w.1, (b, i))))
         })
         .collect();
-    let phis: std::collections::HashMap<Value, (usize, usize)> = p
+    let phis: crate::structure::Map<Value, (usize, usize)> = p
         .blocks
         .iter()
         .enumerate()
@@ -470,12 +470,12 @@ pub fn raise(p: &Program, native: &NativeProgram) -> Result<Io, ShaderError> {
     // half need not be evaluated. A first half also read as data (or used
     // without a second half) must keep P0 + i * P10. Follow phi uses too,
     // without forcing ordinary pairs to read per-vertex attributes.
-    let folded: std::collections::HashSet<_> = io
+    let folded: crate::structure::Set<_> = io
         .interps
         .iter()
         .filter_map(|(s, i)| matches!(i, Interp::Interpolated { .. }).then_some(*s))
         .collect();
-    let mut used: std::collections::HashSet<_> = p
+    let mut used: crate::structure::Set<_> = p
         .blocks
         .iter()
         .enumerate()
@@ -568,8 +568,8 @@ fn push_pair(io: &mut Io, site: Site, pair: Pair, attribute: Attribute) {
 /// Finds the first halves of interpolations.
 struct Halves<'a> {
     p: &'a Program,
-    defs: &'a std::collections::HashMap<Value, Site>,
-    phis: &'a std::collections::HashMap<Value, (usize, usize)>,
+    defs: &'a crate::structure::Map<Value, Site>,
+    phis: &'a crate::structure::Map<Value, (usize, usize)>,
 }
 
 impl Halves<'_> {
@@ -915,5 +915,45 @@ mod tests {
                 (3, Input::Position(1)),
             ]
         );
+    }
+
+    #[test]
+    fn vertex_clip_and_cull_exports_are_position_rows() {
+        // A vertex program's second and third position exports carry the
+        // clip and cull distances; raising names them by row only and the
+        // signature decides which distance each channel is.
+        let code: Vec<u8> = [
+            0xF800_00CFu32,
+            0x0302_0100, // exp pos0, v0, v1, v2, v3
+            0xF800_00DF,
+            0x0302_0100, // exp pos1, v0, v1, v2, v3
+            0xF800_08EF,
+            0x0302_0100, // exp pos2 (cull and clip rows), done
+            S_ENDPGM,
+        ]
+        .iter()
+        .flat_map(|w| w.to_le_bytes())
+        .collect();
+        let p = crate::ir::build(&code, true, 256).unwrap();
+        let native = NativeProgram {
+            stage: HwStage::Vs,
+            wave64: true,
+            vgprs: 256,
+            layout: vec![],
+            used: vec![],
+            io: StageIo::Vs {
+                inputs: vec![],
+                outputs: vec![],
+                fetch: vec![],
+            },
+            code,
+        };
+        let io = raise(&p, &native).unwrap();
+        let targets: Vec<Target> = io.exports.iter().map(|e| e.target).collect();
+        assert_eq!(
+            targets,
+            [Target::Position(0), Target::Position(1), Target::Position(2)]
+        );
+        assert!(io.exports[2].done);
     }
 }
