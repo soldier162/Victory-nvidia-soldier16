@@ -631,6 +631,37 @@ fn fit_into(area: &RECT, width: i32, height: i32) -> (i32, i32) {
     )
 }
 
+/// Ensures the main top-level title window claims foreground focus once on its
+/// owning thread so NVIDIA's background-window Present limiter (~18.9 FPS) does
+/// not throttle gameplay when launched from a console or script.
+fn ensure_initial_foreground(hwnd: HWND) {
+    static FOCUSED_ONCE: AtomicBool = AtomicBool::new(false);
+    // SAFETY: only called from `hook` and `window_proc`, both on `hwnd`'s own thread.
+    unsafe {
+        if hwnd.is_null()
+            || !wm::GetParent(hwnd).is_null()
+            || wm::IsWindowVisible(hwnd) == 0
+            || wm::IsIconic(hwnd) != 0
+        {
+            return;
+        }
+        let mut rc = RECT::default();
+        if wm::GetClientRect(hwnd, &mut rc) == 0
+            || rc.right - rc.left < 640
+            || rc.bottom - rc.top < 360
+        {
+            return;
+        }
+        if !FOCUSED_ONCE.swap(true, Ordering::Relaxed) {
+            let _ = wm::AllowSetForegroundWindow(wm::ASFW_ANY);
+            let _ = wm::BringWindowToTop(hwnd);
+            if wm::GetForegroundWindow() != hwnd {
+                let _ = wm::SetForegroundWindow(hwnd);
+            }
+        }
+    }
+}
+
 /// Puts our procedure in front of the title's.
 fn hook(hwnd: HWND, orig_width: i32, orig_height: i32) {
     if hwnd.is_null() {
@@ -651,6 +682,7 @@ fn hook(hwnd: HWND, orig_width: i32, orig_height: i32) {
             let black = GetStockObject(BLACK_BRUSH);
             wm::SetClassLongPtrW(hwnd, wm::GCLP_HBRBACKGROUND, black as isize);
             fullscreen(hwnd, orig_width, orig_height);
+            ensure_initial_foreground(hwnd);
             english_input();
             capture_mouse(hwnd, true);
         }
@@ -732,11 +764,9 @@ extern "system" fn window_proc(
         }
         let title = std::mem::transmute::<*mut c_void, wm::WNDPROC>(title);
         let res = wm::CallWindowProcW(title, hwnd, message, wparam, lparam);
-        if message == wm::WM_SHOWWINDOW && wparam != 0 {
-            static FOCUSED_ONCE: AtomicBool = AtomicBool::new(false);
-            if !FOCUSED_ONCE.swap(true, Ordering::Relaxed) && wm::GetForegroundWindow() != hwnd {
-                let _ = wm::SetForegroundWindow(hwnd);
-            }
+        if (message == wm::WM_SHOWWINDOW && wparam != 0) || message == wm::WM_WINDOWPOSCHANGED {
+            ensure_initial_foreground(hwnd);
+            capture_mouse(hwnd, true);
         }
         res
     }

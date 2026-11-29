@@ -771,6 +771,42 @@ impl SentRuns {
     }
 }
 
+/// Coalesces sorted, non-overlapping `(from, to)` dirty ranges separated by up
+/// to `MAX_GAP` bytes inside the same already-copied 64 KiB page for a card
+/// copy that has never been written by GPU shaders.
+fn coalesce_readonly_gaps(
+    start: usize,
+    mut ranges: Vec<(usize, usize)>,
+    page_copied: impl Fn(usize) -> bool,
+) -> Vec<(usize, usize)> {
+    const MAX_GAP: usize = 256;
+    if ranges.len() < 2 {
+        return ranges;
+    }
+    let base_page = start / PAGE;
+    let mut write = 0usize;
+    for read in 1..ranges.len() {
+        let (a, b) = ranges[read];
+        let prev_end = ranges[write].1;
+        if a <= prev_end {
+            ranges[write].1 = prev_end.max(b);
+            continue;
+        }
+        if a - prev_end <= MAX_GAP && prev_end > ranges[write].0 {
+            let p_lo = (start + prev_end) / PAGE;
+            let p_hi = (start + a - 1) / PAGE;
+            if p_lo == p_hi && page_copied(p_lo - base_page) {
+                ranges[write].1 = b;
+                continue;
+            }
+        }
+        write += 1;
+        ranges[write] = (a, b);
+    }
+    ranges.truncate(write + 1);
+    ranges
+}
+
 /// The copies in the card's memory whose CPU side changed since they were
 /// last asked: each with the changed offsets, in order and joined where
 /// they touch. The ranges are taken: the caller copies them to the card's
@@ -792,13 +828,25 @@ pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)
         let Some(shadow) = weak.upgrade() else {
             continue;
         };
+        let readonly = !shadow.written.load(Ordering::Acquire)
+            && shadow.pending_count.load(Ordering::Acquire) == 0;
         let ranges = shadow
             .card
             .as_ref()
             .filter(|c| c.touched.swap(false, Ordering::AcqRel))
             .map(|c| {
                 let mut dirty = c.dirty.lock().unwrap_or_else(|e| e.into_inner());
-                let ranges = joined(std::mem::take(&mut *dirty));
+                let mut ranges = joined(std::mem::take(&mut *dirty));
+                if readonly
+                    && ranges.len() >= 2
+                    && c.before.lock().unwrap_or_else(|e| e.into_inner()).is_none()
+                {
+                    ranges = coalesce_readonly_gaps(
+                        shadow.start as usize,
+                        ranges,
+                        |idx| shadow.copied.get(idx).is_some_and(|s| s.load(Ordering::Acquire) != 0),
+                    );
+                }
                 if relay() {
                     let mut sent = c.sent.lock().unwrap_or_else(|e| e.into_inner());
                     sent.forget(fetched);
@@ -1088,6 +1136,40 @@ mod card_tests {
         assert_eq!(joined(vec![(0, 4), (4, 6), (8, 20), (8, 12), (30, 31)]), [(0, 6), (8, 20), (30, 31)]);
         assert_eq!(joined(vec![(5, 9)]), [(5, 9)]);
         assert!(joined(Vec::new()).is_empty());
+    }
+
+    #[test]
+    fn readonly_gaps_coalesce_within_copied_page_only() {
+        use super::coalesce_readonly_gaps;
+        // Page 0 copied, page 1 NOT copied, page 2 copied.
+        let copied = [true, false, true];
+        let ranges = vec![
+            // Inside copied page 0: gaps of 8 and 256 bytes coalesce; gap of 260 stays apart.
+            (16, 32),
+            (40, 64),
+            (320, 400),
+            (660, 700),
+            // Straddling boundary into uncopied page 1 (`PIECE = 65536`): must NOT coalesce across uncopied gap.
+            (PIECE - 32, PIECE - 8),
+            (PIECE + 8, PIECE + 32),
+            // Inside uncopied page 1: must NOT coalesce.
+            (PIECE + 40, PIECE + 64),
+            // Inside copied page 2: coalesces cleanly.
+            (2 * PIECE + 100, 2 * PIECE + 120),
+            (2 * PIECE + 200, 2 * PIECE + 240),
+        ];
+        let got = coalesce_readonly_gaps(0, ranges, |p| copied.get(p).copied().unwrap_or(false));
+        assert_eq!(
+            got,
+            vec![
+                (16, 400),
+                (660, 700),
+                (PIECE - 32, PIECE - 8),
+                (PIECE + 8, PIECE + 32),
+                (PIECE + 40, PIECE + 64),
+                (2 * PIECE + 100, 2 * PIECE + 240),
+            ]
+        );
     }
 }
 

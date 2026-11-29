@@ -645,6 +645,64 @@ fn holder(writers: &[Writer], from: usize, to: usize) -> Result<Arc<Shadow>, &'s
     Ok(shadow)
 }
 
+/// Interval cache over sorted, disjoint `written` spans (`[(lo, hi)]`), turning
+/// sequential ring-buffer `touches` checks in [`does_of`] from `O(log N)` binary
+/// searches into `O(1)` range bounds comparisons.
+struct TouchesCache<'a> {
+    written: &'a [(usize, usize)],
+    span: (usize, usize),
+    hit: bool,
+}
+
+impl<'a> TouchesCache<'a> {
+    fn new(written: &'a [(usize, usize)]) -> Self {
+        Self {
+            written,
+            span: (usize::MAX, 0),
+            hit: false,
+        }
+    }
+
+    #[inline]
+    fn touches(&mut self, from: usize, to: usize) -> bool {
+        if from >= to || self.written.is_empty() {
+            return false;
+        }
+        if self.span.0 <= from && to <= self.span.1 {
+            return self.hit;
+        }
+        let idx = self.written.partition_point(|r| r.1 <= from);
+        if let Some(&(w_lo, w_hi)) = self.written.get(idx) {
+            if w_lo < to {
+                if w_lo <= from && to <= w_hi {
+                    self.span = (w_lo, w_hi);
+                    self.hit = true;
+                }
+                return true;
+            }
+            let gap_lo = if idx > 0 { self.written[idx - 1].1 } else { 0 };
+            self.span = (gap_lo, w_lo);
+            self.hit = false;
+            false
+        } else {
+            let gap_lo = self.written.last().map_or(0, |r| r.1);
+            self.span = (gap_lo, usize::MAX);
+            self.hit = false;
+            false
+        }
+    }
+
+    #[inline]
+    fn read_blocked(&mut self, src: usize, len: usize) -> bool {
+        self.touches(src, src + len) && !fill_is_titles(src, len)
+    }
+
+    #[inline]
+    fn copy_blocked(&mut self, dst: usize, src: usize, len: usize) -> bool {
+        self.read_blocked(src, len) || self.touches(dst, dst + len)
+    }
+}
+
 /// What the steps of `runs` do, and which step each is (its list by address,
 /// its place in it). `written`: what flights may write.
 fn does_of(written: &[(usize, usize)], runs: &[&HostList]) -> (Vec<Does>, Vec<(usize, usize)>) {
@@ -652,28 +710,36 @@ fn does_of(written: &[(usize, usize)], runs: &[&HostList]) -> (Vec<Does>, Vec<(u
     // `Does::Copy`; skip pushing the ~20,000 `Step::Refresh` entries per
     // submission when no `Step::Copy` is present.
     // One list's lock at a time: a submission may name a list twice.
-    let keep_refresh = runs.iter().any(|list| {
+    let mut approx_steps = 0usize;
+    let mut keep_refresh = false;
+    for list in runs {
         let d = list.deferred();
         if d.has_valid_summary() {
-            d.has_copy_step
+            keep_refresh |= d.has_copy_step;
+            approx_steps += d.non_refresh_indices.len();
         } else {
-            d.copies.iter().any(|step| matches!(step, Step::Copy(..)))
+            keep_refresh |= d.copies.iter().any(|step| matches!(step, Step::Copy(..)));
+            approx_steps += d.copies.len();
         }
-    });
-    let mut does = Vec::new();
-    let mut steps = Vec::new();
+    }
+    if keep_refresh {
+        approx_steps = approx_steps.max(runs.len() * 64);
+    }
+    let mut does = Vec::with_capacity(approx_steps);
+    let mut steps = Vec::with_capacity(approx_steps);
+    let mut cache = TouchesCache::new(written);
     let mut push_step = |run_idx: usize, i: usize, step: &Step| {
         let d = match step {
             &Step::Copy(dst, src, len) => Does::Copy {
                 dst,
                 src,
                 len,
-                asked: copy_blocked(written, dst, src, len).is_some(),
+                asked: cache.copy_blocked(dst, src, len),
             },
             Step::Fill(_, src, len, to) => Does::Fill {
                 src: *src,
                 len: *len,
-                asked: read_blocked(written, *src, *len),
+                asked: cache.read_blocked(*src, *len),
                 to: match to {
                     None => DoesFill::None,
                     Some(FillTo::Slot(heap, index)) => DoesFill::Slot(*heap, *index),
@@ -685,13 +751,13 @@ fn does_of(written: &[(usize, usize)], runs: &[&HostList]) -> (Vec<Does>, Vec<(u
                 Does::Read {
                     from: at,
                     to: at + len,
-                    asked: touches(written, at, at + len),
+                    asked: cache.touches(at, at + len),
                 }
             }
             &Step::Plane((at, len), _) => Does::Read {
                 from: at,
                 to: at.saturating_add(len),
-                asked: touches(written, at, at.saturating_add(len)),
+                asked: cache.touches(at, at.saturating_add(len)),
             },
             &Step::Host(_, (from, to)) if from < to => Does::Read { from, to, asked: false },
             Step::Refresh(shadow, at, len) => {
@@ -1200,8 +1266,9 @@ impl Host {
         // The places read (host copy id, address, bytes, level): where in the
         // buffer between their bytes are, plus unique `Vacant` reads in order.
         let mut places: HashMap<(u32, usize, usize, u32), (u64, u32)> =
-            HashMap::with_capacity_and_hasher(chosen.len(), Default::default());
-        let mut unique_reads: Vec<(u32, usize, usize, u64, u32)> = Vec::with_capacity(chosen.len().min(512));
+            HashMap::with_capacity_and_hasher(chosen.len().min(4096), Default::default());
+        let mut last_place: Option<((u32, usize, usize, u32), (u64, u32))> = None;
+        let mut unique_reads: Vec<(u32, usize, usize, u64, u32)> = Vec::with_capacity(chosen.len().min(1024));
         // Some 2,800 fills a frame, of a few hundred places: what holds each
         // is looked for once, as long as no copy is added to the writers.
         let mut held: HashMap<(usize, usize), u32> = HashMap::default();
@@ -1267,22 +1334,30 @@ impl Host {
                 sid
             };
             let place = (from_id, src, len, level);
-            let (at, read_idx) = match places.entry(place) {
-                std::collections::hash_map::Entry::Occupied(o) => *o.get(),
-                std::collections::hash_map::Entry::Vacant(v) => {
-                    if end + len as u64 > BETWEEN {
-                        return Err("too much at once");
+            let (at, read_idx) = if let Some((prev, val)) = last_place
+                && prev == place
+            {
+                val
+            } else {
+                let val = match places.entry(place) {
+                    std::collections::hash_map::Entry::Occupied(o) => *o.get(),
+                    std::collections::hash_map::Entry::Vacant(v) => {
+                        if end + len as u64 > BETWEEN {
+                            return Err("too much at once");
+                        }
+                        if !mapped(src, end_src, &mut room) {
+                            return Err("not all of what it reads is mapped");
+                        }
+                        let at = end;
+                        end = (end + len as u64).next_multiple_of(256);
+                        let read_idx = unique_reads.len() as u32;
+                        v.insert((at, read_idx));
+                        unique_reads.push((from_id, src, len, at, level));
+                        (at, read_idx)
                     }
-                    if !mapped(src, end_src, &mut room) {
-                        return Err("not all of what it reads is mapped");
-                    }
-                    let at = end;
-                    end = (end + len as u64).next_multiple_of(256);
-                    let read_idx = unique_reads.len() as u32;
-                    v.insert((at, read_idx));
-                    unique_reads.push((from_id, src, len, at, level));
-                    (at, read_idx)
-                }
+                };
+                last_place = Some((place, val));
+                val
             };
             let to = match does[i] {
                 Does::Copy { .. } => {
@@ -1420,25 +1495,37 @@ impl Host {
         spent.next("steps on the card: the slots");
         // (11,000+ slots a frame in a street, two descriptors each: across the
         // hot `wide` worker pool, a slot always on the same bucket, in the steps' order.)
-        let parts = if ops.len() < 128 { 1 } else { 16 };
-        let mut buckets: Vec<Vec<(usize, u32, u64, u32)>> =
-            (0..parts).map(|_| Vec::with_capacity(ops.len() / parts + 16)).collect();
-        let mut has_slots = false;
-        for op in &ops {
-            if let To::Slot(heap, index) = &op.to {
-                has_slots = true;
-                buckets[*index as usize / 4 % parts].push((*heap, *index, op.at, op.len as u32));
+        let parts = if ops.len() < 384 { 1 } else { (ops.len() / 256).clamp(2, 8) };
+        if parts == 1 {
+            let mut single: Vec<(usize, u32, u64, u32)> = Vec::with_capacity(ops.len());
+            for op in &ops {
+                if let To::Slot(heap, index) = &op.to {
+                    single.push((*heap, *index, op.at, op.len as u32));
+                }
             }
-        }
-        if has_slots {
-            buckets.retain(|b| !b.is_empty());
-            if buckets.len() == 1 {
-                crate::descriptor::constant_slots_batch(&own.between, gpu, &buckets[0]);
-            } else if !buckets.is_empty() {
-                let between = own.between.clone();
-                crate::shadow::wide_each(buckets.len(), move |part| {
-                    crate::descriptor::constant_slots_batch(&between, gpu, &buckets[part]);
-                });
+            if !single.is_empty() {
+                crate::descriptor::constant_slots_batch(&own.between, gpu, &single);
+            }
+        } else {
+            let mut buckets: Vec<Vec<(usize, u32, u64, u32)>> =
+                (0..parts).map(|_| Vec::with_capacity(ops.len() / parts + 16)).collect();
+            let mut has_slots = false;
+            for op in &ops {
+                if let To::Slot(heap, index) = &op.to {
+                    has_slots = true;
+                    buckets[*index as usize / 4 % parts].push((*heap, *index, op.at, op.len as u32));
+                }
+            }
+            if has_slots {
+                buckets.retain(|b| !b.is_empty());
+                if buckets.len() == 1 {
+                    crate::descriptor::constant_slots_batch(&own.between, gpu, &buckets[0]);
+                } else if !buckets.is_empty() {
+                    let between = own.between.clone();
+                    crate::shadow::wide_each(buckets.len(), move |part| {
+                        crate::descriptor::constant_slots_batch(&between, gpu, &buckets[part]);
+                    });
+                }
             }
         }
         let copies = ops.iter().filter(|op| matches!(op.to, To::Copy(..))).count();
@@ -1448,13 +1535,20 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         noted(&ops, &shadows);
         spent.end();
-        let mut taken_steps: ByCopy<Vec<u32>> = ByCopy::default();
+        let mut by_run: Vec<Vec<u32>> = vec![Vec::new(); runs.len()];
         for &(i, _) in &chosen {
             let (run_idx, step_at) = steps[i];
             if let Ok(step_u32) = u32::try_from(step_at) {
-                let ptr = std::ptr::from_ref::<HostList>(runs[run_idx]) as usize;
-                taken_steps.entry(ptr).or_default().push(step_u32);
+                by_run[run_idx].push(step_u32);
             }
+        }
+        let mut taken_steps: ByCopy<Vec<u32>> = ByCopy::default();
+        for (run_idx, mut run_steps) in by_run.into_iter().enumerate() {
+            if run_steps.is_empty() {
+                continue;
+            }
+            let ptr = std::ptr::from_ref::<HostList>(runs[run_idx]) as usize;
+            taken_steps.entry(ptr).or_default().append(&mut run_steps);
         }
         for list_steps in taken_steps.values_mut() {
             if !list_steps.is_sorted() {
@@ -2028,5 +2122,35 @@ mod tests {
             assert_eq!(at & 255, 0, "CBV offset {at:#x} must stay 256-byte aligned");
         }
         assert_eq!(new_ats, vec![0x200, 0, 0x300, 0x500, 0x100, 0x400]);
+    }
+
+    #[test]
+    fn touches_cache_matches_exact_touches_across_gaps_hits_and_straddles() {
+        let written = [(1000usize, 2000usize), (4000, 8000), (12000, 12500)];
+        let mut cache = TouchesCache::new(&written);
+        let probes = [
+            (0usize, 500usize),
+            (500, 1000),
+            (900, 1001),
+            (1000, 1480),
+            (1480, 1960),
+            (1960, 2040),
+            (2000, 3000),
+            (3000, 4000),
+            (3999, 4001),
+            (4100, 4580),
+            (7900, 8100),
+            (8000, 12000),
+            (12500, 20000),
+            (500, 13000),
+            (500, 500),
+        ];
+        for (a, b) in probes {
+            assert_eq!(
+                cache.touches(a, b),
+                touches(&written, a, b),
+                "probe [{a}, {b})"
+            );
+        }
     }
 }

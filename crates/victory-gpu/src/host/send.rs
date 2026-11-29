@@ -197,10 +197,10 @@ pub(super) struct Own {
 }
 
 /// Runs whose pairs are one piece of work.
-const RUNS_AT_A_TIME: usize = 4096;
+const RUNS_AT_A_TIME: usize = 512;
 
 /// Bytes of copy runs given to one thread at a time.
-const MOVE_SLICE: usize = 256 << 10;
+const MOVE_SLICE: usize = 128 << 10;
 
 #[derive(Clone, Copy)]
 struct MoveSlice {
@@ -343,11 +343,30 @@ unsafe fn stream_pairs_avx2(from: usize, ranges: &[(usize, usize)], mut to: *mut
     }
     let mut staged = [[0u32; 2]; 4];
     let mut n_staged = 0usize;
+    let step_vec = _mm_setr_epi32(0, 4, 8, 12);
     for &(a, b) in ranges {
-        for offset in (a..b).step_by(4) {
+        let mut offset = a;
+        if n_staged == 0 && (to as usize).is_multiple_of(32) {
+            while offset + 16 <= b {
+                // SAFETY: `from + offset` has at least 16 readable bytes; `to` is 32-byte aligned
+                // and has room for 4 `[offset, word]` pairs (32 bytes).
+                unsafe {
+                    let vals = _mm_loadu_si128((from + offset) as *const __m128i);
+                    let offs = _mm_add_epi32(_mm_set1_epi32(offset as i32), step_vec);
+                    let lo = _mm_unpacklo_epi32(offs, vals);
+                    let hi = _mm_unpackhi_epi32(offs, vals);
+                    let packed = _mm256_set_m128i(hi, lo);
+                    _mm256_stream_si256(to.cast(), packed);
+                    to = to.add(4);
+                }
+                offset += 16;
+            }
+        }
+        while offset < b {
             // SAFETY: `from + offset` lies within the copy's CPU mapping.
             let word = unsafe { ((from + offset) as *const u32).read_unaligned() };
             let pair = [offset as u32, word];
+            offset += 4;
             if n_staged == 0 && !(to as usize).is_multiple_of(32) {
                 // SAFETY: `to` is 8-byte aligned and valid for this pair; advances to 32-byte boundary.
                 unsafe {
@@ -531,7 +550,7 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
         }
     };
     let total_jobs = move_count + work.len();
-    if total_jobs <= 1 || (move_bytes < (64 << 10) && total_words < 4096) {
+    if total_jobs <= 1 || (move_bytes < (32 << 10) && total_words < 1024) {
         (0..total_jobs).for_each(&one);
     } else {
         crate::shadow::wide_each_ref(total_jobs, &one);
