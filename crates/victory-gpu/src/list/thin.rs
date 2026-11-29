@@ -29,7 +29,7 @@
 
 use super::*;
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use crate::descriptor::RtvRecord;
@@ -38,7 +38,7 @@ use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT;
 
 /// Words after which a stream is handed to the translating threads.
-const CHUNK: usize = 1024;
+const CHUNK: usize = 4096;
 
 /// Whether list calls are only written down (`VICTORY_THIN=1`; needs the line
 /// of submissions, which it turns on).
@@ -176,6 +176,13 @@ fn held<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Shared completion counter for one `Job::Lists` submission batch: invokes
+/// `wake` only when the last unfinished [`Recording`] of the batch finishes.
+struct Batch {
+    remaining: AtomicUsize,
+    wake: fn(),
+}
+
 /// One recording of a title list: what was written of it and not translated
 /// yet, and the list of ours it goes to.
 pub(crate) struct Recording {
@@ -192,6 +199,8 @@ struct Inner {
     chunks: VecDeque<Vec<u64>>,
     /// Streams translated (commands may name places in them until the end).
     kept: Vec<Vec<u64>>,
+    /// Submission batches waiting for this recording to finish.
+    batches: Vec<Arc<Batch>>,
     /// It is among [`READY`] or being translated.
     scheduled: bool,
     /// The list of ours (0: none yet).
@@ -213,6 +222,20 @@ impl Recording {
 
     pub(crate) fn done(&self) -> bool {
         self.done.load(Acquire)
+    }
+
+    /// Attaches `batch` if this recording is not yet `done` and does not
+    /// already hold `batch`. Returns `true` when `batch` was attached.
+    fn attach_batch(&self, batch: &Arc<Batch>) -> bool {
+        if self.done() {
+            return false;
+        }
+        let mut inner = held(&self.inner);
+        if self.done() || inner.batches.iter().any(|b| Arc::ptr_eq(b, batch)) {
+            return false;
+        }
+        inner.batches.push(batch.clone());
+        true
     }
 
     /// Waits until it is translated.
@@ -243,20 +266,37 @@ impl Recording {
                 (chunk, inner.back as This)
             };
             let began = std::time::Instant::now();
-            let (calls, closed) = translate(back, &chunk, || self.abandoned.load(Acquire));
+            let (calls, closed, fast_recorded, slow_ns) =
+                translate_chunk(back, &chunk, || self.abandoned.load(Acquire));
+            let elapsed = began.elapsed();
             STATS[0].fetch_add(calls, Relaxed);
-            STATS[1].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
+            STATS[1].fetch_add(elapsed.as_micros() as u64, Relaxed);
+            #[cfg(feature = "diagnostics")]
+            if fast_recorded > 0 {
+                crate::copystat::add(crate::copystat::C::RecordCalls, fast_recorded);
+                crate::copystat::add(
+                    crate::copystat::C::RecordNs,
+                    (elapsed.as_nanos() as u64).saturating_sub(slow_ns),
+                );
+            }
+            #[cfg(not(feature = "diagnostics"))]
+            let _ = (fast_recorded, slow_ns);
             let mut inner = held(&self.inner);
             inner.kept.push(chunk);
             if closed {
                 inner.closed = true;
                 let kept = std::mem::take(&mut inner.kept);
+                let batches = std::mem::take(&mut inner.batches);
                 self.done.store(true, Release);
                 self.moved.notify_all();
                 drop(inner);
                 give_back(kept);
                 STATS[2].fetch_add(1, Relaxed);
-                crate::queue::line_moved();
+                for batch in batches {
+                    if batch.remaining.fetch_sub(1, AcqRel) == 1 {
+                        (batch.wake)();
+                    }
+                }
             }
         }
     }
@@ -265,6 +305,7 @@ impl Recording {
 impl Drop for Recording {
     fn drop(&mut self) {
         let inner = self.inner.get_mut().unwrap_or_else(|e| e.into_inner());
+        let batches = std::mem::take(&mut inner.batches);
         give_back(inner.chunks.drain(..).chain(std::mem::take(&mut inner.kept)).collect());
         if inner.back != 0 {
             if !inner.closed {
@@ -273,6 +314,11 @@ impl Drop for Recording {
                 super::close(inner.back as This);
             }
             held(&BACKS).push(inner.back);
+        }
+        for batch in batches {
+            if batch.remaining.fetch_sub(1, AcqRel) == 1 {
+                (batch.wake)();
+            }
         }
     }
 }
@@ -294,7 +340,7 @@ fn back_list(kind: u32) -> This {
         unsafe { (*(back as *mut List)).kind = kind };
         return back as This;
     }
-    let list: This = Box::into_raw(super::boxed(kind, std::ptr::null(), false)).cast_const().cast();
+    let list: This = Box::into_raw(super::boxed(kind, std::ptr::null(), false, true)).cast_const().cast();
     super::close(list);
     list
 }
@@ -325,6 +371,40 @@ fn start() {
         }
     }
     tracing::info!(threads, "list calls are written down and translated by threads of ours (VICTORY_THIN=1)");
+}
+
+/// Registers a batch completion wakeup across `recordings` before pushing a
+/// `Job::Lists` entry: if every recording is already `done`, returns `true`
+/// immediately without calling `wake` (the caller's `LANE.push` notifies
+/// `victory-submit` directly); otherwise attaches a shared counter initialized
+/// to `recordings.len() + 1` so `wake` is called once when the last unfinished
+/// recording completes (including if it finishes during registration), and
+/// returns `false`.
+pub(crate) fn notify_when_done(recordings: &[Arc<Recording>], wake: fn()) -> bool {
+    if recordings.iter().all(|r| r.done()) {
+        return true;
+    }
+    let batch = Arc::new(Batch {
+        remaining: AtomicUsize::new(recordings.len() + 1),
+        wake,
+    });
+    let mut attached = 0usize;
+    let mut unattached = 0usize;
+    for r in recordings {
+        if r.attach_batch(&batch) {
+            attached += 1;
+        } else {
+            unattached += 1;
+        }
+    }
+    if attached == 0 {
+        return true;
+    }
+    let excess = 1 + unattached;
+    if batch.remaining.fetch_sub(excess, AcqRel) == excess {
+        (batch.wake)();
+    }
+    false
 }
 
 /// The recordings of submitted lists, in order (one that was not begun is left
@@ -407,9 +487,10 @@ macro_rules! plain {
             if op >= Plain::END as u64 {
                 return false;
             }
-            // SAFETY: `op < Plain::END as u64` and `Plain` is `#[repr(u64)]` with contiguous discriminants.
-            let plain: Plain = unsafe { std::mem::transmute(op) };
-            match plain {
+            // SAFETY: `Plain` is `#[repr(u64)]` with contiguous discriminants
+            // `0..=Plain::END as u64`, and `op < Plain::END as u64` was checked above.
+            let plain_op: Plain = unsafe { std::mem::transmute(op) };
+            match plain_op {
                 $(Plain::$op => {
                     let mut words = w.iter();
                     $(let $a: $t = Word::unword(words.next().copied().unwrap_or(0));)*
@@ -699,18 +780,378 @@ extern "system" fn copy_texture_region_x(
     copy_texture_region(this, dst, x, y, z, src, source_box);
 }
 
-/// Makes the calls of a stream on `list`: how many, and whether the last one
-/// closed it. Once `left` says so only what must not be lost is done.
-fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool) {
-    // SAFETY: `translate` runs on a single thread with exclusive access to `list`.
+/// Chunk-level borrow of a `thin` back-list's `HostList` and `draw::State`,
+/// avoiding per-command null checks, `List` pointer casts, `ListState` enum
+/// matches, `extern "system"` calls, and global `DRAWS`/`DISPATCHES` atomics.
+enum Mode<'a> {
+    /// Null list or headless list without a `HostList`: state bindings are no-ops.
+    NoHost,
+    /// Exclusive `thin` back-list with a live `HostList`.
+    Fast(&'a crate::host::HostList, &'a mut crate::draw::State),
+    /// Shared list fallback (if passed directly in a test).
+    Fallback,
+}
+
+#[inline]
+unsafe fn borrow_mode<'a>(this: This, state_guard: Option<&super::ThinStateGuard<'_>>) -> Mode<'a> {
+    if this.is_null() {
+        return Mode::NoHost;
+    }
+    // SAFETY: `this` is one of our `List`s, owned exclusively by the caller
+    // while `Mode::Fast` lives; `host` and `state` are disjoint fields,
+    // `state_guard` holds exclusive access to `state` (`MutexGuard` or
+    // `UnsafeCell`), and `Mode` is dropped (`mode = None`) before any non-fast
+    // op accesses `this` again (including `cut`/`reset`/`value_written`).
     unsafe {
-        super::with_unlocked_state(|| translate_inner(list, stream, left))
+        let list = &*this.cast::<List>();
+        let Some(host) = list.host.as_ref() else {
+            return Mode::NoHost;
+        };
+        match state_guard {
+            Some(g) => Mode::Fast(host, &mut *g.state_ptr()),
+            None => match &list.state {
+                ListState::Exclusive(cell) => Mode::Fast(host, &mut *cell.get()),
+                ListState::Shared(_) => Mode::Fallback,
+            },
+        }
     }
 }
 
-fn translate_inner(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool) {
+#[inline]
+fn word(w: &[u64], idx: usize) -> u64 {
+    w.get(idx).copied().unwrap_or(0)
+}
+
+#[inline]
+fn slice_at<'a, T>(w: &'a [u64], from: usize, count: usize) -> &'a [T] {
+    if count == 0 || from >= w.len() {
+        return &[];
+    }
+    // SAFETY: `put_with` copied `count` items of `T` into 8-byte-aligned `w[from..]`.
+    unsafe { std::slice::from_raw_parts(w[from..].as_ptr().cast(), count) }
+}
+
+/// Runs state, binding, draw, dispatch, and indirect ops directly against the
+/// chunk-level `Mode` borrow; returns `false` when `op` must touch `list: This`.
+#[inline]
+fn run_fast(
+    op: u64,
+    w: &[u64],
+    mode: &mut Mode<'_>,
+    draws: &mut u64,
+    dispatches: &mut u64,
+    fast_recorded: &mut u64,
+) -> bool {
+    const OP_TOPOLOGY: u64 = Plain::TOPOLOGY as u64;
+    const OP_STENCIL_REF: u64 = Plain::STENCIL_REF as u64;
+    const OP_DEPTH_BOUNDS: u64 = Plain::DEPTH_BOUNDS as u64;
+    const OP_COMPUTE_TABLE: u64 = Plain::COMPUTE_TABLE as u64;
+    const OP_GRAPHICS_TABLE: u64 = Plain::GRAPHICS_TABLE as u64;
+    const OP_COMPUTE_CONSTANT: u64 = Plain::COMPUTE_CONSTANT as u64;
+    const OP_GRAPHICS_CONSTANT: u64 = Plain::GRAPHICS_CONSTANT as u64;
+    const OP_COMPUTE_VIEW: u64 = Plain::COMPUTE_VIEW as u64;
+    const OP_GRAPHICS_VIEW: u64 = Plain::GRAPHICS_VIEW as u64;
+    const OP_SET_PIPELINE: u64 = Plain::SET_PIPELINE as u64;
+    const OP_DRAW: u64 = Plain::DRAW as u64;
+    const OP_DRAW_INDEXED: u64 = Plain::DRAW_INDEXED as u64;
+    const OP_DISPATCH: u64 = Plain::DISPATCH as u64;
+    const OP_DISPATCH_X: u64 = Plain::DISPATCH_X as u64;
+    const OP_DISPATCH_MESH: u64 = Plain::DISPATCH_MESH as u64;
+    const OP_DISPATCH_MESH_X: u64 = Plain::DISPATCH_MESH_X as u64;
+    const OP_EXECUTE_INDIRECT: u64 = Plain::EXECUTE_INDIRECT as u64;
+
+    if matches!(mode, Mode::Fallback) {
+        return false;
+    }
+    match op {
+        OP_COMPUTE_TABLE => {
+            if let Mode::Fast(_, state) = mode {
+                *fast_recorded += 1;
+                state.set_table(true, word(w, 0) as u32, word(w, 1));
+            }
+        }
+        OP_GRAPHICS_TABLE => {
+            if let Mode::Fast(_, state) = mode {
+                *fast_recorded += 1;
+                state.set_table(false, word(w, 0) as u32, word(w, 1));
+            }
+        }
+        OP_COMPUTE_CONSTANT => {
+            if let Mode::Fast(_, state) = mode {
+                *fast_recorded += 1;
+                state.set_constants(true, word(w, 0) as u32, &[word(w, 1) as u32], word(w, 2) as u32);
+            }
+        }
+        OP_GRAPHICS_CONSTANT => {
+            if let Mode::Fast(_, state) = mode {
+                *fast_recorded += 1;
+                state.set_constants(false, word(w, 0) as u32, &[word(w, 1) as u32], word(w, 2) as u32);
+            }
+        }
+        COMPUTE_CONSTANTS => {
+            if let Mode::Fast(_, state) = mode {
+                let w0 = word(w, 0);
+                let count = word(w, 1) as usize;
+                *fast_recorded += 1;
+                state.set_constants(true, w0 as u32, slice_at(w, 2, count), (w0 >> 32) as u32);
+            }
+        }
+        GRAPHICS_CONSTANTS => {
+            if let Mode::Fast(_, state) = mode {
+                let w0 = word(w, 0);
+                let count = word(w, 1) as usize;
+                *fast_recorded += 1;
+                state.set_constants(false, w0 as u32, slice_at(w, 2, count), (w0 >> 32) as u32);
+            }
+        }
+        OP_COMPUTE_VIEW => {
+            if let Mode::Fast(_, state) = mode {
+                *fast_recorded += 1;
+                state.set_view(true, word(w, 0) as u32, word(w, 1));
+            }
+        }
+        OP_GRAPHICS_VIEW => {
+            if let Mode::Fast(_, state) = mode {
+                *fast_recorded += 1;
+                state.set_view(false, word(w, 0) as u32, word(w, 1));
+            }
+        }
+        OP_SET_PIPELINE => {
+            let pipeline = word(w, 0) as This;
+            crate::pipeline::bound(pipeline);
+            if let Mode::Fast(_, state) = mode {
+                *fast_recorded += 1;
+                state.set_pipeline(pipeline);
+            }
+        }
+        HEAPS => {
+            if let Mode::Fast(_, state) = mode {
+                let n = word(w, 0) as usize;
+                *fast_recorded += 1;
+                state.set_heaps(slice_at(w, 1, n));
+            }
+        }
+        INDEX_BUFFER => {
+            if let Mode::Fast(_, state) = mode {
+                let n = word(w, 0) as usize;
+                // SAFETY: written by `index_buffer` (`n` is 0 or 1).
+                let view = unsafe { at::<IndexView>(w, 1, n).as_ref() };
+                *fast_recorded += 1;
+                state.set_index_buffer(view);
+            }
+        }
+        VERTEX_BUFFERS => {
+            if let Mode::Fast(_, state) = mode {
+                let w0 = word(w, 0);
+                let (start, count) = (w0 as u32, (w0 >> 32) as u32);
+                *fast_recorded += 1;
+                if word(w, 1) == 0 {
+                    state.clear_vertex_buffers(start, count);
+                } else {
+                    state.set_vertex_buffers(start, slice_at(w, 2, count as usize));
+                }
+            }
+        }
+        OP_TOPOLOGY => {
+            if let Mode::Fast(host, state) = mode {
+                *fast_recorded += 1;
+                host.title_call();
+                state.set_topology(host, word(w, 0) as u32);
+            }
+        }
+        OP_STENCIL_REF => {
+            if let Mode::Fast(host, state) = mode {
+                *fast_recorded += 1;
+                host.title_call();
+                state.set_stencil_ref(host, word(w, 0) as u32);
+            }
+        }
+        OP_DEPTH_BOUNDS => {
+            if let Mode::Fast(host, state) = mode {
+                *fast_recorded += 1;
+                host.title_call();
+                state.set_depth_bounds(host, Word::unword(word(w, 0)), Word::unword(word(w, 1)));
+            }
+        }
+        VIEWPORTS => {
+            if let Mode::Fast(host, state) = mode {
+                let n = word(w, 0) as usize;
+                *fast_recorded += 1;
+                host.title_call();
+                state.set_viewports(host, slice_at(w, 1, n));
+            }
+        }
+        SCISSORS => {
+            if let Mode::Fast(host, state) = mode {
+                let n = word(w, 0) as usize;
+                *fast_recorded += 1;
+                host.title_call();
+                state.set_scissors(host, slice_at(w, 1, n));
+            }
+        }
+        BLEND_FACTOR => {
+            if let Mode::Fast(host, state) = mode {
+                let n = word(w, 0) as usize;
+                // SAFETY: written by `blend_factor` (`n` is 0 or 1).
+                let factor = unsafe { at::<[f32; 4]>(w, 1, n).as_ref() };
+                *fast_recorded += 1;
+                host.title_call();
+                state.set_blend_factor(host, factor);
+            }
+        }
+        TARGETS => {
+            if let Mode::Fast(host, state) = mode {
+                let n = (word(w, 0) as usize).min(8);
+                let present = word(w, 1);
+                let has_depth = word(w, 2) != 0;
+                let mut handles = [0u64; 8];
+                let place = |k: usize| w[3 + k * RECORD..].as_ptr() as u64;
+                for (k, h) in handles.iter_mut().enumerate().take(n) {
+                    if present >> k & 1 != 0 {
+                        *h = place(k);
+                    }
+                }
+                let depth = if has_depth { place(n) } else { 0 };
+                *fast_recorded += 1;
+                host.title_call();
+                state.set_targets(host, &handles[..n], depth);
+            }
+        }
+        OP_DRAW => {
+            *draws += 1;
+            if let Mode::Fast(host, state) = mode {
+                *fast_recorded += 1;
+                host.title_call();
+                state.draw(host, word(w, 0) as u32, word(w, 1) as u32, word(w, 2) as u32, word(w, 3) as u32);
+            }
+        }
+        OP_DRAW_INDEXED => {
+            *draws += 1;
+            if let Mode::Fast(host, state) = mode {
+                *fast_recorded += 1;
+                host.title_call();
+                state.draw_indexed(
+                    host,
+                    word(w, 0) as u32,
+                    word(w, 1) as u32,
+                    word(w, 2) as u32,
+                    word(w, 3) as i32,
+                    word(w, 4) as u32,
+                );
+            }
+        }
+        OP_DISPATCH => {
+            *dispatches += 1;
+            if let Mode::Fast(host, state) = mode {
+                *fast_recorded += 1;
+                host.title_call();
+                state.dispatch(host, word(w, 0) as u32, word(w, 1) as u32, word(w, 2) as u32, 0);
+            }
+        }
+        OP_DISPATCH_X => {
+            *dispatches += 1;
+            if let Mode::Fast(host, state) = mode {
+                *fast_recorded += 1;
+                host.title_call();
+                state.dispatch(host, word(w, 0) as u32, word(w, 1) as u32, word(w, 2) as u32, word(w, 3) as u32);
+            }
+        }
+        OP_DISPATCH_MESH => {
+            *draws += 1;
+            let (x, y, z) = (word(w, 0) as u32, word(w, 1) as u32, word(w, 2) as u32);
+            if u64::from(y) * u64::from(z) != 1 {
+                static ONCE: std::sync::Once = std::sync::Once::new();
+                ONCE.call_once(|| tracing::warn!(x, y, z, "a mesh dispatch with y or z groups"));
+            }
+            if let Mode::Fast(host, state) = mode {
+                *fast_recorded += 1;
+                host.title_call();
+                state.dispatch_mesh(host, x);
+            }
+        }
+        OP_DISPATCH_MESH_X => {
+            *draws += 1;
+            if word(w, 2) != 0 {
+                static ONCE: std::sync::Once = std::sync::Once::new();
+                ONCE.call_once(|| tracing::warn!("indirect mesh dispatches dropped"));
+            } else if let Mode::Fast(host, state) = mode {
+                *fast_recorded += 1;
+                host.title_call();
+                state.dispatch_mesh(host, word(w, 0) as u32);
+            }
+        }
+        OP_EXECUTE_INDIRECT => {
+            *draws += 1;
+            let (signature, max, arguments, offset, count, count_offset) = (
+                word(w, 0) as This,
+                word(w, 1) as u32,
+                word(w, 2) as This,
+                word(w, 3),
+                word(w, 4) as This,
+                word(w, 5),
+            );
+            let Some((stride, args)) = crate::signature::layout(signature) else {
+                return true;
+            };
+            let address = crate::resource::buffer_bytes(arguments).map(|(p, _)| p as u64 + offset);
+            let counter = crate::resource::buffer_bytes(count).map(|(p, _)| p as u64 + count_offset);
+            let mut ran = false;
+            if let ([[kind, ..]], Some(address)) = (args, address)
+                && (count.is_null() || counter.is_some())
+            {
+                let kind = if *kind == 105 { 2 } else { *kind };
+                if let Mode::Fast(host, state) = mode {
+                    *fast_recorded += 1;
+                    ran = state.execute_indirect(host, (kind, stride, max), address, counter);
+                }
+            } else {
+                #[cfg(feature = "diagnostics")]
+                crate::pipeline::note_why(format!(
+                    "indirect signature {args:?}: arguments in a buffer {}, count in a buffer {}",
+                    address.is_some(),
+                    count.is_null() || counter.is_some()
+                ));
+            }
+            if !ran {
+                super::INDIRECT.fetch_add(1, Relaxed);
+                static SEEN: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+                let mut seen = held(&SEEN);
+                if !seen.contains(&(signature as usize)) {
+                    seen.push(signature as usize);
+                    tracing::info!(
+                        stride,
+                        ?args,
+                        max,
+                        address = ?address.map(|a| format!("{a:#x}")),
+                        counted = !count.is_null(),
+                        "indirect execution dropped (first time for this signature)"
+                    );
+                }
+            }
+        }
+        _ => return false,
+    }
+    true
+}
+
+/// Makes the calls of a stream on `list`: how many, and whether the last one
+/// closed it. Once `left` says so only what must not be lost is done.
+#[cfg_attr(not(test), allow(dead_code))]
+fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool) {
+    let (calls, closed, _, _) = translate_chunk(list, stream, left);
+    (calls, closed)
+}
+
+fn translate_chunk(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool, u64, u64) {
     let (mut i, mut calls, mut closed) = (0, 0, false);
+    let (mut draws, mut dispatches, mut fast_recorded) = (0u64, 0u64, 0u64);
+    #[cfg(feature = "diagnostics")]
+    let mut slow_ns = 0u64;
+    #[cfg(not(feature = "diagnostics"))]
+    let slow_ns = 0u64;
     let mut skip = left();
+    let mut state_guard: Option<super::ThinStateGuard<'_>> = None;
+    let mut mode: Option<Mode<'_>> = None;
     while i < stream.len() {
         let (op, len) = (stream[i] & 0xffff, (stream[i] >> 16) as usize);
         let w = &stream[i + 1..i + 1 + len];
@@ -720,6 +1161,7 @@ fn translate_inner(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64,
             skip = left();
         }
         if op == UPLOAD {
+            mode = None;
             // SAFETY: made by `allocate_upload`, named once.
             let block = *unsafe { Box::from_raw(w[0] as *mut Upload) };
             // SAFETY: a list of ours.
@@ -728,98 +1170,154 @@ fn translate_inner(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64,
             continue;
         }
         if op == EXTERNAL {
+            mode = None;
             // SAFETY: made by `put_external`, named once.
             let work = *unsafe { Box::from_raw(w[0] as *mut super::External) };
             // (A recording let go of drops it unrun.)
             if !skip {
+                if state_guard.is_none() {
+                    // SAFETY: `list` is owned exclusively on this thread and `run_external`
+                    // never forms `&mut List`.
+                    state_guard = unsafe { super::ThinStateGuard::enter(list) };
+                }
+                #[cfg(feature = "diagnostics")]
+                let started = std::time::Instant::now();
                 super::run_external(list, work);
+                #[cfg(feature = "diagnostics")]
+                {
+                    slow_ns += started.elapsed().as_nanos() as u64;
+                }
             }
             continue;
         }
         if skip && op != CLOSE && op != RESET {
             continue;
         }
-        if run_plain(op, list, w) {
-            continue;
-        }
-        let n = w.first().map_or(0, |&n| n as usize);
-        match op {
-            RESET => {
-                // (Only whether there is an allocator is looked at.)
-                let allocator: This = std::ptr::NonNull::<u64>::dangling().as_ptr().cast_const().cast();
-                super::reset(list, allocator, w[0] as This);
-            }
-            CLOSE => {
-                super::close(list);
-                closed = true;
-            }
-            BARRIER => {
-                super::barrier(list, n as u32, at_or(w, 1));
-            }
-            BARRIER_GROUPS => super::barrier_groups(list, n as u32, std::ptr::null()),
-            VIEWPORTS => state::viewports(list, n as u32, at(w, 1, n)),
-            SCISSORS => state::scissors(list, n as u32, at(w, 1, n)),
-            BLEND_FACTOR => state::blend_factor(list, at(w, 1, n)),
-            HEAPS => state::heaps(list, n as u32, at(w, 1, n)),
-            COMPUTE_CONSTANTS => {
-                state::compute_constants(list, w[0] as u32, w[1] as u32, at(w, 2, w[1] as usize), (w[0] >> 32) as u32)
-            }
-            GRAPHICS_CONSTANTS => {
-                state::graphics_constants(list, w[0] as u32, w[1] as u32, at(w, 2, w[1] as usize), (w[0] >> 32) as u32)
-            }
-            INDEX_BUFFER => state::index_buffer(list, at(w, 1, n)),
-            VERTEX_BUFFERS => {
-                let views = if w[1] != 0 { at_or(w, 2) } else { std::ptr::null() };
-                state::vertex_buffers(list, w[0] as u32, (w[0] >> 32) as u32, views);
-            }
-            TARGETS => {
-                let mut handles = [0u64; 8];
-                let place = |k: usize| w[3 + k * RECORD..].as_ptr() as u64;
-                for (k, h) in handles.iter_mut().enumerate().take(n) {
-                    if w[1] >> k & 1 != 0 {
-                        *h = place(k);
-                    }
+        if op != CLOSE && op != RESET {
+            let m = mode.get_or_insert_with(|| {
+                if state_guard.is_none() {
+                    // SAFETY: `list` is owned exclusively on this thread and no `&mut List`
+                    // coexists while `state_guard` lives.
+                    state_guard = unsafe { super::ThinStateGuard::enter(list) };
                 }
-                let depth = if w[2] != 0 { place(n) } else { 0 };
-                state::targets(list, n as u32, handles.as_ptr(), 0, &depth);
+                // SAFETY: `mode` is set to `None` before every non-fast call below
+                // that accesses `list`, so no alias of `List` coexists with `Mode::Fast`.
+                unsafe { borrow_mode(list, state_guard.as_ref()) }
+            });
+            if run_fast(op, w, m, &mut draws, &mut dispatches, &mut fast_recorded) {
+                continue;
             }
-            CLEAR_RTV => {
-                super::clear_rtv(
-                    list,
-                    w[1..].as_ptr() as u64,
-                    at_or(w, 1 + RECORD),
-                    n as u32,
-                    at(w, 1 + RECORD + 2, n),
-                );
+        }
+        // Release chunk-level `&HostList` and `&mut State` before calling into
+        // `list.rs`, which accesses `list` (and may replace `list.host` in `cut`);
+        // keep `state_guard` in TLS across `&List` ops so `with_state_on` runs
+        // lock-free, dropping it only before ops that form `&mut List` or close.
+        mode = None;
+        const OP_WRITE32: u64 = Plain::WRITE32 as u64;
+        const OP_WRITE64: u64 = Plain::WRITE64 as u64;
+        const OP_WAIT_VALUE: u64 = Plain::WAIT_VALUE as u64;
+        const OP_WAIT_VALUE64: u64 = Plain::WAIT_VALUE64 as u64;
+        if matches!(op, RESET | CLOSE | OP_WRITE32 | OP_WRITE64 | OP_WAIT_VALUE | OP_WAIT_VALUE64) {
+            state_guard = None;
+        } else if state_guard.is_none() {
+            // SAFETY: `op` only forms `&List` and accesses state through `with_state_on`.
+            state_guard = unsafe { super::ThinStateGuard::enter(list) };
+        }
+        #[cfg(feature = "diagnostics")]
+        let started = std::time::Instant::now();
+        if !run_plain(op, list, w) {
+            let n = w.first().map_or(0, |&n| n as usize);
+            match op {
+                RESET => {
+                    // (Only whether there is an allocator is looked at.)
+                    let allocator: This = std::ptr::NonNull::<u64>::dangling().as_ptr().cast_const().cast();
+                    super::reset(list, allocator, w[0] as This);
+                }
+                CLOSE => {
+                    super::close(list);
+                    closed = true;
+                }
+                BARRIER => {
+                    super::barrier(list, n as u32, at_or(w, 1));
+                }
+                BARRIER_GROUPS => super::barrier_groups(list, n as u32, std::ptr::null()),
+                VIEWPORTS => state::viewports(list, n as u32, at(w, 1, n)),
+                SCISSORS => state::scissors(list, n as u32, at(w, 1, n)),
+                BLEND_FACTOR => state::blend_factor(list, at(w, 1, n)),
+                HEAPS => state::heaps(list, n as u32, at(w, 1, n)),
+                COMPUTE_CONSTANTS => {
+                    state::compute_constants(list, w[0] as u32, w[1] as u32, at(w, 2, w[1] as usize), (w[0] >> 32) as u32)
+                }
+                GRAPHICS_CONSTANTS => {
+                    state::graphics_constants(list, w[0] as u32, w[1] as u32, at(w, 2, w[1] as usize), (w[0] >> 32) as u32)
+                }
+                INDEX_BUFFER => state::index_buffer(list, at(w, 1, n)),
+                VERTEX_BUFFERS => {
+                    let views = if w[1] != 0 { at_or(w, 2) } else { std::ptr::null() };
+                    state::vertex_buffers(list, w[0] as u32, (w[0] >> 32) as u32, views);
+                }
+                TARGETS => {
+                    let mut handles = [0u64; 8];
+                    let place = |k: usize| w[3 + k * RECORD..].as_ptr() as u64;
+                    for (k, h) in handles.iter_mut().enumerate().take(n) {
+                        if w[1] >> k & 1 != 0 {
+                            *h = place(k);
+                        }
+                    }
+                    let depth = if w[2] != 0 { place(n) } else { 0 };
+                    state::targets(list, n as u32, handles.as_ptr(), 0, &depth);
+                }
+                CLEAR_RTV => {
+                    super::clear_rtv(
+                        list,
+                        w[1..].as_ptr() as u64,
+                        at_or(w, 1 + RECORD),
+                        n as u32,
+                        at(w, 1 + RECORD + 2, n),
+                    );
+                }
+                CLEAR_DSV => {
+                    super::clear_dsv(
+                        list,
+                        w[3..].as_ptr() as u64,
+                        w[1] as u32,
+                        Word::unword(w[2]),
+                        (w[1] >> 32) as u8,
+                        n as u32,
+                        at(w, 3 + RECORD, n),
+                    );
+                }
+                COPY_TEXTURE => {
+                    let step = size_of::<CopyLocation>().div_ceil(8);
+                    let boxed = (w[1] >> 32) as usize;
+                    super::copy_texture_region(
+                        list,
+                        at_or(w, 2),
+                        w[0] as u32,
+                        (w[0] >> 32) as u32,
+                        w[1] as u32,
+                        at_or(w, 2 + step),
+                        at(w, 2 + 2 * step, boxed),
+                    );
+                }
+                _ => {}
             }
-            CLEAR_DSV => {
-                super::clear_dsv(
-                    list,
-                    w[3..].as_ptr() as u64,
-                    w[1] as u32,
-                    Word::unword(w[2]),
-                    (w[1] >> 32) as u8,
-                    n as u32,
-                    at(w, 3 + RECORD, n),
-                );
-            }
-            COPY_TEXTURE => {
-                let step = size_of::<CopyLocation>().div_ceil(8);
-                let boxed = (w[1] >> 32) as usize;
-                super::copy_texture_region(
-                    list,
-                    at_or(w, 2),
-                    w[0] as u32,
-                    (w[0] >> 32) as u32,
-                    w[1] as u32,
-                    at_or(w, 2 + step),
-                    at(w, 2 + 2 * step, boxed),
-                );
-            }
-            _ => {}
+        }
+        #[cfg(feature = "diagnostics")]
+        {
+            slow_ns += started.elapsed().as_nanos() as u64;
         }
     }
-    (calls, closed)
+    drop(mode);
+    drop(state_guard);
+    if draws > 0 {
+        super::DRAWS.fetch_add(draws, Relaxed);
+        super::DRAWS_EVER.fetch_add(draws, Relaxed);
+    }
+    if dispatches > 0 {
+        super::DISPATCHES.fetch_add(dispatches, Relaxed);
+    }
+    (calls, closed, fast_recorded, slow_ns)
 }
 
 /// The table of a list whose calls are written down: that of the others with
@@ -985,5 +1483,54 @@ mod tests {
         slot[1] = 99;
         assert_eq!(kept[1], 2);
         assert_eq!(record(0), [0; RECORD]);
+    }
+
+    /// A submission batch wakes `line_moved` once, only when the last
+    /// unfinished recording in the batch completes (including duplicates and
+    /// already-completed recordings).
+    #[test]
+    fn batch_wakeup_fires_only_when_last_recording_completes() {
+        static WAKES: AtomicUsize = AtomicUsize::new(0);
+        fn count_wake() {
+            WAKES.fetch_add(1, SeqCst);
+        }
+        WAKES.store(0, SeqCst);
+
+        let make_closed = || {
+            let mut f = Front::default();
+            let rec = Arc::new(Recording::new(0));
+            f.recording = Some(rec.clone());
+            f.put(RESET, &[0]);
+            f.put(CLOSE, &[]);
+            let chunk = std::mem::take(&mut f.words);
+            f.recording = None;
+            held(&rec.inner).chunks.push_back(chunk);
+            rec
+        };
+
+        // Already-done batch returns `true` and does not invoke `wake`.
+        let r_done = make_closed();
+        r_done.run();
+        assert!(r_done.done());
+        assert_eq!(WAKES.load(SeqCst), 0);
+        assert!(notify_when_done(&[r_done.clone()], count_wake));
+        assert_eq!(WAKES.load(SeqCst), 0);
+
+        // Batch of 3 unfinished + 1 already-done + 1 duplicate unfinished:
+        // only the 3rd unfinished completion wakes.
+        let r1 = make_closed();
+        let r2 = make_closed();
+        let r3 = make_closed();
+        assert!(!notify_when_done(
+            &[r_done, r1.clone(), r2.clone(), r1.clone(), r3.clone()],
+            count_wake,
+        ));
+        assert_eq!(WAKES.load(SeqCst), 0);
+        r1.run();
+        assert_eq!(WAKES.load(SeqCst), 0, "2 unfinished remain");
+        r2.run();
+        assert_eq!(WAKES.load(SeqCst), 0, "1 unfinished remains");
+        r3.run();
+        assert_eq!(WAKES.load(SeqCst), 1, "last unfinished triggers single wake");
     }
 }

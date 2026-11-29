@@ -14,11 +14,12 @@
 
 use windows::Win32::Graphics::Direct3D12::*;
 
-use super::{Clamp, uav_barrier};
+use super::{Clamp, uav_barrier, uav_barrier_for};
 use crate::host::transition;
+use windows::core::Interface;
 
 /// The jobs of one pass.
-pub(crate) const JOBS: u32 = 256;
+pub(crate) const JOBS: u32 = 512;
 /// The bytes of its table in upload memory: the count, then the jobs.
 pub(crate) const TABLE: u64 = 16 + 16 * JOBS as u64;
 /// The bytes of a clamped record's place in the scratch buffer.
@@ -219,6 +220,13 @@ impl Table {
         Table { at: at as usize, base, sources, ..Table::default() }
     }
 
+    /// Whether `id` ([`crate::shadow::Shadow::id`]) is one of the source copies
+    /// this batch reads.
+    #[inline]
+    pub(crate) fn has_source(&self, id: u64) -> bool {
+        id != 0 && self.sources.contains(&id)
+    }
+
     /// The place in the scratch buffer of the record of `kind` at `offset`
     /// of the host copy `id`, once the pass has run: a job of it is added if
     /// there is none. `None` if the pass cannot read that copy or has no
@@ -261,14 +269,48 @@ impl Table {
 /// which is in state `before` and left in `INDIRECT_ARGUMENT`: after every
 /// earlier shader write (the title's argument passes), before what reads
 /// the clamped records.
+#[cfg_attr(not(any(test, feature = "diagnostics")), allow(dead_code))]
 pub(super) fn record(
+    c: &Clamp,
+    l: &ID3D12GraphicsCommandList,
+    dst: (&ID3D12Resource, D3D12_RESOURCE_STATES),
+    budget: u64,
+    sources: [u64; SOURCES],
+    jobs: u64,
+) {
+    record_scoped(c, l, dst, budget, sources, jobs, None, true);
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn record_scoped(
     c: &Clamp,
     l: &ID3D12GraphicsCommandList,
     (dst, before): (&ID3D12Resource, D3D12_RESOURCE_STATES),
     budget: u64,
     sources: [u64; SOURCES],
     jobs: u64,
+    scoped: Option<&[&ID3D12Resource]>,
+    need_uav_barrier: bool,
 ) {
+    let mut pre: [D3D12_RESOURCE_BARRIER; SOURCES + 2] = std::array::from_fn(|_| uav_barrier());
+    let mut pre_len = 0usize;
+    match scoped {
+        Some(res_list) => {
+            for &r in res_list {
+                if r.as_raw() != dst.as_raw() && pre_len < SOURCES + 1 {
+                    pre[pre_len] = uav_barrier_for(r);
+                    pre_len += 1;
+                }
+            }
+        }
+        None if need_uav_barrier => {
+            pre[pre_len] = uav_barrier();
+            pre_len += 1;
+        }
+        None => {}
+    }
+    pre[pre_len] = transition(dst, before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    pre_len += 1;
     let after = transition(
         dst,
         D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
@@ -277,10 +319,7 @@ pub(super) fn record(
     // SAFETY: an open list; our root signature and pipeline; live buffers:
     // the sources and the table are read in the common state (promoted).
     unsafe {
-        l.ResourceBarrier(&[
-            uav_barrier(),
-            transition(dst, before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
-        ]);
+        l.ResourceBarrier(&pre[..pre_len]);
         l.SetComputeRootSignature(&c.root);
         l.SetPipelineState(&c.pso);
         for (i, source) in sources.into_iter().enumerate() {

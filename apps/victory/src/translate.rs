@@ -396,7 +396,9 @@ pub fn run(
 /// Every shader found into the cache runs translate from.
 pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
     let cfg = victory_core::Config::load()?;
-    victory_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
+    let shaders_dir = cfg.cache_subdir("shaders")?;
+    let cache_root = shaders_dir.parent().map(Path::to_path_buf);
+    victory_hle::modules::d3d12x::use_shader_cache(shaders_dir);
     let paths = crate::default_paths(paths)?;
     let threads =
         jobs.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()));
@@ -405,7 +407,15 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
     let done = AtomicUsize::new(0);
     let failed = Mutex::new(BTreeMap::<String, (usize, String)>::new());
     for root in &paths {
-        for entry in walkdir::WalkDir::new(root).into_iter().filter_map(Result::ok) {
+        let iter = walkdir::WalkDir::new(root)
+            .into_iter()
+            .filter_entry(|e| {
+                !cache_root
+                    .as_deref()
+                    .is_some_and(|c| e.path().as_os_str().eq_ignore_ascii_case(c.as_os_str()))
+            })
+            .filter_map(Result::ok);
+        for entry in iter {
             if !entry.file_type().is_file() || entry.metadata().map_or(0, |m| m.len()) > MAX_FILE {
                 continue;
             }

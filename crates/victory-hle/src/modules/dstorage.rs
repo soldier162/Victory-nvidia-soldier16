@@ -227,17 +227,41 @@ extern "system" fn create_queue(
     )
 }
 
+/// Default PC staging floor on hosts with <= 36 GiB of physical RAM (16 MiB per
+/// worker across 8 workers), saving 128 MiB of peak System RAM vs 256 MiB.
+const DEFAULT_STAGING: u64 = 128 << 20;
+
+fn staging_floor_for_host_ram(ram_bytes: Option<u64>) -> u64 {
+    const RAM_36_GIB: u64 = 36 << 30;
+    match ram_bytes {
+        Some(ram) if ram > RAM_36_GIB => 256 << 20,
+        _ => DEFAULT_STAGING,
+    }
+}
+
+fn host_physical_ram_bytes() -> Option<u64> {
+    use windows_sys::Win32::System::ProcessStatus::{K32GetPerformanceInfo, PERFORMANCE_INFORMATION};
+    let mut info = PERFORMANCE_INFORMATION {
+        cb: size_of::<PERFORMANCE_INFORMATION>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `info` is writable and `cb` holds its exact byte size.
+    let ok = unsafe { K32GetPerformanceInfo(&mut info, info.cb) };
+    (ok != 0 && info.PhysicalTotal > 0 && info.PageSize > 0)
+        .then(|| (info.PhysicalTotal as u64).saturating_mul(info.PageSize as u64))
+}
+
 /// The title asks for 32 MiB and stops if this fails. Give PC worker threads
-/// enough staging headroom (default 256 MiB) so multi-MB RPF chunks don't
-/// starve the remaining cores.
+/// enough staging headroom (default 128 MiB on <= 36 GiB RAM, 256 MiB above)
+/// so multi-MB RPF chunks don't starve the remaining cores.
 extern "system" fn set_staging_buffer_size(_: Factory, size: u32) -> HRESULT {
-    static FLOOR_MB: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    let floor = *FLOOR_MB.get_or_init(|| {
+    static FLOOR: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let floor = *FLOOR.get_or_init(|| {
         std::env::var("VICTORY_DSTORAGE_STAGING_MB")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
-            .unwrap_or(256)
-    }) << 20;
+            .map_or_else(|| staging_floor_for_host_ram(host_physical_ram_bytes()), |mb| mb << 20)
+    });
     tracing::info!(size, floor, "dstorage: staging buffer size");
     if let Some(scheduler) = scheduler() {
         scheduler.lock().staging = u64::from(size).max(floor);
@@ -310,7 +334,7 @@ impl Io {
         })
     }
 
-    const DEFAULT: Io = Io::Handles;
+    const DEFAULT: Io = Io::Overlapped;
 }
 
 /// A file as the workers read it: the handle the title opened, and those
@@ -629,16 +653,36 @@ fn scheduler() -> Option<&'static Scheduler> {
         })
         .as_ref()?;
     STARTED.call_once(|| {
-        let workers = std::thread::available_parallelism().map_or(4, |n| n.get());
+        // 4 to 8 workers by default (`VICTORY_DSTORAGE_WORKERS=<n>`: that many), below
+        // normal priority (`VICTORY_DSTORAGE_PRIORITY=<-2..2>`, 0: normal, as before
+        // 2026-11-27). Capping the default at 8 keeps hybrid CPUs (e.g. 6P+8E = 20 threads)
+        // from running 20 concurrent decompression streams that saturate system RAM bandwidth
+        // while driving, while below-normal priority yields cores to frame-critical threads.
+        // The process runs above normal (`runtime::ahead_of_other_programs`), so they still
+        // come before other programs' threads.
+        let number = |name: &str| std::env::var(name).ok().and_then(|v| v.trim().parse::<i32>().ok());
+        let workers = match number("VICTORY_DSTORAGE_WORKERS") {
+            Some(n) if n > 0 => n as usize,
+            _ => std::thread::available_parallelism().map_or(4, |n| n.get().clamp(4, 8)),
+        };
+        let priority = number("VICTORY_DSTORAGE_PRIORITY").map_or(-1, |p| p.clamp(-2, 2));
         let started = (0..workers)
             .filter(|i| {
                 std::thread::Builder::new()
                     .name(format!("dstorage {i}"))
-                    .spawn(|| work(scheduler))
+                    .spawn(move || {
+                        #[cfg(windows)]
+                        if priority != 0 {
+                            use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
+                            // SAFETY: this thread's own priority.
+                            unsafe { SetThreadPriority(GetCurrentThread(), priority) };
+                        }
+                        work(scheduler)
+                    })
                     .is_ok()
             })
             .count();
-        tracing::info!(workers = started, "dstorage: workers");
+        tracing::info!(workers = started, priority, "dstorage: workers (VICTORY_DSTORAGE_WORKERS, VICTORY_DSTORAGE_PRIORITY)");
     });
     Some(scheduler)
 }
@@ -2551,5 +2595,15 @@ mod tests {
         assert_eq!(inflate(&bad_body, &mut out), Err(INVALID_DATA));
         assert_eq!(inflate(&packed, &mut out), Ok(plain.len()));
         assert_eq!(out, plain);
+    }
+
+    #[test]
+    fn default_staging_caps_at_128_mib_up_to_36_gib_ram() {
+        assert_eq!(DEFAULT_STAGING, 134_217_728);
+        assert_eq!(staging_floor_for_host_ram(None), 128 << 20);
+        assert_eq!(staging_floor_for_host_ram(Some(32 << 30)), 128 << 20);
+        assert_eq!(staging_floor_for_host_ram(Some(36 << 30)), 128 << 20);
+        assert_eq!(staging_floor_for_host_ram(Some((36 << 30) + 4096)), 256 << 20);
+        assert_eq!(staging_floor_for_host_ram(Some(64 << 30)), 256 << 20);
     }
 }

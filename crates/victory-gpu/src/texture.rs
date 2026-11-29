@@ -373,7 +373,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
 /// has recorded the upload from it by then.
 fn no_wait() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_NO_WAIT").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_NO_WAIT").is_some_and(|v| v == "1"))
 }
 
 /// Whether a refresh that does not wait ([`no_wait`]) and finds a page
@@ -456,12 +456,17 @@ thread_local! {
 /// Calls `f` with `size` bytes of this thread's read buffer (their
 /// contents are whatever the last texture left).
 fn with_read<R>(size: usize, f: impl FnOnce(&mut [u8]) -> R) -> R {
-    READ.with(|read| {
-        let mut read = read.borrow_mut();
-        if read.len() < size {
-            read.resize(size, 0);
+    READ.with(|read| match read.try_borrow_mut() {
+        Ok(mut read) => {
+            if read.len() < size {
+                read.resize(size, 0);
+            }
+            f(&mut read[..size])
         }
-        f(&mut read[..size])
+        Err(_) => {
+            let mut scratch = vec![0u8; size];
+            f(&mut scratch)
+        }
     })
 }
 
@@ -1481,7 +1486,7 @@ impl Staging {
             && *GUARD.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_GUARD").is_none_or(|v| v != "0"))
             && let Some((now, written)) = waited(1, || crate::watch::writes(start, start + size, true))
         {
-            const HASH_EVERY: u64 = 16;
+            const HASH_EVERY: u64 = 8;
             let unwritten = last.asked != 0 && written.iter().all(|&(_, w)| w <= last.asked);
             last.asked = now;
             let frame = crate::frame::current();
@@ -1858,13 +1863,33 @@ pub(crate) fn unchanged(resource: This, first: u32) -> bool {
     if from > crate::resource::read_from(layout, first).max(copy.base) {
         return false;
     }
-    let size = layout.bytes_from(from) as usize;
-    with_read(size, |read| {
-        if crate::host::read_there(memory, read) == 0 {
-            return false;
+    let frame = crate::frame::current();
+    let baking = BAKING.get();
+    thread_local! {
+        static SAME_CACHE: std::cell::Cell<(u64, u64, u32, u128, bool)> = const { std::cell::Cell::new((0, u64::MAX, 0, 0, false)) };
+    }
+    if !baking {
+        let cached = SAME_CACHE.get();
+        if cached.0 == copy.serial && cached.1 == frame && cached.2 == from && cached.3 == held.0 {
+            return cached.4;
         }
-        digest(read) == held
-    })
+    }
+    let size = layout.bytes_from(from) as usize;
+    let same = if let Some(_mapped) = crate::watch::title_memory_reading_now()
+        && !through_copy()
+        && crate::watch::soft_runs(memory as usize, size).is_empty()
+        && committed(memory, size)
+    {
+        // SAFETY: committed memory of `size` bytes while `_mapped` is held.
+        let tiled = unsafe { std::slice::from_raw_parts(memory, size) };
+        digest(tiled) == held
+    } else {
+        with_read(size, |read| crate::host::read_there(memory, read) != 0 && digest(read) == held)
+    };
+    if !baking {
+        SAME_CACHE.set((copy.serial, frame, from, held.0, same));
+    }
+    same
 }
 
 /// Where the levels from `first` on of a title texture are: address and

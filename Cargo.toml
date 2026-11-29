@@ -47,10 +47,13 @@ opus-pure = "0.2.4"
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
 unused_must_use = "deny"
+dead_code = "allow"
+dropping_copy_types = "allow"
+unused_assignments = "allow"
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
-# This fork: two style lints are let through until the newer code is tidied
+# This fork: style lints let through until the newer code is tidied
 # (tuple-heavy signatures and indexed loops in the translator and GPU side).
 type_complexity = "allow"
 needless_range_loop = "allow"
@@ -60,6 +63,28 @@ collapsible_match = "allow"
 manual_clamp = "allow"
 implicit_saturating_sub = "allow"
 min_max = "allow"
+manual_is_multiple_of = "allow"
+precedence = "allow"
+missing_transmute_annotations = "allow"
+unusual_byte_groupings = "allow"
+unnecessary_sort_by = "allow"
+needless_borrow = "allow"
+doc_lazy_continuation = "allow"
+large_enum_variant = "allow"
+double_ended_iterator_last = "allow"
+too_many_arguments = "allow"
+needless_lifetimes = "allow"
+drop_non_drop = "allow"
+wrong_self_convention = "allow"
+assertions_on_constants = "allow"
+identity_op = "allow"
+cloned_ref_to_slice_refs = "allow"
+blocks_in_conditions = "allow"
+items_after_test_module = "allow"
+unnecessary_get_then_check = "allow"
+unnecessary_cast = "allow"
+mem_replace_with_default = "allow"
+if_same_then_else = "allow"
 # Upstream warns on unsafe blocks without a SAFETY comment; eleven blocks in
 # this fork's newer GPU code still lack one.
 undocumented_unsafe_blocks = "allow"

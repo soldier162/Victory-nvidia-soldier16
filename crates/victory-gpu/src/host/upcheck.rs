@@ -499,8 +499,11 @@ fn run(host: &Host, f: impl FnOnce(&ID3D12GraphicsCommandList)) -> Option<()> {
         list.Close().ok()?;
         let fence: ID3D12Fence = host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok()?;
         let event = CreateEventW(None, false, false, None).ok()?;
-        host.queue.ExecuteCommandLists(&[Some(list.cast().ok()?)]);
-        let done = host.queue.Signal(&fence, 1).and_then(|()| fence.SetEventOnCompletion(1, event));
+        let cmd: windows::Win32::Graphics::Direct3D12::ID3D12CommandList = list.cast().ok()?;
+        let done = host.with_queue(|queue| {
+            queue.ExecuteCommandLists(&[Some(cmd)]);
+            queue.Signal(&fence, 1).and_then(|()| fence.SetEventOnCompletion(1, event))
+        });
         if done.is_ok() {
             WaitForSingleObject(event, INFINITE);
         }

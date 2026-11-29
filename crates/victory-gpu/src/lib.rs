@@ -16,6 +16,7 @@
 //! `present` (swap chain).
 
 #[cfg(windows)]
+mod ahead;
 mod ambient;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod capture;
@@ -43,6 +44,9 @@ mod book;
 mod heap_marks;
 #[cfg(windows)]
 mod host;
+/// The F1 settings menu is shown (`host/menu.rs`): the title gets no keyboard meanwhile
+/// (read by the input module).
+pub static SETTINGS_MENU_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 #[cfg(windows)]
 mod indirect;
 #[cfg(windows)]
@@ -69,6 +73,7 @@ pub mod replay;
 #[cfg(windows)]
 mod residency;
 pub mod resource;
+pub mod save_share;
 pub mod root;
 #[cfg(windows)]
 mod safecopy;
@@ -104,6 +109,10 @@ mod texback;
 
 #[cfg(windows)]
 pub use host::on_failure;
+/// Reserves the address space for memory shaders read by address; call it
+/// first thing, before the process's other allocations can fill [4 GiB, 2^37).
+#[cfg(windows)]
+pub use upload::reserve_space as reserve_upload_space;
 
 /// Whether `switch` is on now, if it is one of those `VICTORY_AB` turns on and
 /// off while the title runs (`ab`).
@@ -129,6 +138,6 @@ pub use shadow::title_memory_write_combined;
 #[cfg(windows)]
 pub use watch::{
     SoftViews, kernel_writing, soft_view_guards, title_memory_allocated, title_memory_freed, title_memory_made_real,
-    title_memory_reading, title_memory_remapped, title_memory_remapping, title_memory_splitting, title_memory_unmapping,
+    title_memory_reading, title_memory_reading_now, title_memory_remapped, title_memory_remapping, title_memory_splitting, title_memory_unmapping,
     title_memory_written, use_lazy_views, use_soft_views, writing as kernel_will_write,
 };

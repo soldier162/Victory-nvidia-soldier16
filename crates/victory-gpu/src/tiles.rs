@@ -553,8 +553,8 @@ impl Tiled {
             // region of `tiles` tiles from the subresource's first tile;
             // `runs.len()` ranges whose counts add up to `tiles`, in three
             // arrays of that length that live through the call.
-            unsafe {
-                queue.UpdateTileMappings(
+            let map_tiles = |q: &ID3D12CommandQueue| unsafe {
+                q.UpdateTileMappings(
                     texture,
                     1,
                     Some(&raw const at),
@@ -566,6 +566,11 @@ impl Tiled {
                     Some(counts.as_ptr()),
                     D3D12_TILE_MAPPING_FLAG_NONE,
                 );
+            };
+            if let Some(h) = crate::host::host_made().filter(|h| h.is_own_queue(queue)) {
+                h.with_queue(map_tiles);
+            } else {
+                map_tiles(queue);
             }
             STATS[6].fetch_add(1, Ordering::Relaxed);
             STATS[7].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);

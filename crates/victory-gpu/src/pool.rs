@@ -39,16 +39,20 @@ const STAGING_KEPT: usize = 8;
 static SPARES: AtomicUsize = AtomicUsize::new(SPARE);
 
 /// Sets how many empty blocks stay, by the card's memory (budget and use):
-/// [`SPARE_KEPT`] below 85 % ([`crate::host::keep_freed`]), else [`SPARE`].
-/// Asked once a second.
+/// [`SPARE_KEPT`] below 82 % ([`crate::host::keep_freed`]), `0` at or above
+/// 82 % or under host pressure, else [`SPARE`]. Asked once a second.
 pub(crate) fn room(memory: Option<[u64; 4]>) {
     let pressure = crate::residency::pressured();
-    let limit = spares(memory, crate::host::keep_freed() && !pressure);
+    let memory = memory.or_else(|| crate::host::host().and_then(|h| h.video_memory()));
+    let limit = spares(memory, crate::host::keep_freed() && !pressure, pressure);
     SPARES.store(limit, Ordering::Relaxed);
     let tick = now();
     // A full pool can become idle while another subsystem needs the VRAM.
-    // A busy allocator observes the new limit on its next allocation or tick.
-    if let Ok(mut pool) = TEXTURES.try_lock() {
+    // Under VRAM/host pressure (`limit == 0`), wait for the lock so empty
+    // 64 MiB blocks are guaranteed to be reclaimed.
+    if limit == 0 {
+        lock(&TEXTURES).reclaim(tick, 0, true);
+    } else if let Ok(mut pool) = TEXTURES.try_lock() {
         pool.reclaim(tick, limit, true);
     }
     if let Ok(mut pool) = STAGING.try_lock() {
@@ -63,9 +67,13 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
     }
 }
 
-fn spares(memory: Option<[u64; 4]>, keep: bool) -> usize {
+fn spares(memory: Option<[u64; 4]>, keep: bool, pressure: bool) -> usize {
+    if pressure {
+        return 0;
+    }
     match memory {
-        Some([budget, used, ..]) if keep && u128::from(used) * 100 < u128::from(budget) * 85 => SPARE_KEPT,
+        Some([budget, used, ..]) if budget > 0 && u128::from(used) * 100 >= u128::from(budget) * 82 => 0,
+        Some([budget, used, ..]) if keep && u128::from(used) * 100 < u128::from(budget) * 82 => SPARE_KEPT,
         _ => SPARE,
     }
 }
@@ -128,44 +136,57 @@ impl Ripe {
 static UNRIPE: AtomicU64 = AtomicU64::new(0);
 
 /// The free ranges of a block: start and length, never two that touch.
-struct Ranges(BTreeMap<u64, u64>);
+struct Ranges {
+    map: BTreeMap<u64, u64>,
+    bytes: u64,
+}
 
 impl Ranges {
     fn new(size: u64) -> Ranges {
-        Ranges(BTreeMap::from([(0, size)]))
+        Ranges { map: BTreeMap::from([(0, size)]), bytes: size }
+    }
+
+    fn can_take(&self, len: u64, align: u64) -> bool {
+        self.bytes >= len
+            && self.map.iter().any(|(&start, &size)| {
+                let at = start.next_multiple_of(align);
+                at + len <= start + size
+            })
     }
 
     /// The lowest place for `len` bytes at a multiple of `align`.
     fn take(&mut self, len: u64, align: u64) -> Option<u64> {
-        let (start, size, at) = self.0.iter().find_map(|(&start, &size)| {
+        let (start, size, at) = self.map.iter().find_map(|(&start, &size)| {
             let at = start.next_multiple_of(align);
             (at + len <= start + size).then_some((start, size, at))
         })?;
-        self.0.remove(&start);
+        self.map.remove(&start);
         if at > start {
-            self.0.insert(start, at - start);
+            self.map.insert(start, at - start);
         }
         if at + len < start + size {
-            self.0.insert(at + len, start + size - at - len);
+            self.map.insert(at + len, start + size - at - len);
         }
+        self.bytes -= len;
         Some(at)
     }
 
     fn give(&mut self, mut start: u64, mut len: u64) {
-        if let Some((&before, &size)) = self.0.range(..start).next_back()
+        self.bytes += len;
+        if let Some((&before, &size)) = self.map.range(..start).next_back()
             && before + size == start
         {
-            self.0.remove(&before);
+            self.map.remove(&before);
             (start, len) = (before, len + size);
         }
-        if let Some(size) = self.0.remove(&(start + len)) {
+        if let Some(size) = self.map.remove(&(start + len)) {
             len += size;
         }
-        self.0.insert(start, len);
+        self.map.insert(start, len);
     }
 
     fn whole(&self, size: u64) -> bool {
-        self.0.get(&0) == Some(&size)
+        self.map.get(&0) == Some(&size)
     }
 }
 
@@ -228,16 +249,20 @@ impl<B: Clone> Pool<B> {
             return None;
         }
         self.rested(now);
-        let mut found = None;
-        for (i, block) in self.blocks.iter_mut().enumerate() {
+        // Best-fit / fullest-block-first: pack into the ripe block with the
+        // fewest free bytes left that still fits `(len, align)`, so sparse
+        // 64 MiB blocks drain to `whole(BLOCK)` and can be reclaimed.
+        let mut best: Option<(usize, u64)> = None;
+        for (i, block) in self.blocks.iter().enumerate() {
             if let Some(block) = block
                 && ripe.is(block)
-                && let Some(start) = block.free.take(len, align)
+                && block.free.can_take(len, align)
+                && best.is_none_or(|(_, free_bytes)| block.free.bytes < free_bytes)
             {
-                found = Some((i, start));
-                break;
+                best = Some((i, block.free.bytes));
             }
         }
+        let mut found = best.and_then(|(i, _)| Some((i, self.blocks[i].as_mut()?.free.take(len, align)?)));
         if found.is_none() && ripe.ahead > 0 {
             // The one that has been there the longest.
             let mut unripe: Vec<(u64, usize)> =
@@ -744,10 +769,39 @@ mod tests {
 
     #[test]
     fn empty_blocks_stay_while_the_card_has_room() {
-        assert_eq!(spares(Some([100, 84, 0, 0]), true), SPARE_KEPT);
-        assert_eq!(spares(Some([100, 85, 0, 0]), true), SPARE);
-        assert_eq!(spares(Some([100, 10, 0, 0]), false), SPARE);
-        assert_eq!(spares(None, true), SPARE);
+        assert_eq!(spares(Some([100, 81, 0, 0]), true, false), SPARE_KEPT);
+        assert_eq!(spares(Some([100, 82, 0, 0]), true, false), 0);
+        assert_eq!(spares(Some([100, 85, 0, 0]), false, false), 0);
+        assert_eq!(spares(Some([100, 10, 0, 0]), false, false), SPARE);
+        assert_eq!(spares(Some([100, 10, 0, 0]), false, true), 0);
+        assert_eq!(spares(None, true, false), SPARE);
+        assert_eq!(spares(None, false, true), 0);
+    }
+
+    #[test]
+    fn fullest_ripe_block_is_filled_first_so_sparse_blocks_drain() {
+        let mut pool: Pool<u32> = Pool::new(SPARE_KEPT);
+        let next = std::cell::Cell::new(0u32);
+        let make = || {
+            next.set(next.get() + 1);
+            Some(next.get())
+        };
+        // Fill block 0 completely with two halves, and block 1 past half.
+        let (a0, m0, _) = pool.take(BLOCK / 2, 65536, 0, &make).unwrap();
+        let (a1, _, _) = pool.take(BLOCK / 2, 65536, 0, &make).unwrap();
+        assert_eq!((a0.block, a1.block, m0), (0, 0, 1));
+        let (_b0, m1, _) = pool.take(BLOCK / 2, 65536, 0, &make).unwrap();
+        let (_b1, _, _) = pool.take(BLOCK / 4, 65536, 0, &make).unwrap();
+        assert_eq!(m1, 2);
+        // Free most of block 0 (`a1`, leaving 32 MiB free in block 0 vs 16 MiB free in block 1).
+        pool.give(a1, 0);
+        // A new 64 KiB allocation after `REST` goes into block 1 (fuller), letting block 0 drain.
+        let (small, m_small, _) = pool.take(65536, 65536, REST, &make).unwrap();
+        assert_eq!((small.block, m_small), (1, 2));
+        pool.give(a0, REST);
+        pool.reclaim(2 * REST, 0, true);
+        assert!(pool.blocks[0].is_none(), "drained sparse block is reclaimed");
+        assert_eq!(pool.blocks(), 1);
     }
 
     #[test]

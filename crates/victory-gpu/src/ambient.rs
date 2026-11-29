@@ -224,7 +224,7 @@ Texture2D<float> depth : register(t0);
 // light at each of the 25 places of a cell the keep reads (x; y: written).
 #define SHARES (2 * CELLS + 1)
 RWStructuredBuffer<float4> cells : register(u1);
-// Three a point: red, green and blue, each a mean and a direction.
+// Four a point: red, green and blue (each a mean and a direction), then depth z.
 RWStructuredBuffer<float4> points : register(u2);
 static const float3 LUMA = float3(0.2126, 0.7152, 0.0722);
 
@@ -303,10 +303,11 @@ void gather(uint3 at : SV_DispatchThreadID) {
     whole = max(whole, 1e-6);
     light /= whole;
     toward /= whole;
-    uint at0 = (at.y * PX + at.x) * 3;
+    uint at0 = (at.y * PX + at.x) * 4;
     points[at0] = float4(red / whole - light.r * toward, light.r);
     points[at0 + 1] = float4(green / whole - light.g * toward, light.g);
     points[at0 + 2] = float4(blue / whole - light.b * toward, light.b);
+    points[at0 + 3] = float4(p.z, 0.0, 0.0, 0.0);
 }
 #endif
 
@@ -322,7 +323,7 @@ void clear_air(uint3 at : SV_DispatchThreadID) {
     scattered.GetDimensions(w, h, d);
     if (at.x >= w || at.y >= h || at.z >= d) return;
     uint2 q = min(uint2((float2(at.xy) + 0.5) / float2(w, h) * float2(PX, PY)), uint2(PX - 1, PY - 1));
-    uint at0 = (q.y * PX + q.x) * 3;
+    uint at0 = (q.y * PX + q.x) * 4;
     float3 seen_there = float3(points[at0].w, points[at0 + 1].w, points[at0 + 2].w);
     float far = float(at.z) / float(d);
     float cap = air * lerp(dot(cells[CELLS].rgb, LUMA), dot(seen_there, LUMA), far);
@@ -364,10 +365,10 @@ void reflect_light(uint3 at : SV_DispatchThreadID) {
     float sum = 0;
     for (int k = 0; k < 4; k++) {
         int2 q = clamp(g0 + int2(k & 1, k >> 1), int2(0, 0), int2(PX, PY) - 1);
-        float z = seen(int2((float2(q) + 0.5) * size / float2(PX, PY)), size).z;
+        uint at0 = (q.y * PX + q.x) * 4;
+        float z = points[at0 + 3].x;
         float2 b = float2(k & 1 ? f.x : 1 - f.x, k >> 1 ? f.y : 1 - f.y);
         float wgt = (b.x * b.y + 1e-3) / (0.02 + abs(z - c.z) / c.z);
-        uint at0 = (q.y * PX + q.x) * 3;
         sr += wgt * points[at0];
         sg += wgt * points[at0 + 1];
         sb += wgt * points[at0 + 2];
@@ -417,20 +418,21 @@ void raise(uint3 at : SV_DispatchThreadID) {
     if (dot(n, c) > 0.0) n = -n;
     // How open it is (as in beloooo's cd9f78ce).
     float open = 1.0;
-    float px = min(radius * size.y / (2.0 * tan_y * c.z), 128.0);
+    float px = min(radius * size.y / (2.0 * tan_y * c.z), 64.0);
     float noise = frac(52.9829189 * frac(dot(float2(p), float2(0.06711056, 0.00583715))));
     if (strength > 0.0 && px >= 1.5 && c.z < 400.0) {
         float sum = 0.0;
-        const int N = 12;
+        const int N = 6;
+        [unroll]
         for (int i = 0; i < N; i++) {
             float a = i * 2.399963 + noise * 6.2831853;
             float2 o = float2(cos(a), sin(a)) * (sqrt((i + 0.5) / N) * px);
             float3 v = seen(p + int2(round(o)), size) - c;
             float vv = dot(v, v);
             float over = dot(v, n) - 0.004 * c.z - 0.005;
-            sum += max(over, 0.0) / sqrt(vv + 1e-6) * saturate(1.0 - vv / (radius * radius));
+            sum += max(over, 0.0) * rsqrt(vv + 1e-6) * saturate(1.0 - vv / (radius * radius));
         }
-        open = saturate(1.0 - strength * 2.0 * sum / N);
+        open = max(saturate(1.0 - strength * 2.0 * sum / N), 0.24);
     }
     float3 found;
     if (constant > 0.0) {
@@ -445,12 +447,13 @@ void raise(uint3 at : SV_DispatchThreadID) {
     float2 f = g - float2(g0);
     float4 sr = 0, sg = 0, sb = 0;
     float sum = 0;
+    [unroll]
     for (int k = 0; k < 4; k++) {
         int2 q = clamp(g0 + int2(k & 1, k >> 1), int2(0, 0), int2(PX, PY) - 1);
-        float z = seen(int2((float2(q) + 0.5) * size / float2(PX, PY)), size).z;
+        uint at0 = (q.y * PX + q.x) * 4;
+        float z = points[at0 + 3].x;
         float2 b = float2(k & 1 ? f.x : 1 - f.x, k >> 1 ? f.y : 1 - f.y);
         float w = (b.x * b.y + 1e-3) / (0.02 + abs(z - c.z) / c.z);
-        uint at0 = (q.y * PX + q.x) * 3;
         sr += w * points[at0];
         sg += w * points[at0 + 1];
         sb += w * points[at0 + 2];
@@ -458,9 +461,18 @@ void raise(uint3 at : SV_DispatchThreadID) {
     }
     float3 all = float3(sr.w, sg.w, sb.w) / sum;
     found = all + 1.2 * float3(dot(sr.xyz, n), dot(sg.xyz, n), dot(sb.xyz, n)) / sum;
-    found = clamp(found, 0.2 * all, 2.5 * all);
+    found = clamp(found, 0.32 * all, 2.5 * all);
     found = lerp(found, cells[CELLS].rgb, 0.2) * level * open;
     float3 was = unpack(light[p]);
+    // Magenta/violet garbage the probes' memory held (green far under red and
+    // blue): dropped, as VIctory-Belobug-AMD does (ambient.rs, "Filter magenta
+    // garbage probes"). Seen on an RTX 5080 as a purple-blue glow on a lit
+    // sheet of paper in the prison cell; not an AMD-only fault.
+    if (was.g < 0.5 * min(was.r, was.b) && max(was.r, was.b) > 0.02) was = 0.0;
+    // And the bluer kind of it (blue over 2.5x green and over red): left as
+    // a faint violet by the line above. The sky's light keeps green above
+    // 0.4x blue, sunsets keep blue low, so neither is touched.
+    if (was.b > 2.5 * was.g && was.b > was.r && was.b > 0.02) was = 0.0;
     // What the program left counts as far as it can be true: the sky's light
     // outdoors, not the blocks of other memory.
     float top = max(dot(found, LUMA) * most, 1e-6);
@@ -487,7 +499,7 @@ void raise(uint3 at : SV_DispatchThreadID) {
 /// Bytes of the cells' buffer and of the points'.
 const CELLS: u64 = 64 * 36;
 const CELL_BYTES: u64 = (2 * CELLS + 1 + 25 * CELLS) * 16;
-const POINT_BYTES: u64 = 160 * 90 * 48;
+const POINT_BYTES: u64 = 160 * 90 * 64;
 
 struct Pass {
     root: ID3D12RootSignature,
@@ -556,22 +568,42 @@ fn pass() -> Option<&'static Pass> {
     .as_ref()
 }
 
-fn uav_barrier(list: &ID3D12GraphicsCommandList) {
-    let barrier = D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() };
-    // SAFETY: an open list; the barrier names no resource.
+fn uav_barrier_on(list: &ID3D12GraphicsCommandList, resource: Option<&ID3D12Resource>) {
+    let barrier = D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                // SAFETY: borrowed COM pointer valid for the duration of `ResourceBarrier`.
+                pResource: unsafe {
+                    match resource {
+                        Some(r) => std::mem::transmute_copy(r),
+                        None => std::mem::ManuallyDrop::new(None),
+                    }
+                },
+            }),
+        },
+    };
+    // SAFETY: an open list and live resource (or null global UAV barrier).
     unsafe { list.ResourceBarrier(&[barrier]) };
 }
+
+static LAST_GATHER: Mutex<(u64, usize, usize)> = Mutex::new((u64::MAX, usize::MAX, usize::MAX));
 
 /// Whether the light of a frame has been kept: the estimate has something
 /// to begin with.
 static KEPT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// What the passes read and write, as views in the heap the list has set.
-pub(crate) struct Views {
+pub(crate) struct Views<'a> {
     /// The image the title's program just wrote.
     pub(crate) image: D3D12_GPU_DESCRIPTOR_HANDLE,
+    /// Backing host resource of `image`, for resource-scoped UAV barriers.
+    pub(crate) image_resource: Option<&'a ID3D12Resource>,
     /// The scene's depth, for [`Role::Resolve`].
     pub(crate) depth: D3D12_GPU_DESCRIPTOR_HANDLE,
+    /// Raw pointer identity of `depth`'s backing `ID3D12Resource` (`0` if unknown).
+    pub(crate) depth_resource_ptr: usize,
     /// The size of the image, and how many slices it has.
     pub(crate) size: [u32; 2],
     pub(crate) slices: u32,
@@ -669,7 +701,7 @@ pub(crate) fn note_miss(note: MissNote) {
 /// After the title's program of that role, in `list` with the program's view
 /// heap set. Replaces the list's compute root signature and pipeline; false
 /// if it recorded nothing.
-pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
+pub(crate) fn after(list: &HostList, role: Role, views: &Views<'_>) -> bool {
     use std::sync::atomic::Ordering;
     let Some(pass) = pass() else {
         return false;
@@ -721,38 +753,58 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     // program has just used both views, so their textures are in the states
     // these views need; buffers the list keeps.
     unsafe {
-        uav_barrier(l);
+        // Sync against the title program's just-written UAV (`views.image`),
+        // then use resource-scoped UAV barriers on `cells` and `points` so
+        // unrelated GPU waves on the card are not drained.
+        uav_barrier_on(l, views.image_resource);
         l.SetComputeRootSignature(&pass.root);
         l.SetComputeRoot32BitConstants(0, 12, words.as_ptr().cast(), 0);
         l.SetComputeRootDescriptorTable(1, views.depth);
         l.SetComputeRootDescriptorTable(2, views.image);
         l.SetComputeRootUnorderedAccessView(3, pass.cells.GetGPUVirtualAddress());
         l.SetComputeRootUnorderedAccessView(4, pass.points.GetGPUVirtualAddress());
-        let run = |pso: &ID3D12PipelineState, x, y, z| {
+        let run_on = |pso: &ID3D12PipelineState, x, y, z, res: Option<&ID3D12Resource>| {
             l.SetPipelineState(pso);
             l.Dispatch(x, y, z);
-            uav_barrier(l);
+            uav_barrier_on(l, res);
+        };
+        let ensure_points = || {
+            let depth_key = if views.depth_resource_ptr != 0 {
+                views.depth_resource_ptr
+            } else {
+                views.depth.ptr as usize
+            };
+            let list_key = windows::core::Interface::as_raw(l) as usize;
+            let cur = (crate::frame::current(), list_key, depth_key);
+            let mut last = LAST_GATHER.lock().unwrap_or_else(|e| e.into_inner());
+            if *last != cur {
+                *last = cur;
+                run_on(&pass.place, 8, 9, 1, Some(&pass.cells));
+                run_on(&pass.gather, 20, 45, 1, Some(&pass.points));
+            }
         };
         match role {
             Role::Radiance => {
-                run(&pass.keep, 8, 9, 1);
-                run(&pass.mean, 1, 1, 1);
+                run_on(&pass.keep, 8, 9, 1, Some(&pass.cells));
+                run_on(&pass.mean, 1, 1, 1, Some(&pass.cells));
                 KEPT.store(true, Ordering::Relaxed);
             }
-            Role::Air => run(&pass.air, views.size[0].div_ceil(8), views.size[1].div_ceil(8), views.slices.div_ceil(2)),
+            Role::Air => run_on(
+                &pass.air,
+                views.size[0].div_ceil(8),
+                views.size[1].div_ceil(8),
+                views.slices.div_ceil(2),
+                views.image_resource,
+            ),
             Role::Resolve => {
                 if constant == 0.0 {
-                    run(&pass.place, 8, 9, 1);
-                    run(&pass.gather, 20, 45, 1);
+                    ensure_points();
                 }
-                run(&pass.raise, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
+                run_on(&pass.raise, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1, views.image_resource);
             }
             Role::Miss => {
-                // The points afresh, from this frame's depth: the diffuse
-                // stand-in makes them later in the frame.
-                run(&pass.place, 8, 9, 1);
-                run(&pass.gather, 20, 45, 1);
-                run(&pass.reflect, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
+                ensure_points();
+                run_on(&pass.reflect, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1, views.image_resource);
             }
         }
     }

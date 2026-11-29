@@ -173,6 +173,15 @@ pub(crate) enum Verdict {
     Apart,
 }
 
+/// Effective rebind counts for an indirect execution of `kind`: mesh shaders
+/// (`kind == 10`) never read input-assembler vertex or index buffers, so IA
+/// vertex/index rebinds do not separate adjacent indirect mesh dispatches.
+#[inline]
+pub(crate) fn rebinds_for_kind(rebinds: [u64; 2], ia_rebinds: u64, kind: u32) -> [u64; 2] {
+    const MESH: u32 = 10;
+    [rebinds[0], rebinds[1].wrapping_add(if kind == MESH { 0 } else { ia_rebinds })]
+}
+
 /// The rules (the module's): whether `call` joins `run`, the list's run
 /// when the call came.
 pub(crate) fn verdict(run: Option<&Run>, call: &Call) -> Verdict {
@@ -384,5 +393,26 @@ mod tests {
         let run = Run::of(&call(3, 0), 8);
         let other = Call { kind: DRAW, clamped: true, single: false, epoch: 9, buffer: 0x200, ..call(4, 5) };
         assert_eq!(verdict(Some(&run), &other), Verdict::Between);
+    }
+
+    #[test]
+    fn ia_rebinds_keep_draws_apart_but_let_mesh_dispatches_join() {
+        const INDEXED: u32 = 1;
+        const MESH: u32 = 10;
+
+        for kind in [DRAW, INDEXED] {
+            let first = Call { kind, rebinds: rebinds_for_kind([2, 5], 3, kind), ..call(3, 0) };
+            let run = Run::of(&first, 7);
+            let second = Call { kind, rebinds: rebinds_for_kind([2, 5], 4, kind), ..call(3, 1) };
+            assert_eq!(verdict(Some(&run), &second), Verdict::Rebound);
+        }
+
+        let first_mesh = Call { kind: MESH, rebinds: rebinds_for_kind([2, 5], 3, MESH), ..call(3, 0) };
+        let run = Run::of(&first_mesh, 7);
+        let second_mesh = Call { kind: MESH, rebinds: rebinds_for_kind([2, 5], 9, MESH), ..call(3, 1) };
+        assert_eq!(verdict(Some(&run), &second_mesh), Verdict::Joins);
+        // Non-IA root rebinds still keep mesh dispatches apart.
+        let rebound_mesh = Call { kind: MESH, rebinds: rebinds_for_kind([2, 6], 9, MESH), ..call(3, 1) };
+        assert_eq!(verdict(Some(&run), &rebound_mesh), Verdict::Rebound);
     }
 }

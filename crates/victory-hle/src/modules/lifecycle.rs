@@ -13,7 +13,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
-use windows_sys::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows_sys::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
 use windows_sys::Win32::UI::WindowsAndMessaging::{self as wm, HMENU};
 use windows_sys::core::{PCSTR, PCWSTR, w};
@@ -96,6 +97,327 @@ pub extern "system" fn UnregisterAppConstrainedChangeNotification(registration: 
 /// The window procedure a title window had before ours.
 const TITLE_PROC: PCWSTR = w!("victory.wndproc");
 
+/// Property on a fullscreen title window holding its pillarbox/letterbox backdrop `HWND`.
+const BACKDROP_PROP: PCWSTR = w!("victory.backdrop.hwnd");
+
+/// Window class of the pure-black fullscreen backdrop window.
+const BACKDROP_CLASS: PCWSTR = w!("victory.backdrop");
+
+/// Fullscreen, the English keyboard and the mouse capture are asked for
+/// (`=1`, or the F1 menu): left unset, the window and input stay as before.
+pub(super) fn enabled(name: &str) -> bool {
+    std::env::var_os(name).is_some_and(|v| v == "1")
+}
+
+fn monitor_rect(hwnd: HWND) -> RECT {
+    const MONITOR_DEFAULTTONEAREST: u32 = 2;
+    #[repr(C)]
+    struct MonitorInfo {
+        size: u32,
+        monitor: RECT,
+        work: RECT,
+        flags: u32,
+    }
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn MonitorFromWindow(hwnd: HWND, flags: u32) -> *mut c_void;
+        fn GetMonitorInfoW(monitor: *mut c_void, info: *mut MonitorInfo) -> i32;
+    }
+    // SAFETY: `MonitorFromWindow` accepts any `HWND`; `info.size` is set to `sizeof(MONITORINFO)`.
+    unsafe {
+        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        if !monitor.is_null() {
+            let mut info = MonitorInfo {
+                size: size_of::<MonitorInfo>() as u32,
+                monitor: RECT::default(),
+                work: RECT::default(),
+                flags: 0,
+            };
+            if GetMonitorInfoW(monitor, &mut info) != 0
+                && info.monitor.right > info.monitor.left
+                && info.monitor.bottom > info.monitor.top
+            {
+                return info.monitor;
+            }
+        }
+        RECT {
+            left: 0,
+            top: 0,
+            right: wm::GetSystemMetrics(wm::SM_CXSCREEN),
+            bottom: wm::GetSystemMetrics(wm::SM_CYSCREEN),
+        }
+    }
+}
+
+/// Computes `(fx, fy, fw, fh)` for borderless fullscreen on `monitor`.
+/// Preserves `(orig_width, orig_height)` aspect ratio and centers inside
+/// `monitor` unless `res` (`VICTORY_FULLSCREEN_RES`) is set or `stretch`
+/// (`VICTORY_FULLSCREEN_STRETCH=1`) is requested.
+fn fullscreen_bounds(
+    monitor: &RECT,
+    orig_width: i32,
+    orig_height: i32,
+    res: Option<(i32, i32)>,
+    stretch: bool,
+) -> (i32, i32, i32, i32) {
+    let mw = monitor.right - monitor.left;
+    let mh = monitor.bottom - monitor.top;
+    if let Some((rw, rh)) = res {
+        return (monitor.left, monitor.top, rw, rh);
+    }
+    if stretch || orig_width <= 0 || orig_height <= 0 || mw <= 0 || mh <= 0 {
+        return (monitor.left, monitor.top, mw, mh);
+    }
+    let lhs = i64::from(mw) * i64::from(orig_height);
+    let rhs = i64::from(mh) * i64::from(orig_width);
+    let (fw, fh) = if lhs == rhs {
+        (mw, mh)
+    } else if lhs > rhs {
+        let fw = ((rhs + i64::from(orig_height) / 2) / i64::from(orig_height)) as i32;
+        (fw.clamp(1, mw), mh)
+    } else {
+        let fh = ((lhs + i64::from(orig_width) / 2) / i64::from(orig_width)) as i32;
+        (mw, fh.clamp(1, mh))
+    };
+    let fx = monitor.left + (mw - fw) / 2;
+    let fy = monitor.top + (mh - fh) / 2;
+    (fx, fy, fw, fh)
+}
+
+extern "system" fn backdrop_proc(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    const WM_MOUSEACTIVATE_MSG: u32 = 0x0021;
+    const MA_NOACTIVATEANDEAT_RES: LRESULT = 4;
+    if message == WM_MOUSEACTIVATE_MSG {
+        return MA_NOACTIVATEANDEAT_RES;
+    }
+    // SAFETY: default procedure for our inert backdrop window.
+    unsafe { wm::DefWindowProcW(hwnd, message, wparam, lparam) }
+}
+
+fn create_backdrop(monitor: &RECT) -> HWND {
+    const BLACK_BRUSH: i32 = 4;
+    #[repr(C)]
+    struct WndClassExW {
+        size: u32,
+        style: u32,
+        wnd_proc: Option<extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT>,
+        cls_extra: i32,
+        wnd_extra: i32,
+        instance: HINSTANCE,
+        icon: *mut c_void,
+        cursor: *mut c_void,
+        background: *mut c_void,
+        menu_name: PCWSTR,
+        class_name: PCWSTR,
+        icon_sm: *mut c_void,
+    }
+    #[link(name = "gdi32")]
+    unsafe extern "system" {
+        fn GetStockObject(kind: i32) -> *mut c_void;
+    }
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn RegisterClassExW(class: *const WndClassExW) -> u16;
+    }
+    static REGISTER: std::sync::Once = std::sync::Once::new();
+    REGISTER.call_once(|| {
+        // SAFETY: `WndClassExW` matches Win32 `WNDCLASSEXW` and references a
+        // static wide class name and the stock black brush.
+        unsafe {
+            let wc = WndClassExW {
+                size: size_of::<WndClassExW>() as u32,
+                style: 0,
+                wnd_proc: Some(backdrop_proc),
+                cls_extra: 0,
+                wnd_extra: 0,
+                instance: std::ptr::null_mut(),
+                icon: std::ptr::null_mut(),
+                cursor: std::ptr::null_mut(),
+                background: GetStockObject(BLACK_BRUSH),
+                menu_name: std::ptr::null(),
+                class_name: BACKDROP_CLASS,
+                icon_sm: std::ptr::null_mut(),
+            };
+            let _ = RegisterClassExW(&wc);
+        }
+    });
+    let mw = monitor.right - monitor.left;
+    let mh = monitor.bottom - monitor.top;
+    // SAFETY: unowned top-level popup (`parent` = null so `GetParent` never
+    // returns an owner and `capture_mouse` stays unaffected).
+    unsafe {
+        wm::CreateWindowExW(
+            wm::WS_EX_NOACTIVATE | wm::WS_EX_TOOLWINDOW | wm::WS_EX_TRANSPARENT,
+            BACKDROP_CLASS,
+            w!(""),
+            wm::WS_POPUP,
+            monitor.left,
+            monitor.top,
+            mw,
+            mh,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null(),
+        )
+    }
+}
+
+fn sync_backdrop(hwnd: HWND, show: bool) {
+    // SAFETY: runs on the window's thread; `backdrop` is our unowned popup.
+    unsafe {
+        let backdrop = wm::GetPropW(hwnd, BACKDROP_PROP) as HWND;
+        if backdrop.is_null() {
+            return;
+        }
+        if show && wm::IsIconic(hwnd) == 0 {
+            let rc = monitor_rect(hwnd);
+            wm::SetWindowPos(
+                backdrop,
+                hwnd,
+                rc.left,
+                rc.top,
+                rc.right - rc.left,
+                rc.bottom - rc.top,
+                wm::SWP_NOACTIVATE | wm::SWP_SHOWWINDOW,
+            );
+        } else {
+            wm::ShowWindow(backdrop, wm::SW_HIDE);
+        }
+    }
+}
+
+fn fullscreen(hwnd: HWND, orig_width: i32, orig_height: i32) {
+    if !enabled("VICTORY_FULLSCREEN") {
+        return;
+    }
+    let rc_monitor = monitor_rect(hwnd);
+    let mw = rc_monitor.right - rc_monitor.left;
+    let mh = rc_monitor.bottom - rc_monitor.top;
+    let res = std::env::var("VICTORY_FULLSCREEN_RES")
+        .ok()
+        .as_deref()
+        .and_then(parse_window_limit);
+    let stretch = enabled("VICTORY_FULLSCREEN_STRETCH");
+    let (fx, fy, fw, fh) = fullscreen_bounds(&rc_monitor, orig_width, orig_height, res, stretch);
+    // SAFETY: this thread owns the newly created top-level window.
+    unsafe {
+        let style = wm::GetWindowLongW(hwnd, wm::GWL_STYLE) as u32;
+        let ex = wm::GetWindowLongW(hwnd, wm::GWL_EXSTYLE) as u32;
+        wm::SetWindowLongW(hwnd, wm::GWL_STYLE, ((style & !wm::WS_OVERLAPPEDWINDOW) | wm::WS_POPUP) as i32);
+        wm::SetWindowLongW(hwnd, wm::GWL_EXSTYLE, (ex & !(wm::WS_EX_CLIENTEDGE | wm::WS_EX_WINDOWEDGE | wm::WS_EX_DLGMODALFRAME | wm::WS_EX_STATICEDGE)) as i32);
+        wm::SetWindowPos(hwnd, std::ptr::null_mut(), fx, fy, fw, fh,
+            wm::SWP_FRAMECHANGED | wm::SWP_NOZORDER | wm::SWP_NOACTIVATE);
+        if (fw, fh) != (mw, mh) && mw > 0 && mh > 0 && orig_width >= 640 && orig_height >= 360 {
+            let backdrop = create_backdrop(&rc_monitor);
+            if !backdrop.is_null() {
+                wm::SetPropW(hwnd, BACKDROP_PROP, backdrop);
+                if wm::IsWindowVisible(hwnd) != 0 {
+                    wm::SetWindowPos(
+                        backdrop,
+                        hwnd,
+                        rc_monitor.left,
+                        rc_monitor.top,
+                        mw,
+                        mh,
+                        wm::SWP_NOACTIVATE | wm::SWP_SHOWWINDOW,
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn english_input() {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse as kb;
+    if !enabled("VICTORY_IME_ENGLISH") {
+        return;
+    }
+    // SAFETY: enumerate loaded layouts; activate only on the window's thread.
+    unsafe {
+        static ENGLISH: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        let layout = *ENGLISH.get_or_init(|| {
+            let mut layouts = vec![std::ptr::null_mut(); kb::GetKeyboardLayoutList(0, std::ptr::null_mut()).max(0) as usize];
+            let count = kb::GetKeyboardLayoutList(layouts.len() as i32, layouts.as_mut_ptr()).max(0) as usize;
+            let found = layouts.iter().take(count).find(|&&h| h as usize & 0xffff_ffff == 0x0409_0409).copied();
+            if found.is_none() { tracing::warn!("en-US keyboard layout unavailable; keeping current input language"); }
+            found.unwrap_or(std::ptr::null_mut()) as usize
+        });
+        if layout != 0 { kb::ActivateKeyboardLayout(layout as kb::HKL, 0); }
+    }
+}
+
+#[derive(Default)]
+struct MouseCapture {
+    window: usize,
+    center: (i32, i32),
+    reference: Option<(i32, i32)>,
+    hidden: i32,
+}
+static MOUSE_CAPTURE: std::sync::LazyLock<Mutex<MouseCapture>> =
+    std::sync::LazyLock::new(|| Mutex::new(MouseCapture::default()));
+
+fn capture_mouse(hwnd: HWND, active: bool) {
+    if !enabled("VICTORY_MOUSE_CAPTURE") { return; }
+    let mut state = MOUSE_CAPTURE.lock().unwrap_or_else(|e| e.into_inner());
+    // SAFETY: runs on the window thread; local geometry, balanced cursor count.
+    unsafe {
+        if active && !wm::GetParent(hwnd).is_null() { return; }
+        let active = active && wm::GetForegroundWindow() == hwnd && wm::IsIconic(hwnd) == 0;
+        if !active {
+            if state.window == hwnd as usize {
+                wm::ClipCursor(std::ptr::null());
+                for _ in 0..state.hidden { wm::ShowCursor(1); }
+                *state = MouseCapture::default();
+            }
+            return;
+        }
+        if state.window != 0 && state.window != hwnd as usize { return; }
+        let (mut area, mut origin) = (RECT::default(), POINT::default());
+        if wm::GetClientRect(hwnd, &mut area) == 0 || ClientToScreen(hwnd, &mut origin) == 0
+            || area.right <= 0 || area.bottom <= 0 { return; }
+        let center = (origin.x + area.right / 2, origin.y + area.bottom / 2);
+        area.left += origin.x; area.right += origin.x;
+        area.top += origin.y; area.bottom += origin.y;
+        if wm::ClipCursor(&area) == 0 { return; }
+        if state.window == 0 {
+            state.hidden = 1 + (wm::ShowCursor(0) + 1).max(0);
+            for _ in 1..state.hidden { wm::ShowCursor(0); }
+        }
+        if state.center != center { state.reference = None; }
+        state.window = hwnd as usize;
+        state.center = center;
+    }
+}
+
+pub(super) fn captured_mouse_delta() -> Option<(i64, i64)> {
+    if !enabled("VICTORY_MOUSE_CAPTURE") { return None; }
+    let mut state = MOUSE_CAPTURE.lock().unwrap_or_else(|e| e.into_inner());
+    // SAFETY: sampling and warping serialize with capture/focus messages.
+    unsafe {
+        if state.window == 0 || wm::GetForegroundWindow() as usize != state.window { return None; }
+        let mut point = POINT::default();
+        if wm::GetCursorPos(&mut point) == 0 { state.reference = None; return None; }
+        let point = (point.x, point.y);
+        let warp = std::env::var_os("VICTORY_MOUSE_WARP").is_some_and(|v| v == "1");
+        let warped = (warp && wm::SetCursorPos(state.center.0, state.center.1) != 0)
+            .then_some(state.center);
+        Some(mouse_motion(&mut state.reference, point, warped))
+    }
+}
+
+fn mouse_motion(reference: &mut Option<(i32, i32)>, point: (i32, i32), warped: Option<(i32, i32)>) -> (i64, i64) {
+    let delta = reference.map_or((0, 0), |(x, y)|
+        (i64::from(point.0) - i64::from(x), i64::from(point.1) - i64::from(y)));
+    *reference = Some(warped.unwrap_or(point));
+    delta
+}
+
 pub extern "system" fn CreateWindowExW(
     ex_style: u32,
     class: PCWSTR,
@@ -110,14 +432,16 @@ pub extern "system" fn CreateWindowExW(
     instance: HINSTANCE,
     param: *const c_void,
 ) -> HWND {
-    let (x, y, width, height) = fit(parent, x, y, width, height);
+    let frame = window_frame(style, ex_style, !menu.is_null());
+    let (orig_width, orig_height) = client_size_of_request(width, height, frame);
+    let (x, y, width, height) = fit(parent, frame, x, y, width, height);
     // SAFETY: the title's own arguments, forwarded (the size fitted).
     let hwnd = unsafe {
         wm::CreateWindowExW(
             ex_style, class, name, style, x, y, width, height, parent, menu, instance, param,
         )
     };
-    hook(hwnd);
+    hook(hwnd, orig_width, orig_height);
     hwnd
 }
 
@@ -136,34 +460,115 @@ pub extern "system" fn CreateWindowExA(
     instance: HINSTANCE,
     param: *const c_void,
 ) -> HWND {
-    let (x, y, width, height) = fit(parent, x, y, width, height);
+    let frame = window_frame(style, ex_style, !menu.is_null());
+    let (orig_width, orig_height) = client_size_of_request(width, height, frame);
+    let (x, y, width, height) = fit(parent, frame, x, y, width, height);
     // SAFETY: the title's own arguments, forwarded (the size fitted).
     let hwnd = unsafe {
         wm::CreateWindowExA(
             ex_style, class, name, style, x, y, width, height, parent, menu, instance, param,
         )
     };
-    hook(hwnd);
+    hook(hwnd, orig_width, orig_height);
     hwnd
+}
+
+fn window_frame(style: u32, ex_style: u32, has_menu: bool) -> (i32, i32) {
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn AdjustWindowRectEx(rect: *mut RECT, style: u32, menu: i32, ex_style: u32) -> i32;
+    }
+    if style & wm::WS_POPUP != 0 {
+        return (0, 0);
+    }
+    let mut frame = RECT::default();
+    // SAFETY: `frame` is a zeroed stack `RECT`.
+    if unsafe { AdjustWindowRectEx(&mut frame, style, i32::from(has_menu), ex_style) } == 0 {
+        return (0, 0);
+    }
+    ((frame.right - frame.left).max(0), (frame.bottom - frame.top).max(0))
+}
+
+fn client_size_of_request(width: i32, height: i32, (fw, fh): (i32, i32)) -> (i32, i32) {
+    if (fw > 0 || fh > 0) && width > fw && height > fh {
+        let (cw, ch) = (width - fw, height - fh);
+        let unadjusted_standard = i64::from(width) * 9 == i64::from(height) * 16
+            || i64::from(width) * 3 == i64::from(height) * 4;
+        let adjusted_standard = i64::from(cw) * 9 == i64::from(ch) * 16
+            || i64::from(cw) * 3 == i64::from(ch) * 4;
+        if adjusted_standard && !unadjusted_standard {
+            return (cw, ch);
+        }
+    }
+    (width, height)
+}
+
+fn fit_framed(
+    area: &RECT,
+    width: i32,
+    height: i32,
+    frame: (i32, i32),
+    limit: Option<(i32, i32)>,
+) -> (i32, i32) {
+    let base = fit_with_limit(area, width, height, limit);
+    let (fw, fh) = frame;
+    if base == (width, height) || (fw == 0 && fh == 0) {
+        return base;
+    }
+    let client_area = RECT {
+        left: area.left,
+        top: area.top,
+        right: area.right - fw,
+        bottom: area.bottom - fh,
+    };
+    if client_area.right <= client_area.left || client_area.bottom <= client_area.top {
+        return base;
+    }
+    let (cw, ch) = client_size_of_request(width, height, frame);
+    let max_w = limit.map_or(client_area.right - client_area.left, |(lw, _)| {
+        (client_area.right - client_area.left).min((lw - fw).max(1))
+    });
+    let max_h = limit.map_or(client_area.bottom - client_area.top, |(_, lh)| {
+        (client_area.bottom - client_area.top).min((lh - fh).max(1))
+    });
+    if cw <= 0 || ch <= 0 {
+        return base;
+    }
+    if cw <= max_w && ch <= max_h {
+        return (cw + fw, ch + fh);
+    }
+    let (fitted_cw, fitted_ch) = if i64::from(max_w) * i64::from(ch) <= i64::from(max_h) * i64::from(cw) {
+        (max_w, ((i64::from(ch) * i64::from(max_w)) / i64::from(cw)).max(1) as i32)
+    } else {
+        (((i64::from(cw) * i64::from(max_h)) / i64::from(ch)).max(1) as i32, max_h)
+    };
+    (fitted_cw + fw, fitted_ch + fh)
 }
 
 /// A console title sizes its window to its render target (
 /// the title: 3840x2160 on a Series X), which can exceed the host's screen.
 /// A top-level window larger than the work area is shrunk to fit, keeping
-/// its proportions, and centred; what it shows is scaled to it (the swap
-/// chain stretches). `VICTORY_WINDOW_MAX=WIDTHxHEIGHT` applies a smaller
-/// limit without changing the title's render targets.
-fn fit(parent: HWND, x: i32, y: i32, width: i32, height: i32) -> (i32, i32, i32, i32) {
+/// its client area's proportions, and centred; what it shows is scaled to it
+/// (the swap chain stretches). `VICTORY_WINDOW_MAX=WIDTHxHEIGHT` applies a
+/// smaller limit without changing the title's render targets.
+fn fit(
+    parent: HWND,
+    frame: (i32, i32),
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+) -> (i32, i32, i32, i32) {
     let mut area = RECT::default();
     // SAFETY: `area` receives the primary monitor's work area.
     let known =
         unsafe { wm::SystemParametersInfoW(wm::SPI_GETWORKAREA, 0, (&raw mut area).cast(), 0) };
     let limit = window_limit();
-    let fitted = fit_with_limit(&area, width, height, limit);
+    let fitted = fit_framed(&area, width, height, frame, limit);
     if !parent.is_null() || known == 0 || fitted == (width, height) {
         return (x, y, width, height);
     }
-    tracing::info!(width, height, to = ?fitted, ?limit, "title window fitted to the screen");
+    tracing::info!(width, height, to = ?fitted, ?frame, ?limit, "title window fitted to the screen");
     let (w, h) = fitted;
     let left = area.left + (area.right - area.left - w) / 2;
     let top = area.top + (area.bottom - area.top - h) / 2;
@@ -227,7 +632,7 @@ fn fit_into(area: &RECT, width: i32, height: i32) -> (i32, i32) {
 }
 
 /// Puts our procedure in front of the title's.
-fn hook(hwnd: HWND) {
+fn hook(hwnd: HWND, orig_width: i32, orig_height: i32) {
     if hwnd.is_null() {
         return;
     }
@@ -237,6 +642,11 @@ fn hook(hwnd: HWND) {
         let title = wm::GetWindowLongPtrW(hwnd, wm::GWLP_WNDPROC);
         wm::SetPropW(hwnd, TITLE_PROC, title as *mut c_void);
         wm::SetWindowLongPtrW(hwnd, wm::GWLP_WNDPROC, window_proc as *const () as isize);
+        if wm::GetParent(hwnd).is_null() {
+            fullscreen(hwnd, orig_width, orig_height);
+            english_input();
+            capture_mouse(hwnd, true);
+        }
     }
 }
 
@@ -246,6 +656,28 @@ extern "system" fn window_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    if message == wm::WM_SETFOCUS {
+        english_input();
+    }
+    match message {
+        wm::WM_KILLFOCUS | wm::WM_NCDESTROY => capture_mouse(hwnd, false),
+        wm::WM_ACTIVATE => {
+            let active = wparam & 0xffff != wm::WA_INACTIVE as usize;
+            sync_backdrop(hwnd, active);
+            capture_mouse(hwnd, active);
+        }
+        wm::WM_SIZE => {
+            if wparam == wm::SIZE_MINIMIZED as usize {
+                sync_backdrop(hwnd, false);
+            }
+            capture_mouse(hwnd, true);
+        }
+        wm::WM_SHOWWINDOW => {
+            sync_backdrop(hwnd, wparam != 0);
+        }
+        wm::WM_SETFOCUS | wm::WM_MOVE => capture_mouse(hwnd, true),
+        _ => {}
+    }
     // A user close (close button, Alt+F4, window or taskbar menu); a
     // console title never sees one, nor a WM_CLOSE from it.
     if message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_CLOSE as usize {
@@ -266,9 +698,21 @@ extern "system" fn window_proc(
         let title = wm::GetPropW(hwnd, TITLE_PROC);
         if message == wm::WM_NCDESTROY {
             wm::RemovePropW(hwnd, TITLE_PROC);
+            let backdrop = wm::GetPropW(hwnd, BACKDROP_PROP);
+            if !backdrop.is_null() {
+                wm::RemovePropW(hwnd, BACKDROP_PROP);
+                wm::DestroyWindow(backdrop as HWND);
+            }
         }
         let title = std::mem::transmute::<*mut c_void, wm::WNDPROC>(title);
-        wm::CallWindowProcW(title, hwnd, message, wparam, lparam)
+        let res = wm::CallWindowProcW(title, hwnd, message, wparam, lparam);
+        if message == wm::WM_SHOWWINDOW && wparam != 0 {
+            static FOCUSED_ONCE: AtomicBool = AtomicBool::new(false);
+            if !FOCUSED_ONCE.swap(true, Ordering::Relaxed) && wm::GetForegroundWindow() != hwnd {
+                let _ = wm::SetForegroundWindow(hwnd);
+            }
+        }
+        res
     }
 }
 
@@ -377,6 +821,8 @@ pub fn wait_for_previous() {
 }
 
 fn end() {
+    // A pad left rumbling would run on until it is switched off.
+    crate::modules::gameinput::stop_rumble();
     // Compiled host pipelines kept for the next run.
     #[cfg(windows)]
     victory_gpu::pipeline::save_pipeline_cache();
@@ -405,6 +851,19 @@ pub(crate) fn module() -> HleModule {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mouse_reference_handles_focus_reset_and_warp() {
+        if !enabled("VICTORY_MOUSE_CAPTURE") { assert_eq!(captured_mouse_delta(), None); }
+        let mut reference = None;
+        assert_eq!(mouse_motion(&mut reference, (480, 390), None), (0, 0));
+        assert_eq!(mouse_motion(&mut reference, (500, 400), None), (20, 10));
+        reference = None; // Refocus never reports motion from another application.
+        assert_eq!(mouse_motion(&mut reference, (500, 400), Some((960, 540))), (0, 0));
+        assert_eq!(mouse_motion(&mut reference, (970, 535), Some((960, 540))), (10, -5));
+        assert_eq!(mouse_motion(&mut reference, (960, 540), None), (0, 0));
+        assert_eq!(reference, Some((960, 540))); // Failed/disabled warp uses the sample.
+    }
 
     extern "system" fn noop(_: u8, _: *mut c_void) {}
 
@@ -552,6 +1011,7 @@ mod tests {
         let mut text = [0u16; 16];
         // SAFETY: our window; the buffer holds 16 characters.
         unsafe {
+            assert_eq!(wm::GetWindowLongW(hwnd, wm::GWL_STYLE) as u32 & wm::WS_POPUP != 0, enabled("VICTORY_FULLSCREEN"));
             wm::SetWindowTextW(hwnd, w!("after"));
             let n = wm::GetWindowTextW(hwnd, text.as_mut_ptr(), 16);
             assert_eq!(String::from_utf16_lossy(&text[..n as usize]), "after");
@@ -618,5 +1078,34 @@ mod tests {
         }
         let seen = COMMANDS.with(|c| c.borrow().clone());
         assert_eq!(seen, [wm::SC_MINIMIZE as usize]);
+    }
+
+    #[test]
+    fn ultrawide_fullscreen_preserves_aspect_ratio_and_centers() {
+        let ultrawide = RECT { left: 0, top: 0, right: 3440, bottom: 1440 };
+        assert_eq!(fullscreen_bounds(&ultrawide, 3840, 2160, None, false), (440, 0, 2560, 1440));
+        assert_eq!(fullscreen_bounds(&ultrawide, 2560, 1440, None, false), (440, 0, 2560, 1440));
+        assert_eq!(fullscreen_bounds(&ultrawide, 3840, 2160, None, true), (0, 0, 3440, 1440));
+        assert_eq!(fullscreen_bounds(&ultrawide, 3840, 2160, Some((2560, 1440)), false), (0, 0, 2560, 1440));
+
+        let uhd = RECT { left: 0, top: 0, right: 3840, bottom: 2160 };
+        assert_eq!(fullscreen_bounds(&uhd, 2560, 1440, None, false), (0, 0, 3840, 2160));
+
+        let tall = RECT { left: 0, top: 0, right: 1920, bottom: 1200 };
+        assert_eq!(fullscreen_bounds(&tall, 3840, 2160, None, false), (0, 60, 1920, 1080));
+
+        let secondary = RECT { left: -3440, top: 0, right: 0, bottom: 1440 };
+        assert_eq!(fullscreen_bounds(&secondary, 3840, 2160, None, false), (-3000, 0, 2560, 1440));
+    }
+
+    #[test]
+    fn framed_window_fit_preserves_client_aspect_ratio() {
+        let area = RECT { left: 0, top: 0, right: 3440, bottom: 1400 };
+        let frame = (16, 39);
+        let (w, h) = fit_framed(&area, 3840, 2160, frame, None);
+        assert_eq!((w, h), (2435, 1400));
+        assert_eq!((w - frame.0, h - frame.1), (2419, 1361));
+        assert_eq!(fit_framed(&area, 3856, 2199, frame, None), (2435, 1400));
+        assert_eq!(fit_framed(&area, 1280, 720, frame, None), (1280, 720));
     }
 }
