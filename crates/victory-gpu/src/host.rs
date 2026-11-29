@@ -10035,7 +10035,7 @@ impl Batch {
     /// `wide_each` when the batch is large enough to amortize dispatch.
     fn retain_dirty_spans(spans: &mut Vec<(std::sync::Arc<crate::shadow::Shadow>, CopyIntervals)>) -> usize {
         let all = spans.len();
-        if all < 512 || !wide_refresh() {
+        if all < 64 || !wide_refresh() {
             spans.retain(|(shadow, ivs)| {
                 if !ivs.rest.is_empty() {
                     return ivs.iter().any(|(f, t)| !shadow.nothing_new(f, t - f));
@@ -10044,7 +10044,7 @@ impl Batch {
             });
             return all - spans.len();
         }
-        const CHUNK: usize = 16;
+        const CHUNK: usize = 32;
         let shared = std::sync::Arc::new(std::mem::take(spans));
         let keep: std::sync::Arc<Vec<std::sync::atomic::AtomicBool>> = std::sync::Arc::new(
             (0..all)
@@ -10336,7 +10336,7 @@ impl Batch {
             }
             true
         };
-        if wide_refresh() && (big.len() >= 4 || (big.len() >= 2 && small.len() >= 256) || small.len() >= 512) {
+        if wide_refresh() && (big.len() >= 2 || small.len() >= 96) {
             small_pre_filtered = true;
             let shared_spans = std::sync::Arc::new(std::mem::take(&mut self.front_spans));
             let big_plans: std::sync::Arc<Vec<Mutex<Option<Vec<(usize, usize, u8)>>>>> =

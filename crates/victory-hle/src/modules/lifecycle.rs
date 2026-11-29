@@ -639,10 +639,17 @@ fn hook(hwnd: HWND, orig_width: i32, orig_height: i32) {
     // SAFETY: a window this thread just created. The title's procedure is
     // stored before ours can run.
     unsafe {
+        const BLACK_BRUSH: i32 = 4;
+        #[link(name = "gdi32")]
+        unsafe extern "system" {
+            fn GetStockObject(kind: i32) -> *mut c_void;
+        }
         let title = wm::GetWindowLongPtrW(hwnd, wm::GWLP_WNDPROC);
         wm::SetPropW(hwnd, TITLE_PROC, title as *mut c_void);
         wm::SetWindowLongPtrW(hwnd, wm::GWLP_WNDPROC, window_proc as *const () as isize);
         if wm::GetParent(hwnd).is_null() {
+            let black = GetStockObject(BLACK_BRUSH);
+            wm::SetClassLongPtrW(hwnd, wm::GCLP_HBRBACKGROUND, black as isize);
             fullscreen(hwnd, orig_width, orig_height);
             english_input();
             capture_mouse(hwnd, true);
@@ -676,6 +683,25 @@ extern "system" fn window_proc(
             sync_backdrop(hwnd, wparam != 0);
         }
         wm::WM_SETFOCUS | wm::WM_MOVE => capture_mouse(hwnd, true),
+        wm::WM_ERASEBKGND => {
+            const BLACK_BRUSH: i32 = 4;
+            #[link(name = "gdi32")]
+            unsafe extern "system" {
+                fn GetStockObject(kind: i32) -> *mut c_void;
+            }
+            #[link(name = "user32")]
+            unsafe extern "system" {
+                fn FillRect(hdc: *mut c_void, rc: *const RECT, brush: *mut c_void) -> i32;
+            }
+            let mut rect = RECT::default();
+            // SAFETY: `hwnd` is a valid window on this thread and `wparam` is the erase HDC.
+            unsafe {
+                if wm::GetClientRect(hwnd, &mut rect) != 0 {
+                    FillRect(wparam as *mut c_void, &rect, GetStockObject(BLACK_BRUSH));
+                }
+            }
+            return 1;
+        }
         _ => {}
     }
     // A user close (close button, Alt+F4, window or taskbar menu); a

@@ -30,8 +30,19 @@ use windows::core::{GUID, HRESULT, IUnknown, Interface};
 const BLOCK: u64 = 64 << 20;
 /// Blocks with nothing in them that are kept.
 const SPARE: usize = 2;
-/// The same while the card has room ([`room`]): 4 GiB of them.
-const SPARE_KEPT: usize = 64;
+/// The same while the card has room ([`room`]): default 512 MiB (8 blocks),
+/// overridable via `VICTORY_TEXTURE_POOL_SPARES` so empty slabs do not
+/// inflate DXGI usage near the eviction cliff (coasting 76667f7).
+const SPARE_KEPT: usize = 8;
+fn spare_kept() -> usize {
+    static KEPT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *KEPT.get_or_init(|| {
+        std::env::var("VICTORY_TEXTURE_POOL_SPARES")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .map_or(SPARE_KEPT, |n| n.clamp(SPARE, 64))
+    })
+}
 /// The same of blocks of staging buffers, which are the PC's memory: run
 /// crash-1 held 5.2 GB of them.
 const STAGING_KEPT: usize = 8;
@@ -39,8 +50,8 @@ const STAGING_KEPT: usize = 8;
 static SPARES: AtomicUsize = AtomicUsize::new(SPARE);
 
 /// Sets how many empty blocks stay, by the card's memory (budget and use):
-/// [`SPARE_KEPT`] below 82 % ([`crate::host::keep_freed`]), `0` at or above
-/// 82 % or under host pressure, else [`SPARE`]. Asked once a second.
+/// [`SPARE_KEPT`] below 80 % ([`crate::host::keep_freed`]), `0` at or above
+/// 80 % or under host pressure, else [`SPARE`]. Asked once a second.
 pub(crate) fn room(memory: Option<[u64; 4]>) {
     let pressure = crate::residency::pressured();
     let memory = memory.or_else(|| crate::host::host().and_then(|h| h.video_memory()));
@@ -72,8 +83,8 @@ fn spares(memory: Option<[u64; 4]>, keep: bool, pressure: bool) -> usize {
         return 0;
     }
     match memory {
-        Some([budget, used, ..]) if budget > 0 && u128::from(used) * 100 >= u128::from(budget) * 82 => 0,
-        Some([budget, used, ..]) if keep && u128::from(used) * 100 < u128::from(budget) * 82 => SPARE_KEPT,
+        Some([budget, used, ..]) if budget > 0 && u128::from(used) * 100 >= u128::from(budget) * 80 => 0,
+        Some([budget, used, ..]) if keep && u128::from(used) * 100 < u128::from(budget) * 80 => spare_kept(),
         _ => SPARE,
     }
 }
@@ -371,7 +382,7 @@ struct Upload(ID3D12Resource, *mut u8);
 // SAFETY: the mapping is written by the owners of its pieces, each its own.
 unsafe impl Send for Upload {}
 
-static TEXTURES: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(SPARE_KEPT));
+static TEXTURES: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(64));
 static STAGING: Mutex<Pool<Upload>> = Mutex::new(Pool::new(STAGING_KEPT));
 
 fn lock<T>(m: &'static Mutex<T>) -> std::sync::MutexGuard<'static, T> {
@@ -769,8 +780,8 @@ mod tests {
 
     #[test]
     fn empty_blocks_stay_while_the_card_has_room() {
-        assert_eq!(spares(Some([100, 81, 0, 0]), true, false), SPARE_KEPT);
-        assert_eq!(spares(Some([100, 82, 0, 0]), true, false), 0);
+        assert_eq!(spares(Some([100, 79, 0, 0]), true, false), SPARE_KEPT);
+        assert_eq!(spares(Some([100, 80, 0, 0]), true, false), 0);
         assert_eq!(spares(Some([100, 85, 0, 0]), false, false), 0);
         assert_eq!(spares(Some([100, 10, 0, 0]), false, false), SPARE);
         assert_eq!(spares(Some([100, 10, 0, 0]), false, true), 0);

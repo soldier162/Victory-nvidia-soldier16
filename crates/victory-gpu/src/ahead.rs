@@ -163,7 +163,7 @@ fn fill() {
         let card = CARD.lock().unwrap_or_else(|e| e.into_inner()).len();
         let (more_shared, more_card) = (shared < want, card < want && card_room);
         if !more_shared && !more_card {
-            if !said && shared >= want && (card >= want || !card_room) && card_wanted {
+            if !said && shared >= want && (!card_wanted || card >= want || !card_room) {
                 said = true;
                 want = first().min(kept(frame, pressured, limited_ram));
                 tracing::info!(

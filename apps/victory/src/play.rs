@@ -65,20 +65,19 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_CARD_STEPS", "2"),
     ("VICTORY_CARD_AWAKE", "1"),
     ("VICTORY_ALLOCATOR_TRIM", "1"),
-    ("VICTORY_CARD_BUFFERS_MIN_KB", "64"),
+    ("VICTORY_CARD_BUFFERS_MIN_KB", "256"),
     ("VICTORY_CARD_UAV_MIN_KB", "1024"),
-    ("VICTORY_CARD_BUFFERS_MB", "1536"),
-    ("VICTORY_WINDOWS_BAR_MB", "1024"),
-    ("VICTORY_CARD_WINDOWS_MB", "512"),
+    ("VICTORY_CARD_BUFFERS_MB", "1280"),
+    ("VICTORY_WINDOWS_BAR_MB", "512"),
+    ("VICTORY_CARD_WINDOWS_MB", "256"),
     ("VICTORY_INDIRECT_WINDOW", "1"),
     ("VICTORY_INDIRECT_BATCH", "2"),
     ("VICTORY_INDIRECT_MERGE", "1"),
     ("VICTORY_UPLOAD_AHEAD", "1"),
     ("VICTORY_SHOW_AFTER", "1"),
     ("VICTORY_MAP_THREADS", "1"),
-    // A frame's texture passes within 8 ms together; helpers woken at each submission's start
-    // (foxhound 0.2.0-pre.4, from its PR #13; its launcher sets 8 and 1)
-    ("VICTORY_TEXSPK_PASS_MS", "8"),
+    // A frame's texture passes within 12 ms together; helpers woken at each submission's start
+    ("VICTORY_TEXSPK_PASS_MS", "12"),
     ("VICTORY_PASSES_HOT", "1"),
     // The layer's threads a frame waits for, above normal priority (foxhound: cutscene worst second 74.8 -> 63.8 ms)
     ("VICTORY_HELPER_PRIORITY", "1"),
@@ -108,6 +107,7 @@ const SETTINGS: &[(&str, &str)] = &[
     // Light without the title's ray tracing
     ("VICTORY_AMBIENT", "0.8"),
     ("VICTORY_AMBIENT_AIR", "1.5"),
+    ("VICTORY_AMBIENT_MOST", "2.5"),
     ("VICTORY_AMBIENT_SPECULAR", "1"),
     // Pixel programs keep the console's early depth test
     ("VICTORY_EARLY_DEPTH", "1"),
@@ -356,11 +356,11 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
     // Frame generation takes 1.5 to 2 GB of VRAM: scale the FG-off card buffer and ReBAR
     // window budgets down when active unless overridden via `--set` (or customized).
     if dlss_on && framegen {
-        if s.get("VICTORY_CARD_BUFFERS_MB").map(String::as_str) == Some("1536") {
-            s.insert("VICTORY_CARD_BUFFERS_MB".to_owned(), "1280".to_owned());
+        if s.get("VICTORY_CARD_BUFFERS_MB").map(String::as_str) == Some("1280") {
+            s.insert("VICTORY_CARD_BUFFERS_MB".to_owned(), "1024".to_owned());
         }
-        if s.get("VICTORY_WINDOWS_BAR_MB").map(String::as_str) == Some("1024") {
-            s.insert("VICTORY_WINDOWS_BAR_MB".to_owned(), "640".to_owned());
+        if s.get("VICTORY_WINDOWS_BAR_MB").map(String::as_str) == Some("512") {
+            s.insert("VICTORY_WINDOWS_BAR_MB".to_owned(), "384".to_owned());
         }
     }
     for (k, v) in o.more.iter().filter_map(|m| m.split_once('=')) {
@@ -1084,7 +1084,7 @@ mod tests {
         assert_eq!(get("VICTORY_NATIVE_1440P"), None);
         assert_eq!((get("VICTORY_DLSS_MODE"), get("VICTORY_FRAMEGEN_X")), (Some("performance"), Some("6")));
         assert_eq!(get("VICTORY_TEXTURE_ROOM_PERCENT"), Some("80"));
-        assert_eq!((get("VICTORY_CARD_BUFFERS_MB"), get("VICTORY_WINDOWS_BAR_MB")), (Some("1280"), Some("640")));
+        assert_eq!((get("VICTORY_CARD_BUFFERS_MB"), get("VICTORY_WINDOWS_BAR_MB")), (Some("1024"), Some("384")));
         assert_eq!(get("VICTORY_FRAME_INTERVAL_US"), Some("16667"));
         // a switch with a value is set, an empty one unset; the menu's own choices are not switches
         assert_eq!((get("VICTORY_AMBIENT"), get("VICTORY_EARLY_DEPTH")), (Some("0.5"), None));

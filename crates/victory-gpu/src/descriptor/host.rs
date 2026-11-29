@@ -23,6 +23,59 @@ fn raw_view_clamp() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_RAW_VIEW_CLAMP").is_none_or(|v| v != "0"))
 }
 
+/// Negative mip LOD bias recommended by NVIDIA's DLSS Programming Guide
+/// (`log2(render_width / output_width) - 0.5`) so dynamic scene samplers select
+/// native-output-equivalent texture mip levels instead of render-resolution mips.
+fn mip_bias_for_dlss_mode(mode: &str) -> f32 {
+    match mode.trim().to_ascii_lowercase().as_str() {
+        "dlaa" | "native" => 0.0,
+        "ultra_quality" | "ultraquality" | "ultra-quality" => -0.85,
+        "quality" => -1.08,
+        "balanced" => -1.29,
+        "performance" => -1.50,
+        "ultra_performance" | "ultraperformance" | "ultra-performance" => -2.08,
+        _ => 0.0,
+    }
+}
+
+/// Effective mip LOD bias for dynamic heap samplers (`VICTORY_MIP_BIAS` overrides;
+/// otherwise derived from `VICTORY_DLSS_MODE` when `VICTORY_DLSS=1`). Static root
+/// signature samplers are intentionally left untouched so cached PSOs stay valid.
+fn dlss_mip_bias() -> f32 {
+    static BIAS: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *BIAS.get_or_init(|| {
+        if let Ok(raw) = std::env::var("VICTORY_MIP_BIAS")
+            && let Ok(v) = raw.trim().parse::<f32>()
+            && v.is_finite()
+        {
+            return v.clamp(-4.0, 2.0);
+        }
+        let dlss_on = std::env::var_os("VICTORY_DLSS").is_some_and(|v| v != "0" && !v.is_empty());
+        if !dlss_on {
+            return 0.0;
+        }
+        let mode = std::env::var("VICTORY_DLSS_MODE").unwrap_or_default();
+        mip_bias_for_dlss_mode(&mode)
+    })
+}
+
+/// Applies `bias` only to standard (non-comparison, non-min/max) mipmapped samplers
+/// that use linear mip filtering or anisotropic filtering, leaving point/UI/shadow
+/// samplers untouched.
+fn apply_dlss_mip_bias(desc: &mut D3D12_SAMPLER_DESC, bias: f32) {
+    if bias == 0.0 {
+        return;
+    }
+    let f = desc.Filter.0;
+    let standard_reduction = (f & 0x180) == 0;
+    let uses_mips = desc.MaxLOD > desc.MinLOD;
+    let linear_mip_or_aniso = (f & 0x55) == 0x55 || (f & 0x1) != 0;
+    if standard_reduction && uses_mips && linear_mip_or_aniso {
+        let cur = if desc.MipLODBias.is_nan() { 0.0 } else { desc.MipLODBias };
+        desc.MipLODBias = (cur + bias).clamp(D3D12_MIP_LOD_BIAS_MIN, D3D12_MIP_LOD_BIAS_MAX);
+    }
+}
+
 /// A set of a heap's slots, a bit for each: no lock (a pass that went through
 /// a set of 70,000 under its lock kept everyone who writes slots waiting for
 /// 5 ms of a frame, timeline thin-6).
@@ -5672,17 +5725,19 @@ fn make_twinned(
         }
         View::Sampler(words) => {
             // SAFETY: 13 words in the host's layout.
-            let desc = unsafe {
+            let mut desc = unsafe {
                 std::ptr::from_ref(words)
                     .cast::<D3D12_SAMPLER_DESC>()
                     .read_unaligned()
             };
+            apply_dlss_mip_bias(&mut desc, dlss_mip_bias());
             // SAFETY: a slot of our sampler heap.
             unsafe { device.CreateSampler(&desc, at) };
             Some(None)
         }
         View::ConsoleSampler(words) => {
-            let desc = crate::sampler::console(words);
+            let mut desc = crate::sampler::console(words);
+            apply_dlss_mip_bias(&mut desc, dlss_mip_bias());
             // SAFETY: a slot of our sampler heap.
             unsafe { device.CreateSampler(&desc, at) };
             Some(None)
@@ -8354,5 +8409,65 @@ mod bake_flip_tests {
         assert_eq!(cb1(), None);
         drop(cb2);
         assert!(take_pending_list_flip(id2).is_none(), "dropping uncalled closure cleans up entry");
+    }
+
+    #[test]
+    fn dlss_mip_bias_applies_only_to_standard_mipmapped_linear_or_aniso_samplers() {
+        assert_eq!(mip_bias_for_dlss_mode("dlaa"), 0.0);
+        assert_eq!(mip_bias_for_dlss_mode("quality"), -1.08);
+        assert_eq!(mip_bias_for_dlss_mode("Balanced"), -1.29);
+        assert_eq!(mip_bias_for_dlss_mode("performance"), -1.50);
+        assert_eq!(mip_bias_for_dlss_mode("ultraperformance"), -2.08);
+
+        let base = D3D12_SAMPLER_DESC {
+            Filter: D3D12_FILTER_ANISOTROPIC,
+            AddressU: D3D12_TEXTURE_ADDRESS_MODE_WRAP,
+            AddressV: D3D12_TEXTURE_ADDRESS_MODE_WRAP,
+            AddressW: D3D12_TEXTURE_ADDRESS_MODE_WRAP,
+            MipLODBias: 0.0,
+            MaxAnisotropy: 16,
+            ComparisonFunc: D3D12_COMPARISON_FUNC_NEVER,
+            BorderColor: [0.0; 4],
+            MinLOD: 0.0,
+            MaxLOD: 13.0,
+        };
+
+        // Anisotropic mipmapped sampler gets shifted.
+        let mut aniso = base;
+        apply_dlss_mip_bias(&mut aniso, -1.08);
+        assert!((aniso.MipLODBias - (-1.08)).abs() < 1e-5);
+
+        // Trilinear mipmapped sampler gets shifted.
+        let mut trilinear = D3D12_SAMPLER_DESC {
+            Filter: D3D12_FILTER_MIN_MAG_MIP_LINEAR,
+            ..base
+        };
+        apply_dlss_mip_bias(&mut trilinear, -1.29);
+        assert!((trilinear.MipLODBias - (-1.29)).abs() < 1e-5);
+
+        // Point/bilinear sampler without linear mip (`0x14`) is left untouched.
+        let mut bilinear_point_mip = D3D12_SAMPLER_DESC {
+            Filter: D3D12_FILTER_MIN_MAG_LINEAR_MIP_POINT,
+            ..base
+        };
+        apply_dlss_mip_bias(&mut bilinear_point_mip, -1.29);
+        assert_eq!(bilinear_point_mip.MipLODBias, 0.0);
+
+        // Single-mip clamped sampler (`MaxLOD == MinLOD`) is left untouched.
+        let mut no_mips = D3D12_SAMPLER_DESC {
+            MaxLOD: 0.0,
+            ..base
+        };
+        apply_dlss_mip_bias(&mut no_mips, -1.29);
+        assert_eq!(no_mips.MipLODBias, 0.0);
+
+        // Shadow comparison sampler is left untouched.
+        let mut shadow_cmp = D3D12_SAMPLER_DESC {
+            Filter: D3D12_FILTER_COMPARISON_ANISOTROPIC,
+            ComparisonFunc: D3D12_COMPARISON_FUNC_LESS_EQUAL,
+            ..base
+        };
+        apply_dlss_mip_bias(&mut shadow_cmp, -1.29);
+        assert_eq!(shadow_cmp.MipLODBias, 0.0);
     }
 }

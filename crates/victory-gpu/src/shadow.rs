@@ -524,7 +524,11 @@ fn card_room_for(size: u64) -> Option<ID3D12Resource> {
     if !host.card_ready() {
         return None;
     }
-    crate::ahead::want_card();
+    if least <= crate::ahead::SIZE {
+        crate::ahead::want_card();
+    } else {
+        crate::ahead::start();
+    }
     // Only while the card has room: with this copy on it, a fifth of the
     // budget the system gives us must still be free. Copies are made when
     // the world loads, before the textures fill the card; the texture

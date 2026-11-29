@@ -1939,17 +1939,12 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
         // used.
         Some([budget, used, ..]) =>
         {
-            // The card's own memory near the system's budget, whatever the texture
-            // blocks hold free: their free bytes are the card's memory all the same,
-            // and past the budget Windows moves memory into the PC's (run 231713: 10,300
-            // of 10,300 MB in use, 5.4 GB in the PC's, the card 100 % busy at 7 fps).
-            // Copies made there still go into the free parts of the texture blocks
-            // (no new card memory) as long as those hold enough.
             if over_budget_soon(budget, used) && crate::pool::texture_room() < (256 << 20) {
                 return false;
             }
-            used.saturating_sub(crate::pool::texture_room()) + crate::shadow::card_room_kept() + targets_room_kept()
-                < room_line(budget)
+            (budget == 0 || u128::from(used) * 100 < u128::from(budget) * 92)
+                && used.saturating_sub(crate::pool::texture_room()) + crate::shadow::card_room_kept() + targets_room_kept()
+                    < room_line(budget)
         }
         None => filled < WITHOUT_BUDGET,
     }
@@ -2400,13 +2395,12 @@ pub(crate) fn let_go_idle() {
         .get_or_init(|| !matches!(std::env::var("VICTORY_TEXTURE_KEEP").as_deref(), Ok("0") | Ok("1")));
     let (idle_ms, most) = match memory {
         Some([budget, used, ..]) if keep => {
-            // Near the budget the free parts of the texture blocks are not taken
-            // off: they are the card's memory, and with them taken off the sweep
-            // found the card under its line and kept every copy for ten minutes
-            // while the card stood at its budget (run 231713).
-            let blocks = if over_budget_soon(budget, used) { 0 } else { crate::pool::texture_room() };
-            let used = used.saturating_sub(blocks) + crate::shadow::card_room_kept() + targets_room_kept();
-            crate::host::vram_keep_below(budget, used, room_line(budget))
+            // Use real DXGI committed VRAM without subtracting fragmented free
+            // holes inside 64 MiB texture pool heaps (coasting 76667f7), so
+            // `let_go_idle` always starts sweeping before `room_line` blocks
+            // new textures instead of deadlocking at 86..94 % usage.
+            let effective = used + crate::shadow::card_room_kept() + targets_room_kept();
+            crate::host::vram_keep_below(budget, effective, room_line(budget))
         }
         _ => (crate::host::vram_idle_ms(memory), u64::MAX),
     };
