@@ -4793,6 +4793,19 @@ impl Shadow {
         list.defer_gpu_write(self, address as usize, len as usize);
     }
 
+    /// As [`Shadow::gpu_writes`], even when the backing title allocation was
+    /// marked write-combined (`VICTORY_WC_NO_BACK`): for small post-build info
+    /// ranges (`crate::memory::small`) whose compacted BVH sizes the title CPU
+    /// reads back even if suballocated out of a larger write-combined heap.
+    pub(crate) fn gpu_writes_always(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
+        if self.place.is_some() || (self.mapped && !self.window && self.write_combined()) {
+            return;
+        }
+        self.written.store(true, Ordering::Relaxed);
+        let len = len.min(self.left(address));
+        list.defer_gpu_write(self, address as usize, len as usize);
+    }
+
     /// Whether all of the copy's title memory was asked for write-combined
     /// ([`title_memory_write_combined`]); found once.
     fn write_combined(&self) -> bool {

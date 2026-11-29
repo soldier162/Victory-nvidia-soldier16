@@ -1768,6 +1768,10 @@ impl<'a> Lower<'a> {
             // Code reading other lanes needs the console's wave size and
             // lane order; so do lane masks read as numbers, and LDS shared
             // within one wave, where the console compiler leaves out barriers.
+            let mask_phi = p.blocks.iter().flat_map(|b| &b.phis).any(|phi| {
+                let is_mask = |v: Value| x.st.masks.contains_key(&v) || x.st.highs.contains_key(&v);
+                !is_mask(phi.value) && phi.args.iter().copied().any(is_mask)
+            });
             console_lanes = insts().any(|i| {
                 let n = i.name();
                 n.starts_with("ds_swizzle")
@@ -1777,7 +1781,8 @@ impl<'a> Lower<'a> {
                     || matches!(n, "v_readlane_b32" | "v_writelane_b32")
                     || matches!(&i.fields, Fields::Valu(v) if v.dpp.is_some())
                     || reads_mask_as_data(x.st, i)
-            }) || lane_constant_masks(x.st)
+            }) || mask_phi
+                || lane_constant_masks(x.st)
                 // (a branch the wave takes together asks the wave)
                 || !x.st.wide.is_empty();
             let mut wave = if x.native.wave64 { 64 } else { 32 };
@@ -3434,35 +3439,60 @@ impl<'a> Lower<'a> {
 
     /// The title address (low dword, bits from 32 up) of the buffer view
     /// whose descriptor the scalar load at `site` reads from the start of
-    /// a table entry, as the host tells it when it binds (`shader.rs`
-    /// `USER_VIEW_ADDRESS`); none for anything else. (The console's
-    /// descriptor holds more in the second dword, the stride from bit 16
-    /// up; code that takes the address masks those away.)
+    /// a table entry (`shader.rs` `USER_VIEW_ADDRESS`) or from the bound
+    /// view heap at a computed slot (`shader.rs` `SLOT_VIEW_ADDRESSES`);
+    /// none for anything else. (The console's descriptor holds more in the
+    /// second dword, the stride from bit 16 up; code that takes the address
+    /// masks those away.)
     fn view_address(&mut self, site: Site) -> Option<(V, V)> {
-        use super::shader::USER_VIEW_ADDRESS;
+        use super::shader::{SLOT_VIEW_ADDRESSES, SLOT_VIEW_ADDRESSES_COUNT, USER_VIEW_ADDRESS};
         let a = self.scalar.get(&site).copied()?;
         let rp = *self.x.native.layout.get(a.param)?;
-        if rp.root != RootType::Table || a.dynamic.is_some() || a.offset % 32 != 0 {
-            return None;
+        if rp.root == RootType::Table && a.dynamic.is_none() && a.offset % 32 == 0 {
+            let dword = a.offset / 4;
+            let used = self
+                .x
+                .native
+                .used
+                .iter()
+                .filter(|u| {
+                    u.root == RootType::Table
+                        && u.user_data == rp.user_data
+                        && u.table_offset_dwords <= dword
+                })
+                .max_by_key(|u| u.table_offset_dwords)?;
+            if used.dwords != 4 || !matches!(used.kind, ResourceType::Srv | ResourceType::Uav) {
+                return None;
+            }
+            let lo = self.host_word(RootType::Other(USER_VIEW_ADDRESS), rp.slot, dword);
+            let hi = self.host_word(RootType::Other(USER_VIEW_ADDRESS + 1), rp.slot, dword);
+            return Some((lo, hi));
         }
-        let dword = a.offset / 4;
-        let used = self
-            .x
-            .native
-            .used
-            .iter()
-            .filter(|u| {
-                u.root == RootType::Table
-                    && u.user_data == rp.user_data
-                    && u.table_offset_dwords <= dword
-            })
-            .max_by_key(|u| u.table_offset_dwords)?;
-        if used.dwords != 4 || !matches!(used.kind, ResourceType::Srv | ResourceType::Uav) {
-            return None;
+        if matches!(rp.root, RootType::ResourceHeap | RootType::Table) && a.offset % 32 == 0 {
+            let slot = self.heap_index(site, 0, false).ok()?;
+            let c = self.cur;
+            let (i32t, res) = (self.s.t.i32, self.s.t.res_ret);
+            let last = self.s.m.i32(SLOT_VIEW_ADDRESSES_COUNT - 1);
+            let slot = self
+                .s
+                .op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[slot, last]);
+            self.s.m.tag(slot, Tag::Clamp);
+            let k3 = self.s.m.i32(3);
+            let byte = self.s.m.bin(c, Bin::Shl, slot, k3);
+            let table = self.s.root_srv_handle(SLOT_VIEW_ADDRESSES);
+            let (iu, both, align) = (self.s.m.undef(i32t), self.s.m.i8(3), self.s.m.i32(4));
+            let entry = self.s.op(
+                c,
+                "rawBufferLoad.f32",
+                Attr::ReadOnly,
+                res,
+                139,
+                &[table, byte, iu, both, align],
+            );
+            let (lo, hi) = (self.s.m.extract(c, entry, 0), self.s.m.extract(c, entry, 1));
+            return Some((self.as_int(lo), self.as_int(hi)));
         }
-        let lo = self.host_word(RootType::Other(USER_VIEW_ADDRESS), rp.slot, dword);
-        let hi = self.host_word(RootType::Other(USER_VIEW_ADDRESS + 1), rp.slot, dword);
-        Some((lo, hi))
+        None
     }
 
     /// `lo`, `hi` plus the instruction's byte offset `off`, with the carry.
@@ -3888,14 +3918,28 @@ impl<'a> Lower<'a> {
         let &m = self.x.st.masks.get(&lo).ok_or(LANE_MASK)?;
         // A mask that holds lanes outside EXEC where it is written (the complement of one,
         // say) is the ballot of the lanes that are there: all of them, where two exchanging
-        // host waves know every lane runs that block.
-        let made = self.def_block.get(&lo).copied();
-        let whole = self.exchange.is_some() && !self.local && made.is_none_or(|b| self.all_lanes(b));
-        if !self.x.st.active.contains(&lo) && !whole {
-            if self.exchange.is_some() && !self.local {
-                need(made.unwrap_or(0));
+        // host waves or a host wave that is the whole console wave know every lane runs that block.
+        if !self.x.st.active.contains(&lo) {
+            let made = self.def_block.get(&lo).copied();
+            let one_wave = self.exchange.is_none()
+                && self.halves.is_none()
+                && self.console_lanes
+                && self.mask_data == MaskData::Console;
+            let whole = if self.exchange.is_some() && !self.local {
+                made.is_none_or(|b| self.all_lanes(b))
+            } else if one_wave {
+                made.is_none_or(|b| {
+                    all_lane_blocks(self.x.st).is_some_and(|all| all.get(b).copied().unwrap_or(false))
+                })
+            } else {
+                false
+            };
+            if !whole {
+                if self.exchange.is_some() && !self.local || one_wave {
+                    need(made.unwrap_or(0));
+                }
+                return Err(MASK_ELSEWHERE);
             }
-            return Err(MASK_ELSEWHERE);
         }
         let (x, y) = match self.ballots.get(&lo) {
             Some(&xy) => xy,

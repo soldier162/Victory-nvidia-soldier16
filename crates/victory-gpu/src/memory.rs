@@ -102,8 +102,20 @@ fn arena_bytes(arenas: usize, builder: bool) -> u64 {
 }
 /// What is compared at a time.
 const PIECE: usize = 4096;
-/// Pages held, at most (3 GiB).
-const MOST: usize = 3 << 14;
+/// Pages held, at most (2 GiB on <= 32 GiB hosts so commit headroom stays safe,
+/// 3 GiB otherwise; `VICTORY_MEMORY_MAX_MB` overrides).
+fn most_pages() -> usize {
+    static PAGES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *PAGES.get_or_init(|| {
+        let default_mb = if crate::residency::limited_host_ram() { 2048 } else { 3072 };
+        let mb = std::env::var("VICTORY_MEMORY_MAX_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(default_mb)
+            .clamp(256, 8192);
+        (mb << 20) / PAGE as usize
+    })
+}
 /// Pages of title memory with small title buffers in them, at most.
 const WINDOWS: usize = 512;
 /// The biggest packed structure taken for one.
@@ -118,7 +130,7 @@ const AGAIN: u64 = 8;
 const VIEW: u64 = 256 << 10;
 const BUILT: u64 = 4 << 20;
 /// The biggest title buffer whose builder results come back.
-const BACK: u64 = 256 << 10;
+pub(crate) const BACK: u64 = 256 << 10;
 /// Pages taken from the faults, of one frame and in all, at most: a ray in a
 /// structure that is not right goes anywhere, and 2,048 a frame took all the
 /// pages there are in the first seconds (run light-4).
@@ -387,9 +399,10 @@ impl Memory {
             }
             return false;
         }
-        if self.pages.len() >= MOST {
+        let most = most_pages();
+        if self.pages.len() >= most {
             static ONCE: std::sync::Once = std::sync::Once::new();
-            ONCE.call_once(|| tracing::warn!(MOST, "title memory by address: no more pages are taken; others read zeros"));
+            ONCE.call_once(|| tracing::warn!(most, "title memory by address: no more pages are taken; others read zeros"));
             return false;
         }
         if let Some((copy, at)) = self.free.pop() {
@@ -419,7 +432,7 @@ impl Memory {
     fn another(&mut self) -> bool {
         use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
         static FAILED: AtomicU64 = AtomicU64::new(u64::MAX);
-        static WHY: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+        static WHY: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
         let frame = crate::frame::current();
         if FAILED.load(Relaxed) == frame {
             return false;
@@ -433,10 +446,18 @@ impl Memory {
                     arenas,
                     times = n,
                     "title memory by address: no other arena ({}); none tried again this frame",
-                    ["the address range has no room for one", "its copy could not be made"][why]
+                    [
+                        "the address range has no room for one",
+                        "its copy could not be made",
+                        "host commit headroom is critically low",
+                    ][why]
                 );
             }
         };
+        if arenas > 0 && crate::residency::critical_commit() {
+            failed(2);
+            return false;
+        }
         let size = arena_bytes(arenas, bvh_builder());
         let Some(at) = crate::upload::reserve(size as usize) else {
             failed(0);
@@ -788,7 +809,7 @@ impl Memory {
                 && !self.pages.contains_key(&page)
             {
                 self.copies[k].refresh(list, at, n);
-                self.copies[k].gpu_writes(list, at, n);
+                self.copies[k].gpu_writes_always(list, at, n);
                 self.stats.back += 1;
             }
             at += n;
@@ -980,7 +1001,8 @@ pub(crate) fn ready(
     if builds && sizes_wait() && asks_size(written, constants, threads) {
         list.first_use(SIZES);
     }
-    while builds && bvh_builder() && m.free.len() < SPARE && m.pages.len() + m.free.len() < MOST && m.another() {}
+    let most = most_pages();
+    while builds && bvh_builder() && m.free.len() < SPARE && m.pages.len() + m.free.len() < most && m.another() {}
     m.stats.uses[usize::from(builds)] += 1;
     // Once per list and page named: the builder dispatches hundreds of times
     // a frame with the same arguments.

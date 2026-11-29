@@ -1775,6 +1775,13 @@ impl State {
                 addresses.push(self.view_address(compute, u.slot, u.dword));
             }
         }
+        if t.host
+            .root_srvs
+            .contains(&victory_shader::emit::SLOT_VIEW_ADDRESSES)
+        {
+            let _ = self.heap_buffers(list);
+            addresses.extend(heap.take_structure_addresses());
+        }
         crate::memory::ready(list, heap, &addresses, &written, &constants, use_, t.threads)
     }
 
@@ -2103,6 +2110,24 @@ impl State {
                         }
                         continue;
                     }
+                    if srv && slot == victory_shader::emit::SLOT_VIEW_ADDRESSES {
+                        // Ours: the shader reads the 64-bit title address out
+                        // of a buffer or BVH descriptor picked from the heap
+                        // by a computed index (`CS_TraceShadowRays_*`).
+                        match self.heap_view_addresses(list) {
+                            // SAFETY: an open list; the table lives as long
+                            // as the heap the list holds.
+                            Some(gpu) => unsafe {
+                                if compute {
+                                    l.SetComputeRootShaderResourceView(param, gpu);
+                                } else {
+                                    l.SetGraphicsRootShaderResourceView(param, gpu);
+                                }
+                            },
+                            None => once!("a shader reads descriptor addresses from a view heap that is not set"),
+                        }
+                        continue;
+                    }
                     let tabled = srv && crate::pipeline::host::bounded_root_srvs();
                     let Some(&Root::View(address)) = self.roots_ref(compute).get(usize::from(slot))
                     else {
@@ -2219,13 +2244,20 @@ impl State {
             }
             Some(s)
         };
+        let is_bvh = crate::pipeline::is_builder(self.pipeline as This);
         let ready = |a: u64, s: &std::sync::Arc<crate::shadow::Shadow>| {
             let len = s.left(a).min(limit);
             s.refresh(list, a, len);
-            if writes {
+            if writes && (!is_bvh || s.span().1 <= crate::memory::BACK) {
                 #[cfg(feature = "diagnostics")]
                 crate::host::wide_write(a, len, self.pipeline);
-                s.gpu_writes(list, a, len);
+                if is_bvh {
+                    s.gpu_writes_always(list, a, len);
+                } else {
+                    s.gpu_writes(list, a, len);
+                }
+            } else if is_bvh {
+                s.keep_stores();
             }
         };
         if !crate::pipeline::host::bounded_root_srvs() {
@@ -2466,6 +2498,26 @@ impl State {
         // Tag bit 1 (distinct from `heap_buffers`'s `| 1` and aligned guest pointers).
         if list.first_use(gpu as usize | 2)
             && let Some(buffer) = host.strides_buffer()
+        {
+            list.keep(buffer);
+        }
+        Some(gpu)
+    }
+
+    /// The GPU address of the bound view heap's 64-bit title address table
+    /// (`SLOT_VIEW_ADDRESSES`), ensuring the heap buffer pass has synced slots.
+    fn heap_view_addresses(&self, list: &HostList) -> Option<u64> {
+        let heap = self
+            .heaps
+            .iter()
+            .filter(|&&h| h != 0)
+            .map(|&h| crate::descriptor::heap(h as This))
+            .find(|h| !h.samplers())?;
+        let host = heap.host()?;
+        let _ = self.heap_buffers(list);
+        let gpu = host.addresses_gpu()?;
+        if list.first_use(gpu as usize | 3)
+            && let Some(buffer) = host.addresses_buffer()
         {
             list.keep(buffer);
         }

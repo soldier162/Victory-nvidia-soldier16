@@ -29,6 +29,15 @@ pub const SLOT_STRIDES: u8 = 255;
 /// Kept distinct from [`SLOT_STRIDES`] so the host binds the table without
 /// running the full bindless heap buffer sweep.
 pub const SLOT_TABLE_STRIDES: u8 = 252;
+/// The root SRV `t<SLOT_VIEW_ADDRESSES>` in [`ROOT_CBV_SPACE`] of a shader
+/// that reads the 64-bit title address out of a buffer or ray-tracing
+/// structure descriptor picked from the view heap by a computed index
+/// (`CS_TraceShadowRays_*`): [`SLOT_VIEW_ADDRESSES_COUNT`] entries of two
+/// dwords `(low, high)` the host keeps per view-heap slot.
+pub const SLOT_VIEW_ADDRESSES: u8 = 251;
+/// Entries (of two dwords each) in [`SLOT_VIEW_ADDRESSES`]: covers all
+/// 1,245,184 title view-heap slots plus dynamic slots.
+pub const SLOT_VIEW_ADDRESSES_COUNT: u32 = 0x14_0000;
 /// The bits of a [`SLOT_STRIDES`] dword that hold the stride.
 pub const VIEW_STRIDE_BITS: u32 = (1 << 30) - 1;
 /// In a [`SLOT_STRIDES`] dword: a typed buffer view of an integer format

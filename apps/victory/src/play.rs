@@ -104,7 +104,10 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_SPANS_QUICK", "1"),
     ("VICTORY_SYNC_FINE", "1"),
     ("VICTORY_HEAP_SYNC_AT_SUBMIT", "1"),
-    // Light without the title's ray tracing
+    // Full ray-tracing BVH builder on by default (2 GiB VRAM pool cap on 12 GB RTX cards);
+    // ambient stand-in estimates stay ready as fallback only when RT is turned off in F1.
+    ("VICTORY_BVH_BUILDER", "1"),
+    ("VICTORY_MEMORY_CARD_MB", "2048"),
     ("VICTORY_AMBIENT", "0.8"),
     ("VICTORY_AMBIENT_AIR", "1.5"),
     ("VICTORY_AMBIENT_SPECULAR", "1"),
@@ -298,7 +301,7 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
         }
     }
     let texture_room = if framegen { "78" } else { "82" };
-    let (mut dlss_on, mut framegen_x) = (false, None);
+    let (mut dlss_on, mut framegen_x, mut default_room) = (false, None, false);
     if dlss != "off"
         && let Some(dir) = streamline
     {
@@ -315,6 +318,7 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
             set("VICTORY_FRAMEGEN", "1");
             set("VICTORY_FRAMEGEN_X", &x.to_string());
             set("VICTORY_TEXTURE_ROOM_PERCENT", texture_room);
+            default_room = true;
         }
     }
     // AMD FSR 3 frame generation, made ready as DLSS frame generation is: auto, the layer uses
@@ -333,6 +337,7 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
         set("VICTORY_FRAMEGEN_X", &x.to_string());
         if !s.contains_key("VICTORY_TEXTURE_ROOM_PERCENT") {
             s.insert("VICTORY_TEXTURE_ROOM_PERCENT".to_owned(), texture_room.to_owned());
+            default_room = true;
         }
     }
     let mut set = |k: &str, v: &str| drop(s.insert(k.to_owned(), v.to_owned()));
@@ -355,6 +360,23 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
     }
     for (k, v) in o.more.iter().filter_map(|m| m.split_once('=')) {
         s.insert(k.trim().to_owned(), v.trim().to_owned());
+    }
+    let touched_room = menu.iter().any(|(k, _)| k == "VICTORY_TEXTURE_ROOM_PERCENT")
+        || o.more
+            .iter()
+            .filter_map(|m| m.split_once('='))
+            .any(|(k, _)| k.trim() == "VICTORY_TEXTURE_ROOM_PERCENT");
+    let bvh_on = s
+        .get("VICTORY_BVH_BUILDER")
+        .is_some_and(|v| !v.is_empty() && v != "0");
+    if (default_room || bvh_on) && !touched_room {
+        let rt_room = match (bvh_on, framegen) {
+            (true, true) => "70",
+            (true, false) => "74",
+            (false, true) => "78",
+            (false, false) => "82",
+        };
+        s.insert("VICTORY_TEXTURE_ROOM_PERCENT".to_owned(), rt_room.to_owned());
     }
     // For the menu: what it shows as the current choices.
     let mut set = |k: &str, v: &str| drop(s.insert(k.to_owned(), v.to_owned()));
@@ -1026,7 +1048,13 @@ mod tests {
         assert_eq!((get("VICTORY_DLSS"), get("VICTORY_DLSS_MODE")), (Some("1"), Some("quality")));
         assert_eq!(get("VICTORY_STREAMLINE_DIR"), Some(r"C:\nvidia"));
         assert_eq!((get("VICTORY_FRAMEGEN"), get("VICTORY_FRAMEGEN_X")), (Some("1"), Some("0")));
-        assert_eq!(get("VICTORY_TEXTURE_ROOM_PERCENT"), Some("82"));
+        assert_eq!(get("VICTORY_BVH_BUILDER"), Some("1"));
+        assert_eq!(get("VICTORY_MEMORY_CARD_MB"), Some("2048"));
+        assert_eq!(get("VICTORY_TEXTURE_ROOM_PERCENT"), Some("74"));
+        let mut fg_rt = options();
+        fg_rt.framegen = Some(2);
+        let (s_fg_rt, _) = settings(&fg_rt, &[], Some(dir));
+        assert_eq!(s_fg_rt.get("VICTORY_TEXTURE_ROOM_PERCENT").map(String::as_str), Some("70"));
         assert_eq!(get("VICTORY_FRAME_INTERVAL_US"), Some("1000"));
         assert_eq!(get("VICTORY_FRAME_INTERVAL_MS"), None);
         assert_eq!((get("VICTORY_MENU_DLSS"), get("VICTORY_MENU_FRAMEGEN")), (Some("quality"), Some("0")));
