@@ -121,17 +121,22 @@ pub(super) fn prepare_sized(image: &mut PreparedImage, output: (u32, u32), rende
     let (render_width, render_height) = if render_1080p { (1920, 1080) } else { (width, height) };
     *scale = (render_width as f32 / width as f32).to_le_bytes();
 
-    // The UI viewport loader (`sub_58048d0`: `vmovsd xmm1, [0x0a9438ec]`) is
-    // pointed at `SDR_MODE` so full-screen front-end draws cover `(0, 0, width, height)`
-    // while `draw.rs` (`native_frontend_viewport`, `interface_band`) detects the
-    // 3840x2160 UI/map projection per draw and centers or scales it cleanly.
+    // Keep `UI_VIEWPORT_LOAD` (`sub_58048d0`: `vmovsd xmm1, [0x0a9438ec]`) on
+    // `[0x0a9438ec]` (`3840x2160`) unless `VICTORY_PATCH_UI_VIEWPORT=1` asks
+    // otherwise: on Series X the separate UI / minimap / pause-map target and
+    // Scaleform projection stay `3840x2160`, so redirecting `sub_58048d0` to
+    // `SDR_MODE` (`3440x1440`) anisotropically squished and shifted the radar
+    // roads off the player arrow while `INTERFACE_COMPOSITE` already reads
+    // `SDR_MODE` directly.
     let viewport = field::<8>(image, UI_VIEWPORT_LOAD)?;
     ensure!(
         *viewport == [0xc5, 0xfb, 0x10, 0x0d, 0x10, 0xf0, 0x13, 0x05],
         "unexpected Settings viewport size load"
     );
-    let displacement = (SDR_MODE as i32) - (UI_VIEWPORT_LOAD as i32 + 8);
-    viewport[4..].copy_from_slice(&displacement.to_le_bytes());
+    if std::env::var_os("VICTORY_PATCH_UI_VIEWPORT").is_some_and(|v| v == "1") {
+        let displacement = (SDR_MODE as i32) - (UI_VIEWPORT_LOAD as i32 + 8);
+        viewport[4..].copy_from_slice(&displacement.to_le_bytes());
+    }
     Ok((render_width, render_height))
 }
 
@@ -263,8 +268,7 @@ mod tests {
             let scale = f32::from_le_bytes(*field::<4>(&mut image, TEMPORAL_SCALE).unwrap());
             assert_eq!((WIDTH as f32 * scale) as u32, scene.0);
             let load = *field::<8>(&mut image, UI_VIEWPORT_LOAD).unwrap();
-            let disp = i32::from_le_bytes(load[4..].try_into().unwrap());
-            assert_eq!(UI_VIEWPORT_LOAD.wrapping_add(8).wrapping_add_signed(disp), SDR_MODE);
+            assert_eq!(load, [0xc5, 0xfb, 0x10, 0x0d, 0x10, 0xf0, 0x13, 0x05]);
             // Patched once, the image is no longer the stock one: refused.
             assert!(prepare(&mut image, render_1080p).is_err());
         }

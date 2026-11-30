@@ -26,6 +26,7 @@
 //!   `host.submitted` against `victory-submit`.
 
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Whether the PC-native CPU and GPU pipeline adaptations are active
 /// (`VICTORY_PC_PIPELINE=1`; off when unset or `0` so default legacy behavior
@@ -82,14 +83,26 @@ pub(crate) struct VramPlan {
 }
 
 impl VramPlan {
-    /// Pure discrete-VRAM partition for `budget_bytes` (`0` = unknown) and
-    /// whether native GPU ray tracing (`rt_native`) is enabled.
-    pub(crate) const fn for_budget(budget_bytes: u64, rt_native: bool) -> Self {
+    /// Pure discrete-VRAM tier classification from `budget_mb` (`0` = unknown).
+    pub(crate) const fn tier_for_budget_mb(budget_mb: u64) -> VramTier {
+        if budget_mb > 0 && budget_mb <= 8_704 {
+            VramTier::Tight8Gb
+        } else if budget_mb > 0 && budget_mb <= 12_800 {
+            VramTier::Mid12Gb
+        } else if budget_mb > 0 && budget_mb <= 16_896 {
+            VramTier::High16Gb
+        } else {
+            VramTier::Ultra24GbPlus
+        }
+    }
+
+    /// Pure discrete-VRAM partition for `tier` and whether native GPU ray tracing
+    /// (`rt_native`) is enabled.
+    pub(crate) const fn for_tier(tier: VramTier, rt_native: bool) -> Self {
         const MIB: u64 = 1 << 20;
-        let mb = budget_bytes >> 20;
-        if mb > 0 && mb <= 8_704 {
-            Self {
-                tier: VramTier::Tight8Gb,
+        match tier {
+            VramTier::Tight8Gb => Self {
+                tier,
                 whole_card_margin_bytes: 512 * MIB,
                 soft_texture_bytes: if rt_native { 1_408 * MIB } else { 1_920 * MIB },
                 soft_idle_ms: 2_500,
@@ -99,28 +112,28 @@ impl VramPlan {
                 window_card_percent: 82,
                 window_idle_ms: 10_000,
                 rt_arena_reserve_bytes: if rt_native { 1_024 * MIB } else { 0 },
-            }
-        } else if mb > 0 && mb <= 12_800 {
-            // 10-12 GB cards (DXGI budget ~10.2-11.2 GiB):
-            // Without RT, ~1.7 GiB of BVH arenas + Ray Reconstruction is freed,
-            // allowing every >= 64 KiB title buffer (~940 MB total) and up to
-            // 2.75 GiB of active 4 MiB world windows to live in local VRAM
-            // instead of crossing PCIe from shared PC memory.
-            Self {
-                tier: VramTier::Mid12Gb,
-                whole_card_margin_bytes: if rt_native { 640 * MIB } else { 256 * MIB },
-                soft_texture_bytes: if rt_native { 2_240 * MIB } else { 3_456 * MIB },
+            },
+            // 10-12 GB cards (DXGI budget ~9,977-11,175 MiB):
+            // without RT, keeping 384 MiB below DXGI budget and capping streamed
+            // textures at 2,944 MiB prevents WDDM PCIe paging (measured in run
+            // 20261130-224617 where 4,667 MB of textures pushed card usage to
+            // 10,037 MB over a 9,977 MB budget), while a 256 KiB buffer floor
+            // skips ~2,900 tiny CPU-streamed constant buffers from `CARDED` and
+            // leaves 2,304 MiB in `DEFAULT` VRAM for active 4 MiB world windows.
+            VramTier::Mid12Gb => Self {
+                tier,
+                whole_card_margin_bytes: if rt_native { 640 * MIB } else { 384 * MIB },
+                soft_texture_bytes: if rt_native { 2_240 * MIB } else { 2_944 * MIB },
                 soft_idle_ms: if rt_native { 3_000 } else { 5_000 },
-                card_buffers_min_kb: 64,
-                card_buffers_max_mb: if rt_native { 1_280 } else { 1_536 },
-                window_card_mb: if rt_native { 512 } else { 2_816 },
-                window_card_percent: if rt_native { 85 } else { 92 },
-                window_idle_ms: if rt_native { 12_000 } else { 15_000 },
+                card_buffers_min_kb: if rt_native { 64 } else { 256 },
+                card_buffers_max_mb: if rt_native { 1_280 } else { 1_408 },
+                window_card_mb: if rt_native { 512 } else { 2_304 },
+                window_card_percent: if rt_native { 85 } else { 93 },
+                window_idle_ms: 12_000,
                 rt_arena_reserve_bytes: if rt_native { 1_280 * MIB } else { 0 },
-            }
-        } else if mb > 0 && mb <= 16_896 {
-            Self {
-                tier: VramTier::High16Gb,
+            },
+            VramTier::High16Gb => Self {
+                tier,
                 whole_card_margin_bytes: 640 * MIB,
                 soft_texture_bytes: if rt_native { 3_840 * MIB } else { 4_864 * MIB },
                 soft_idle_ms: 4_000,
@@ -130,10 +143,9 @@ impl VramPlan {
                 window_card_percent: 92,
                 window_idle_ms: 20_000,
                 rt_arena_reserve_bytes: if rt_native { 1_536 * MIB } else { 0 },
-            }
-        } else {
-            Self {
-                tier: VramTier::Ultra24GbPlus,
+            },
+            VramTier::Ultra24GbPlus => Self {
+                tier,
                 whole_card_margin_bytes: 768 * MIB,
                 soft_texture_bytes: 8_192 * MIB,
                 soft_idle_ms: 5_000,
@@ -143,8 +155,27 @@ impl VramPlan {
                 window_card_percent: 93,
                 window_idle_ms: 30_000,
                 rt_arena_reserve_bytes: if rt_native { 2_048 * MIB } else { 0 },
-            }
+            },
         }
+    }
+
+    /// Pure discrete-VRAM partition for `budget_bytes` (`0` = unknown) and
+    /// whether native GPU ray tracing (`rt_native`) is enabled.
+    pub(crate) const fn for_budget(budget_bytes: u64, rt_native: bool) -> Self {
+        Self::for_tier(Self::tier_for_budget_mb(budget_bytes >> 20), rt_native)
+    }
+}
+
+/// Pins the adapter's tier budget to the highest DXGI local budget seen so far.
+/// WDDM briefly dips `QueryVideoMemoryInfo` during commit bursts (run
+/// 20261130-224617 dipped from 11,175 MB to 8,309 MB for 2.5 s at world load,
+/// which previously downgraded `Mid12Gb` to `Tight8Gb` and stranded active
+/// world windows in PCIe RAM). Callers that check current headroom still compare
+/// `used` against the live DXGI `budget`.
+fn stabilize_budget(peak: &AtomicU64, budget_bytes: Option<u64>) -> u64 {
+    match budget_bytes {
+        Some(b) if b > 0 => peak.fetch_max(b, Ordering::Relaxed).max(b),
+        _ => peak.load(Ordering::Relaxed),
     }
 }
 
@@ -153,13 +184,15 @@ pub(crate) fn vram_plan(budget_bytes: Option<u64>, rt_native: bool) -> Option<Vr
     if !on() {
         return None;
     }
-    let plan = VramPlan::for_budget(budget_bytes.unwrap_or(0), rt_native);
+    static PEAK_BUDGET: AtomicU64 = AtomicU64::new(0);
+    let stable = stabilize_budget(&PEAK_BUDGET, budget_bytes);
+    let plan = VramPlan::for_budget(stable, rt_native);
     static LOGGED: std::sync::Once = std::sync::Once::new();
-    if let Some(b) = budget_bytes.filter(|&b| b > 0) {
+    if stable > 0 {
         LOGGED.call_once(|| {
             tracing::info!(
                 tier = ?plan.tier,
-                budget_mb = b >> 20,
+                budget_mb = stable >> 20,
                 rt_native,
                 whole_card_margin_mb = plan.whole_card_margin_bytes >> 20,
                 soft_texture_mb = plan.soft_texture_bytes >> 20,
@@ -182,6 +215,8 @@ pub(crate) fn vram_plan(budget_bytes: Option<u64>, rt_native: bool) -> Option<Vr
 pub(crate) struct CpuPlan {
     /// Number of `victory-list-*` worker threads for `VICTORY_THIN=1`.
     pub(crate) thin_threads: usize,
+    /// Number of threads used for parallel title-memory refreshes (`shadow::wide`).
+    pub(crate) wide_threads: usize,
     /// Stream batch size in `u64` words before handing a chunk to a worker.
     pub(crate) thin_chunk_words: usize,
     /// Poll interval in microseconds when `victory-submit` waits on a CPU-written
@@ -197,6 +232,7 @@ impl CpuPlan {
     /// `fast_processors == 0` or `== logical_processors` means uniform cores.
     pub(crate) const fn for_topology(logical_processors: usize, fast_processors: usize) -> Self {
         let has_efficiency = fast_processors > 0 && fast_processors < logical_processors;
+        let fast_threads = if has_efficiency { fast_processors } else { logical_processors };
         // Scale list-translation workers to half the logical processors (e.g.
         // 10 workers on a 20-thread i5-13600K, 8 on 16-thread, 12 on 24+ threads)
         // so list bursts drain without starving the title's simulation threads.
@@ -208,8 +244,20 @@ impl CpuPlan {
         } else {
             half
         };
+        // Scale parallel refresh helpers (`shadow::wide`) from fast threads less
+        // two (clamped to 4..=12, e.g. 10 on a 20-thread / 12-fast-thread hybrid
+        // CPU instead of the legacy cap of 7).
+        let wide_raw = fast_threads.saturating_sub(2);
+        let wide_threads = if wide_raw < 4 {
+            4
+        } else if wide_raw > 12 {
+            12
+        } else {
+            wide_raw
+        };
         Self {
             thin_threads,
+            wide_threads,
             // 4,096 words (32 KiB, fitting comfortably in L1d) reduces `READY`
             // queue lock + condvar handoffs by 4x compared to 1,024 words.
             thin_chunk_words: 4096,
@@ -233,6 +281,7 @@ pub(crate) fn cpu_plan() -> &'static CpuPlan {
                 logical = total,
                 fast = if plan.has_efficiency_cores { fast } else { total },
                 thin_threads = plan.thin_threads,
+                wide_threads = plan.wide_threads,
                 thin_chunk_words = plan.thin_chunk_words,
                 submit_poll_us = plan.submit_poll_us,
                 hybrid = plan.has_efficiency_cores,
@@ -288,14 +337,14 @@ mod tests {
         let p12_no_rt = VramPlan::for_budget(10_183 * MIB, false);
         assert_eq!(p12_no_rt.tier, VramTier::Mid12Gb);
         assert_eq!(p12_no_rt.rt_arena_reserve_bytes, 0);
-        assert_eq!(p12_no_rt.whole_card_margin_bytes, 256 * MIB);
-        assert_eq!(p12_no_rt.soft_texture_bytes, 3_456 * MIB);
+        assert_eq!(p12_no_rt.whole_card_margin_bytes, 384 * MIB);
+        assert_eq!(p12_no_rt.soft_texture_bytes, 2_944 * MIB);
         assert_eq!(p12_no_rt.soft_idle_ms, 5_000);
-        assert_eq!(p12_no_rt.card_buffers_min_kb, 64);
-        assert_eq!(p12_no_rt.card_buffers_max_mb, 1_536);
-        assert_eq!(p12_no_rt.window_card_mb, 2_816);
-        assert_eq!(p12_no_rt.window_card_percent, 92);
-        assert_eq!(p12_no_rt.window_idle_ms, 15_000);
+        assert_eq!(p12_no_rt.card_buffers_min_kb, 256);
+        assert_eq!(p12_no_rt.card_buffers_max_mb, 1_408);
+        assert_eq!(p12_no_rt.window_card_mb, 2_304);
+        assert_eq!(p12_no_rt.window_card_percent, 93);
+        assert_eq!(p12_no_rt.window_idle_ms, 12_000);
 
         let p16_rt = VramPlan::for_budget(15_200 * MIB, true);
         assert_eq!(p16_rt.tier, VramTier::High16Gb);
@@ -322,6 +371,7 @@ mod tests {
         // 20-thread hybrid (6 P-cores / 12 threads + 8 E-cores / 8 threads).
         let hybrid = CpuPlan::for_topology(20, 12);
         assert!(hybrid.has_efficiency_cores);
+        assert_eq!(hybrid.wide_threads, 10);
         assert_eq!(hybrid.thin_threads, 10);
         assert_eq!(hybrid.thin_chunk_words, 4096);
         assert_eq!(hybrid.submit_poll_us, 250);

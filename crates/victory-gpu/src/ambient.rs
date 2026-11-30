@@ -613,9 +613,10 @@ void raise(uint3 at : SV_DispatchThreadID) {
         sum += w;
     }
     float3 all = float3(sr.w, sg.w, sb.w) / sum;
+    float3 whole = cells[CELLS].rgb;
     found = all + 1.2 * float3(dot(sr.xyz, n), dot(sg.xyz, n), dot(sb.xyz, n)) / sum;
-    found = clamp(found, 0.2 * all, 2.5 * all);
-    found = lerp(found, cells[CELLS].rgb, 0.2) * level * open;
+    found = clamp(found, 0.4 * all, 2.5 * all);
+    found = lerp(found, whole, 0.3) * level * open;
     found = (isnan(found) || isinf(found)) ? 0.0 : max(found, 0.0);
     float3 was = unpack(light[p]);
     was = (isnan(was) || isinf(was)) ? 0.0 : max(was, 0.0);
@@ -638,10 +639,14 @@ void raise(uint3 at : SV_DispatchThreadID) {
         if (was.r < 0.35 * min(was.g, was.b) && max(was.g, was.b) > 0.02) was = 0.0;
     }
     // What the program left counts as far as it can be true: the sky's light
-    // outdoors, not the blocks of other memory.
-    float top = max(dot(found, LUMA) * most, 1e-6);
+    // outdoors, not the blocks of other memory. Bound `was` against un-occluded
+    // scene radiance (`max(all, whole) * level`) so dark-albedo shaded walls
+    // facing away from the sun keep their outdoor sky hemisphere light instead
+    // of collapsing to black through wood-siding crease AO (`open`).
+    float3 ref_light = max(all, whole) * level;
+    float top = max(dot(ref_light, LUMA) * most, 1e-6);
     float has = dot(was, LUMA);
-    was *= min(1.0, top / max(has, 1e-6));
+    was *= min(1.0, top / max(has, 1e-6)) * lerp(0.55, 1.0, open);
     // Never under `least` times the estimate (1 without rays; the band's with them).
     float3 now = max(was, found * least);
     light[p] = pack(now);
@@ -927,7 +932,13 @@ static GATHERED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::
 /// glasses and eyes mirrored the sky.
 fn bound_asked() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_AMBIENT_SPECULAR_BOUND").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| {
+        if crate::pc_pipeline::on() {
+            std::env::var_os("VICTORY_AMBIENT_SPECULAR_BOUND").is_none_or(|v| v != "0")
+        } else {
+            std::env::var_os("VICTORY_AMBIENT_SPECULAR_BOUND").is_some_and(|v| v == "1")
+        }
+    })
 }
 
 /// What the passes read and write, as views in the heap the list has set.

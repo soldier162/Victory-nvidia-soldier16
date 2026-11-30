@@ -5315,6 +5315,8 @@ impl State {
     fn sky_miss_left_out(&self, p: &HostPipeline) -> bool {
         static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         !*KEEP.get_or_init(|| crate::switch::on("VICTORY_RAYMISS_KEEP"))
+            && !crate::ambient::on(crate::ambient::Role::Miss)
+            && !crate::pipeline::builder_runs()
             && p.stages.first().and_then(|s| s.shader.ambient) == Some(crate::ambient::Role::Miss)
             && matches!(self.miss_layer(p), crate::ambient::MISS_OPAQUE | crate::ambient::MISS_ALPHA)
     }
@@ -6912,7 +6914,7 @@ impl State {
             };
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("draw {count}x{instances}"), false));
-            let frontend = if count == 3 && instances == 1 { self.frontend_place() } else { None };
+            let frontend = if vertices == 3 && instances == 1 { self.frontend_place() } else { None };
             if let Some((viewport, scissor)) = &frontend {
                 viewports(list, &[*viewport]);
                 if let Some(rect) = scissor {
@@ -6931,7 +6933,7 @@ impl State {
                     scissors(list, &self.scissors);
                 }
             }
-            if count == 3 && instances == 1 {
+            if vertices == 3 && instances == 1 {
                 self.record_framegen_camera(list);
             }
             self.drew(crate::pipeline::host_pipeline(self.pipeline as This));

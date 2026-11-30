@@ -1169,7 +1169,14 @@ const LATE_AT_ONCE: usize = 8;
 /// of their own. The buffers are made with no lock held; a window handed
 /// out in the meantime stays as it is. Called by [`let_go_idle`].
 fn card_late_windows() {
-    let late = card_late();
+    // Windows are made on the card at once (`card_late() == 0`); under `VICTORY_PC_PIPELINE=1` this
+    // pass also moves those the card had no room for at that moment (run 20261130-224617: a 2.5 s
+    // dip of the DXGI budget at world load left 670 of 694 windows in the PC's memory for the whole
+    // session) once they are asked for in two frames and the room is back.
+    let late = match card_late() {
+        0 if crate::pc_pipeline::on() => 2,
+        n => n,
+    };
     if late == 0 || !cards() || WINDOW_CARD_BYTES.load(Ordering::Relaxed) >= window_card_most() {
         return;
     }
@@ -2784,7 +2791,15 @@ fn wide_threads() -> usize {
         tracing::info!(n, "threads kept for refreshes on several threads (VICTORY_WIDE_THREADS)");
         Some(n)
     });
-    asked.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get() * 3 / 8).clamp(2, 8))
+    // Under `VICTORY_PC_PIPELINE=1` the refresh helpers follow the fast threads less two
+    // (10 on a 20-thread hybrid i5-13600K) instead of the legacy cap of 8.
+    asked.unwrap_or_else(|| {
+        if crate::pc_pipeline::on() {
+            crate::pc_pipeline::cpu_plan().wide_threads
+        } else {
+            std::thread::available_parallelism().map_or(4, |n| n.get() * 3 / 8).clamp(2, 8)
+        }
+    })
 }
 
 fn run_scoped_helper(workers: &Workers, work: ScopedWork, len: usize, grain: usize, chunks: usize) {

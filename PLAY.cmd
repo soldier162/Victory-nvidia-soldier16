@@ -36,7 +36,7 @@ rem ---- defaults (the recommended start) ----
 set "C_CONSOLE=x"
 set "C_RES=1440"
 set "C_WIDE="
-set "C_DLSS=balanced"
+set "C_DLSS=performance"
 set "C_RR=0"
 set "C_FG=none"
 set "C_HDR=0"
@@ -138,7 +138,7 @@ echo   5. Off           (the game's own upscaling)
 set "A="
 set /p A=Choice [1]:
 set "C_DLSS=quality"
-if "%A%"=="2" set "C_DLSS=balanced"
+if "%A%"=="2" set "C_DLSS=performance"
 if "%A%"=="3" set "C_DLSS=performance"
 if "%A%"=="4" set "C_DLSS=dlaa"
 if "%A%"=="5" set "C_DLSS=off"
@@ -368,7 +368,7 @@ set "ARGS=!ARGS! --set VICTORY_REFRESH_SET=1 --set VICTORY_TITLE_WRITE_RANGE=1 -
 set "ARGS=!ARGS! --set VICTORY_SAME_TABLES=1 --set VICTORY_PROCESS_MEMORY=0 --set VICTORY_PC_PIPELINE=1 --set VICTORY_SETTLE_UNLOCKED=1 --set VICTORY_THIN_COALESCE=1"
 set "ARGS=!ARGS! --set VICTORY_SWEEP_ASYNC=1 --set VICTORY_SWEEP_AHEAD=1 --set VICTORY_SUBMIT_SPLIT=1 --set VICTORY_OFF_LINE=1 --set VICTORY_LATE_WAIT_LISTS=256"
 set "ARGS=!ARGS! --set VICTORY_LIBRARY_KEEP_MB=0 --set VICTORY_WARM_LIBRARY_ALL=1 --set VICTORY_TEXTURE_CACHE=1"
-set "ARGS=!ARGS! --set VICTORY_CARD_BUFFERS_MIN_KB=64 --set VICTORY_CARD_CPU_HEAP=1 --set VICTORY_INDIRECT_MERGE=1 --set VICTORY_INDIRECT_BATCH=2 --set VICTORY_REFRESH_SPANS=1 --set VICTORY_HEAP_HOOKS=1"
+set "ARGS=!ARGS! --set VICTORY_CARD_BUFFERS_MIN_KB=256 --set VICTORY_CARD_CPU_HEAP=1 --set VICTORY_INDIRECT_MERGE=1 --set VICTORY_INDIRECT_BATCH=2 --set VICTORY_REFRESH_SPANS=1 --set VICTORY_HEAP_HOOKS=1"
 exit /b 0
 
 :hdrwhite

@@ -2257,7 +2257,15 @@ fn first_upload_decision(
     if allowance_mb == 0 {
         return FirstUpload::AllowanceOff;
     }
-    let ceiling = room_line(budget).saturating_add(allowance_mb << 20).min(budget / 100 * 80);
+    let mut ceiling = room_line(budget).saturating_add(allowance_mb << 20).min(budget / 100 * 80);
+    // `VICTORY_PC_PIPELINE=1`: first uploads stop 512 MiB past the plan's soft texture size, not at
+    // 80% of the card. Run 20261130-224617 admitted 29,152 first uploads past "no room" and grew the
+    // texture copies to 4,667 MB, which pushed the card to 10,037 MB over a 9,977 MB budget (WDDM
+    // paging, 48 ms to 82 ms of card time a frame while driving).
+    let plan = crate::pc_pipeline::vram_plan(Some(budget), crate::shadow::rt_arenas_on());
+    if let Some(plan) = plan {
+        ceiling = ceiling.min(plan.soft_texture_bytes.saturating_add(512 << 20));
+    }
     // The 80% ceiling is on bytes held by host copies of textures, not on
     // every byte the title has on the card. Using `used - free texture
     // blocks` here counted the title's render targets twice: at 22:41:23
@@ -2290,7 +2298,8 @@ fn first_upload_decision(
     // (`widest_free`).
     let new_card_bytes = reserve.saturating_sub(free_blocks);
     let needs_new_block = new_card_bytes > 0 || reserve > widest_free;
-    if needs_new_block && used.saturating_add(new_card_bytes) >= budget {
+    let guard = plan.map_or(budget, |plan| budget.saturating_sub(plan.whole_card_margin_bytes));
+    if needs_new_block && used.saturating_add(new_card_bytes) >= guard {
         return FirstUpload::WholeCard;
     }
     FirstUpload::Allow

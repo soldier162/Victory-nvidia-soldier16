@@ -518,6 +518,13 @@ fn state_of(g: &Graphics) -> Result<GraphicsState, Refusal> {
             g.depth_format.into(),
         ));
     };
+    // Console rectangle-list pipelines (`RECTANGLES` = 19) synthesize a D3D12
+    // geometry stage (`rect_list_gs`) that requires the full container's `OSG1`
+    // written-component mask and `PSV0` interpolation flags; leave those few UI
+    // pipelines to `create_stream` so `rect_list_gs` is never refused by D3D12.
+    if i32::from(g.topology) == 19 {
+        return Err("a rectangle pipeline left to the whole container for its geometry stage");
+    }
     s.depth_format = depth_format;
     s.topology = D3D12_PRIMITIVE_TOPOLOGY_TYPE(g.topology.into());
 

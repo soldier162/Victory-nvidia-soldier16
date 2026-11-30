@@ -2573,7 +2573,10 @@ fn rest() -> std::time::Duration {
             return std::time::Duration::ZERO;
         }
         let us = *US.get_or_init(|| {
-            std::env::var("VICTORY_GUARD_REST").ok().and_then(|v| v.trim().parse().ok()).filter(|us| *us > 1).unwrap_or(3000)
+            // Under `VICTORY_PC_PIPELINE=1` a resting-open block closes after 0.5 ms, not 3 ms:
+            // run 20261130-224617 re-copied 40 to 90 blocks (2.5 to 5.8 MB) a frame with no write.
+            let default = if crate::pc_pipeline::on() { 500 } else { 3000 };
+            std::env::var("VICTORY_GUARD_REST").ok().and_then(|v| v.trim().parse().ok()).filter(|us| *us > 1).unwrap_or(default)
         });
         std::time::Duration::from_micros(us)
     }
