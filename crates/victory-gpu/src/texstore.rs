@@ -25,8 +25,8 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 const DATA_FILE: &str = "textures-data.bin";
 const INDEX_FILE: &str = "textures-index.bin";
-const INDEX_MAGIC: u32 = 0x5458_5331;
-const INDEX_VERSION: u32 = 1;
+const INDEX_MAGIC: u32 = 0x5458_5332;
+const INDEX_VERSION: u32 = 2;
 const ALIGN: u64 = 4096;
 const POOL_CAP: usize = 8;
 const POOL_MAX_BUF: usize = 32 * 1024 * 1024;
@@ -647,8 +647,47 @@ pub fn log_stats() {
     }
 }
 
+/// Hashes texture descriptor words and the entire `tiled` byte slice using
+/// BLAKE3 (`128`-bit key + `64`-bit verification fingerprint = 192-bit full
+/// cryptographic digest over 100% of the tiled bytes). Called after `with_title`
+/// has resolved `VICTORY_SOFT_VIEWS=copies`, eliminating sparse-sample collisions
+/// and unmapped soft-view placeholder reads.
+pub(crate) fn full_key(
+    desc_words: &[u32],
+    first_mip: u32,
+    mip_count: u32,
+    staging_size: usize,
+    tiled: &[u8],
+) -> Option<ProbeKey> {
+    if tiled.is_empty() || staging_size == 0 {
+        return None;
+    }
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"victory-texstore-full-v2");
+    hasher.update(&first_mip.to_le_bytes());
+    hasher.update(&mip_count.to_le_bytes());
+    hasher.update(&(tiled.len() as u64).to_le_bytes());
+    hasher.update(&(staging_size as u64).to_le_bytes());
+    hasher.update(&(desc_words.len() as u32).to_le_bytes());
+    for &w in desc_words {
+        hasher.update(&w.to_le_bytes());
+    }
+    hasher.update(tiled);
+
+    let digest = hasher.finalize();
+    let b = digest.as_bytes();
+    let lo = u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
+    let hi = u64::from_le_bytes([b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]]);
+    let fp = u64::from_le_bytes([b[16], b[17], b[18], b[19], b[20], b[21], b[22], b[23]]);
+    Some(ProbeKey {
+        key: (lo, hi),
+        fingerprint: if fp == 0 { 1 } else { fp },
+    })
+}
+
 /// Deterministic sample offsets (`<= 16` slices of up to 64 bytes, `< 1 KiB`
 /// total) across `[0 .. read_len)`, always covering start, middle, and tail.
+#[cfg(test)]
 fn sample_offsets(read_len: usize) -> ([usize; 16], usize, usize) {
     let mut offs = [0usize; 16];
     if read_len == 0 {
@@ -684,8 +723,8 @@ fn sample_offsets(read_len: usize) -> ([usize; 16], usize, usize) {
 
 /// Hashes texture descriptor words + up to 16 deterministic 64-byte slices read
 /// straight from the title's memory via [`crate::host::read_into`] into a stack
-/// buffer. Zero heap allocation and `<= 1024` bytes touched. Returns `None` if
-/// any sampled page is not mapped yet.
+/// buffer (kept for unit tests).
+#[cfg(test)]
 pub(crate) fn probe_key(
     desc_words: &[u32],
     first_mip: u32,
@@ -740,6 +779,7 @@ pub(crate) fn probe_key(
 
 /// Reads cached detiled bytes for `key` directly into `dst_upload_ptr`
 /// (`D3D12_HEAP_TYPE_UPLOAD`).
+#[cfg(test)]
 pub(crate) fn load_into_upload(key: (u64, u64), dst_upload_ptr: *mut u8, dst_size: usize) -> bool {
     let Some(store) = STORE.get() else {
         return false;

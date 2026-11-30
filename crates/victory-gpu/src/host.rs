@@ -3081,7 +3081,6 @@ fn close_lean() -> u8 {
         Ok("0") => 0,
         Ok("notes") => 1,
         Ok(_) => 2,
-        Err(_) if crate::pc_pipeline::on() => 2,
         Err(_) => 0,
     })
 }

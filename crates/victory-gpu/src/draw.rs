@@ -591,7 +591,7 @@ pub(crate) fn batches() -> u8 {
         Some("1") => 1,
         Some("2") => 2,
         Some("3") => 3,
-        None if crate::pc_pipeline::on() => 3,
+        None if crate::pc_pipeline::on() => 2,
         _ => 1,
     })
 }
@@ -613,13 +613,7 @@ pub(crate) fn batches() -> u8 {
 /// waits. The first wait in each host list is always kept.
 pub(crate) fn quiet_waits() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        if crate::pc_pipeline::on() {
-            std::env::var_os("VICTORY_QUIET_WAITS").is_none_or(|v| v != "0")
-        } else {
-            std::env::var_os("VICTORY_QUIET_WAITS").is_some_and(|v| v == "1")
-        }
-    })
+    *ON.get_or_init(|| std::env::var_os("VICTORY_QUIET_WAITS").is_some_and(|v| v == "1"))
 }
 
 /// The records clamped by the pass opened last ([`batches`]).
@@ -8461,11 +8455,16 @@ fn reclaim_dynamic_room(heap: usize, host: &crate::descriptor::host::HostHeap, n
             return Some(got);
         }
     }
-    crate::host::settle_for_fence();
-    if crate::pc_pipeline::on() {
-        crate::host::reclaim_finished_nonblocking();
+    for _ in 0..8 {
+        crate::host::settle_for_fence();
+        if crate::pc_pipeline::on() {
+            crate::host::reclaim_finished_nonblocking();
+        }
+        if let Some(got) = host.dynamic(n).or_else(|| unparked_room(heap, host, n)) {
+            return Some(got);
+        }
     }
-    host.dynamic(n).or_else(|| unparked_room(heap, host, n))
+    None
 }
 
 /// Title heap, then the table, its slot count and a hash of its records.

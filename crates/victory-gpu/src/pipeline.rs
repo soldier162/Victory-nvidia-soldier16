@@ -852,11 +852,7 @@ pub(crate) fn host_pipeline_masked<'a>(this: This) -> Option<&'a host::HostPipel
             let mut shaders = p.shaders.clone();
             shaders[ps] = shaders[ps].masked();
             let graphics = p.host.graphics.as_deref().map(|g| Box::new(g.clone()));
-            let m = Arc::new(make::Pending::new(shaders, graphics));
-            if library::has_stored(m.key()) {
-                make::early(&m);
-            }
-            Some(m)
+            Some(Arc::new(make::Pending::new(shaders, graphics)))
         })
         .as_ref()?;
     make::made_or_start(masked)
@@ -1035,7 +1031,7 @@ fn hand_out(
     let masked = {
         let cell = OnceLock::new();
         if let Some(mkey) = make::Pending::masked_key(&shaders, host.graphics.as_deref())
-            && (library::has_stored(&mkey) || library::wanted_early(&mkey))
+            && library::wanted_early(&mkey)
             && let Some(ps) = shaders.iter().position(|s| s.stage == "pixel")
         {
             let mut mshaders = shaders.clone();

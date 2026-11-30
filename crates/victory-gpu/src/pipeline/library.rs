@@ -1624,6 +1624,7 @@ fn stored_set() -> &'static RwLock<HashSet<String>> {
 /// only for pipelines compiled during the current session): true when `key` is
 /// resident in `host-pipelines.bin`, so worker threads can deserialize it in
 /// ~50-150 us at pipeline creation with zero draw-time misses.
+#[cfg(test)]
 pub(crate) fn has_stored(key: &str) -> bool {
     let opened = OPENED.load(Ordering::Relaxed);
     if opened != 1 && startup_stored().contains(key) {

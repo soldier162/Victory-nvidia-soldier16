@@ -108,16 +108,12 @@ fn parse_narrow_barriers(raw: Option<&str>) -> u8 {
     mask
 }
 
-/// Active sub-mode bitmask for `VICTORY_NARROW_BARRIERS` (defaults to
-/// `NARROW_ALL` under `VICTORY_PC_PIPELINE=1` when unset so console barriers
-/// map to scoped D3D12 barriers instead of full-GPU `UAV_BARRIER` drains).
+/// Active sub-mode bitmask for `VICTORY_NARROW_BARRIERS` (opt-in via env var;
+/// off by default so aliased / GPU-VA vertex and skinning UAV writes always get
+/// exact hardware synchronization).
 pub(crate) fn narrow_mask() -> u8 {
     static MASK: OnceLock<u8> = OnceLock::new();
-    *MASK.get_or_init(|| match std::env::var("VICTORY_NARROW_BARRIERS").ok() {
-        Some(raw) => parse_narrow_barriers(Some(&raw)),
-        None if crate::pc_pipeline::on() => NARROW_ALL,
-        None => 0,
-    })
+    *MASK.get_or_init(|| parse_narrow_barriers(std::env::var("VICTORY_NARROW_BARRIERS").ok().as_deref()))
 }
 
 /// Whether placed-copy barriers in `place.rs` are narrowed (`place` sub-mode).

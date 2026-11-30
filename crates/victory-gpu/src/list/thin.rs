@@ -202,7 +202,7 @@ impl Front {
         }
         if !self.here && coalesce() {
             if repeats(&self.words, self.last, op, args)
-                || coalesce_sync(&mut self.words, self.last, op, args)
+                || (coalesce_barriers() && coalesce_sync(&mut self.words, self.last, op, args))
             {
                 REPEATS.fetch_add(1, Relaxed);
                 return;
@@ -225,7 +225,7 @@ impl Front {
         }
         if !self.here
             && op == BARRIER
-            && coalesce()
+            && coalesce_barriers()
             && args.len() == 1
             && blobs.len() == 1
             && coalesce_barrier(&mut self.words, self.last, args[0] as u32, blobs[0])
@@ -724,6 +724,14 @@ fn coalesce() -> bool {
         Some("0") => false,
         _ => crate::pc_pipeline::on(),
     })
+}
+
+/// Opt-in coalescing of consecutive `SYNC` and `BARRIER` records on the thin
+/// tape (`VICTORY_THIN_COALESCE_BARRIERS=1`; off by default so console syncs
+/// and barriers always preserve exact sub-batch boundaries).
+fn coalesce_barriers() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_THIN_COALESCE_BARRIERS").is_some_and(|v| v == "1"))
 }
 
 /// Calls left out as repeats since the last line of the log.

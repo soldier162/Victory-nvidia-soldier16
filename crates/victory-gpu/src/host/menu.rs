@@ -363,8 +363,8 @@ const ITEMS: &[Item] = &[
     // One refresh step per host copy between title writes, over the span of its ranges (`refresh_spans`).
     Item { var: "VICTORY_REFRESH_SPANS", label: "REFRESH SPANS", values: ON_UNSET, live: false },
     Item { var: "VICTORY_PLACED_FILLS", label: "CONSTANTS AFTER PLACED COPIES", values: UNSET_ON, live: false },
-    Item { var: "VICTORY_NARROW_BARRIERS", label: "NARROW GPU BARRIERS", values: ON_UNSET, live: false },
-    Item { var: "VICTORY_INDIRECT_BATCH", label: "INDIRECT BATCH", values: &[("3", "3"), ("2", "2"), ("1", "1"), ("0", "0 OFF")], live: false },
+    Item { var: "VICTORY_NARROW_BARRIERS", label: "NARROW GPU BARRIERS", values: UNSET_ON, live: false },
+    Item { var: "VICTORY_INDIRECT_BATCH", label: "INDIRECT BATCH", values: &[("2", "2"), ("3", "3"), ("1", "1"), ("0", "0 OFF")], live: false },
     Item { var: "VICTORY_TEXTURE_CACHE", label: "PC TEXTURE CACHE", values: ON_UNSET, live: false },
     // Lists' command allocators taken anew when 30 s old, idle pooled lists and spare scratch nobody took let go
     // (`crate::host::allocator_trim`; read once at start): for long sessions and PCs short of memory. Upstream's port of

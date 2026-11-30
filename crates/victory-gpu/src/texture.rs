@@ -208,7 +208,6 @@ pub(crate) static BY_MODE: [std::sync::atomic::AtomicU64; 28] = [const { std::sy
 #[derive(Default)]
 struct Last {
     hash: Option<Digest>,
-    texstore: Option<crate::texstore::ProbeKey>,
     asked: u64,
     /// The frame a partly mapped texture was last read in.
     partial: Option<u64>,
@@ -2231,13 +2230,7 @@ impl Staging {
     /// The host copy holds what the staging buffer was filled from
     /// ([`unchanged`]).
     fn note_held(&self) {
-        let last = self.last.lock().unwrap_or_else(|e| e.into_inner());
-        let held = if last.texstore.is_some() {
-            None
-        } else {
-            last.hash.map(|hash| (self.first, hash))
-        };
-        drop(last);
+        let held = self.last.lock().unwrap_or_else(|e| e.into_inner()).hash.map(|hash| (self.first, hash));
         *self.holds.lock().unwrap_or_else(|e| e.into_inner()) = held;
     }
 
@@ -2248,55 +2241,6 @@ impl Staging {
             && self.layout.desc.swizzle.0 != 0
             && self.read >= 16 * 1024
             && (16 * 1024..=32 * 1024 * 1024).contains(&(self.bytes as usize))
-    }
-
-    /// Probes `self.memory` (`<= 1 KiB`) and, on a hit in [`crate::texstore`],
-    /// reads PC-native 256-byte row-pitch bytes directly from `textures-data.bin`
-    /// into `self.data` (`D3D12_HEAP_TYPE_UPLOAD`) with one OS move per byte,
-    /// skipping the full tiled copy and CPU RDNA2 detiling.
-    fn try_texstore(
-        &self,
-        last: &mut Last,
-        size: usize,
-        looked: Option<u64>,
-        blind_look: Option<bool>,
-    ) -> (Option<(usize, bool)>, Option<crate::texstore::ProbeKey>) {
-        let Some(probed) = self
-            .texstore_eligible()
-            .then(|| {
-                crate::texstore::probe_key(
-                    &self.desc_words,
-                    self.first,
-                    self.mips - self.first,
-                    self.memory as usize,
-                    size,
-                    self.bytes as usize,
-                )
-            })
-            .flatten()
-        else {
-            last.texstore = None;
-            return (None, None);
-        };
-        if last.texstore == Some(probed) {
-            note_looked(last, looked, blind_look, 1024);
-            return (Some((1024, false)), Some(probed));
-        }
-        if crate::texstore::load_probed_into_upload(probed, self.data, self.bytes as usize) {
-            use std::sync::atomic::Ordering::Relaxed;
-            self.dirty.store(true, Relaxed);
-            if self.unzeroed.load(Relaxed) {
-                self.unzeroed.store(false, Relaxed);
-            }
-            last.texstore = Some(probed);
-            last.hash = Some(Digest((u128::from(probed.key.1) << 64) | u128::from(probed.key.0)));
-            note_looked(last, looked, blind_look, 1024);
-            #[cfg(feature = "diagnostics")]
-            crate::copystat::add(crate::copystat::C::TexChanged, size as u64);
-            return (Some((1024, true)), Some(probed));
-        }
-        last.texstore = None;
-        (None, Some(probed))
     }
 
     /// Detiles the texture memory into the staging buffer if it changed
@@ -2629,15 +2573,6 @@ impl Staging {
             }
             return size;
         }
-        let probed = match self.try_texstore(last, size, looked, blind_look) {
-            (Some((read_bytes, changed)), _) => {
-                if changed {
-                    found_blind(last);
-                }
-                return read_bytes;
-            }
-            (None, probed) => probed,
-        };
         // (A texture with pages in views the runtime keeps in its books
         // alone, `VICTORY_SOFT_VIEWS`, has no memory to read in place: its
         // bytes come from the pages, through the copy. `_mapped` is held: no
@@ -2653,7 +2588,7 @@ impl Staging {
                 }
                 last.hash = Some(hash);
                 found_blind(last);
-                self.fill_from_title(tiled, probed);
+                self.detile(tiled);
                 #[cfg(feature = "diagnostics")]
                 crate::copystat::add(crate::copystat::C::TexChanged, size as u64);
                 size
@@ -2671,7 +2606,7 @@ impl Staging {
         }
         last.hash = Some(hash);
         found_blind(last);
-        self.fill_from_title(tiled, probed);
+        self.detile(tiled);
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::TexChanged, size as u64);
         size
@@ -2686,17 +2621,6 @@ impl Staging {
     /// pages that are there ([`Staging::fill`]). Returns the bytes read.
     fn refresh_unlocked(&self, last: &mut Last, size: usize, looked: Option<u64>, blind_look: Option<bool>) -> usize {
         use std::sync::atomic::Ordering::Relaxed;
-        let probed = if all_there(self.memory, size) {
-            match self.try_texstore(last, size, looked, blind_look) {
-                (Some((read_bytes, _)), _) => {
-                    UNLOCKED[0].fetch_add(1, Relaxed);
-                    return read_bytes;
-                }
-                (None, probed) => probed,
-            }
-        } else {
-            None
-        };
         let read = with_read(size, |read| {
             if !crate::host::read_into(self.memory, read) {
                 return false;
@@ -2705,7 +2629,7 @@ impl Staging {
             let hash = digest(read);
             if last.hash != Some(hash) {
                 last.hash = Some(hash);
-                self.fill_from_title(read, probed);
+                self.detile(read);
             }
             true
         });
@@ -2736,17 +2660,6 @@ impl Staging {
         blind_look: Option<bool>,
     ) -> Option<bool> {
         use std::sync::atomic::Ordering::Relaxed;
-        let probed = if all_there(self.memory, size) {
-            match self.try_texstore(last, size, looked, blind_look) {
-                (Some((_, changed)), _) => {
-                    EXACT_UNLOCKED[0].fetch_add(1, Relaxed);
-                    return Some(changed);
-                }
-                (None, probed) => probed,
-            }
-        } else {
-            None
-        };
         let mut changed = false;
         let read = with_read(size, |read| {
             if !crate::host::read_into(self.memory, read) {
@@ -2756,7 +2669,7 @@ impl Staging {
             let hash = digest(read);
             if last.hash != Some(hash) {
                 last.hash = Some(hash);
-                self.fill_from_title(read, probed);
+                self.detile(read);
                 changed = true;
             }
             true
@@ -2839,16 +2752,15 @@ impl Staging {
     }
 
     /// Detiles `tiled` (the texture's memory) into the staging buffer.
+    /// On a [`crate::texstore`] hit (`full_key` BLAKE3 over all bytes of `tiled`
+    /// and descriptor metadata), reads the pre-detiled 256-byte row-pitch PC
+    /// surface straight from `<cache_dir>\textures\textures-data.bin` into
+    /// `self.data` (`D3D12_HEAP_TYPE_UPLOAD`), skipping CPU RDNA2 detiling.
     fn detile(&self, tiled: &[u8]) {
-        self.fill_from_title(tiled, None);
+        self.fill_from_title(tiled);
     }
 
-    /// Detiles `tiled` into the staging buffer (`self.data`). On a PC texture
-    /// store miss (`probed`), borrows a cached system-RAM `Vec<u8>` from
-    /// [`crate::texstore`], detiles into that RAM buffer, copies once into
-    /// `self.data` (`D3D12_HEAP_TYPE_UPLOAD`), and hands the RAM buffer to the
-    /// background writer without ever reading back from upload memory.
-    fn fill_from_title(&self, tiled: &[u8], probed: Option<crate::texstore::ProbeKey>) {
+    fn fill_from_title(&self, tiled: &[u8]) {
         self.dirty.store(true, std::sync::atomic::Ordering::Relaxed);
         // Levels on demand: which levels are the title's is judged here,
         // once, for what the staging buffer holds from now on. The step
@@ -2892,14 +2804,31 @@ impl Staging {
             crate::gpudetile::STATS[3].fetch_add(started.elapsed().as_micros() as u64, Relaxed);
             return;
         }
+        // (Never set without `VICTORY_STAGING_NO_ZERO`.)
+        let unzeroed = self.unzeroed.load(std::sync::atomic::Ordering::Relaxed);
+        let store_key = if self.texstore_eligible() && !all_zero(&tiled[..size]) {
+            crate::texstore::full_key(
+                &self.desc_words,
+                self.first,
+                self.mips - self.first,
+                self.bytes as usize,
+                &tiled[..size],
+            )
+        } else {
+            None
+        };
+        if let Some(probed) = store_key
+            && crate::texstore::load_probed_into_upload(probed, self.data, self.bytes as usize)
+        {
+            if unzeroed {
+                self.unzeroed.store(false, std::sync::atomic::Ordering::Relaxed);
+            }
+            return;
+        }
         DETILED[1].fetch_add(size as u64, Relaxed);
         DETILED[2].fetch_add(1, Relaxed);
         let _timed = DetileTimed(started);
-        // (Never set without `VICTORY_STAGING_NO_ZERO`.)
-        let unzeroed = self.unzeroed.load(std::sync::atomic::Ordering::Relaxed);
-        if let Some(probed) = probed
-            && self.texstore_eligible()
-            && !all_zero(tiled)
+        if let Some(probed) = store_key
             && crate::texstore::wants_save(probed, self.bytes as usize)
             && let Some(mut ram_buf) = crate::texstore::take_buffer(self.bytes as usize)
         {

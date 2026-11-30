@@ -1022,7 +1022,7 @@ static PREFETCHED: Mutex<Option<std::collections::HashMap<String, Arc<Pending>>>
 /// (RTX 3060). Started from the book at the title's first pipeline, they
 /// are loaded during the logos and the menu.
 pub(crate) fn adopt(p: Pending) -> Arc<Pending> {
-    if !prefetch_on() || !(super::library::wanted_early(&p.key) || super::library::has_stored(&p.key)) {
+    if !prefetch_on() || !super::library::wanted_early(&p.key) {
         return Arc::new(p);
     }
     let mut map = PREFETCHED.lock().unwrap_or_else(|e| e.into_inner());
@@ -1078,8 +1078,7 @@ fn early_start(p: &Arc<Pending>) {
     if !p.shaders.is_empty()
         && (p.scene_input
             || screen
-            || super::library::wanted_early(&p.key)
-            || super::library::has_stored(&p.key))
+            || super::library::wanted_early(&p.key))
     {
         super::library::EARLY.fetch_add(1, Ordering::Relaxed);
         start(p, if p.scene_input { REQUESTED } else { EARLY });

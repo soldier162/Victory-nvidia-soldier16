@@ -3234,7 +3234,11 @@ impl HostHeap {
             // stays 0 for a sampler heap and only the heap's size grows. a heap too big for the
             // card is made again without the tail, and a draw that needs a table is then dropped
             // and counted by the pipeline layer.
-            let tail = if sampler { crate::pipeline::host::sampler_tail() } else { 0 };
+            let tail = if sampler {
+                2048u32.saturating_sub(count + extra).min(crate::pipeline::host::sampler_tail())
+            } else {
+                0
+            };
             match make(count + extra + tail) {
                 Ok(heap) => (heap, count, count + extra + tail),
                 Err(e) if tail != 0 => {

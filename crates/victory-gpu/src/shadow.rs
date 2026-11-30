@@ -1146,11 +1146,9 @@ fn card_late() -> u32 {
     static FRAMES: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *FRAMES.get_or_init(|| {
         match std::env::var("VICTORY_CARD_WINDOWS_LATE").ok().as_deref().map(str::trim) {
-            Some("0") => 0,
+            Some("0") | None => 0,
             Some("1") => 2,
-            Some(s) => s.parse::<u32>().unwrap_or(if crate::pc_pipeline::on() { 2 } else { 0 }),
-            None if crate::pc_pipeline::on() => 2,
-            None => 0,
+            Some(s) => s.parse::<u32>().unwrap_or(0),
         }
     })
 }

@@ -416,8 +416,11 @@ pub(crate) fn sampler_table() -> bool {
 }
 
 /// Sampler slots kept after the title's in every sampler heap, for the
-/// tables of [`sampler_table`].
-pub(crate) const SAMPLER_TAIL: u32 = 256;
+/// tables of [`sampler_table`] (`D3D12_MAX_SHADER_VISIBLE_SAMPLER_HEAP_SIZE`
+/// is 2,048 and the title's heap holds ~68 samplers; 256 overflowed after a
+/// few minutes of play, forcing 1,850+ pipelines back to static samplers and
+/// missing `host-pipelines.bin`).
+pub(crate) const SAMPLER_TAIL: u32 = 1024;
 
 /// How many slots a sampler heap of the host gets past the title's: none
 /// unless the sampler tables are on. Read by `HostHeap::new` when it makes
