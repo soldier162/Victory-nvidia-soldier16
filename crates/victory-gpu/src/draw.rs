@@ -8441,16 +8441,22 @@ fn unparked_room(heap: usize, host: &crate::descriptor::host::HostHeap, n: u32) 
     SharedTables::unpark(heap, host).then(|| host.dynamic(n)).flatten()
 }
 
-/// Reclaims dynamic descriptor slots from settled flights: on `VICTORY_THIN=1`
-/// worker threads under `VICTORY_PC_PIPELINE=1`, drains already-landed flights
-/// non-blockingly so worker threads never stall on GPU fences or contend on
-/// `host.submitted` against `victory-submit`.
+/// Reclaims dynamic descriptor slots from settled flights: tries lock-free
+/// `reclaim_finished_nonblocking` + `unparked_room` first so `VICTORY_THIN=1`
+/// workers avoid unnecessary fence waits, and falls back to unlocked
+/// `settle_for_fence` (`VICTORY_SETTLE_UNLOCKED=1`) only if still short so
+/// zero sky/water/world draws are ever dropped.
 fn reclaim_dynamic_room(heap: usize, host: &crate::descriptor::host::HostHeap, n: u32) -> Option<u32> {
-    if crate::pc_pipeline::on() && crate::list::thin::is_worker() {
+    if crate::pc_pipeline::on() {
         crate::host::reclaim_finished_nonblocking();
-        return host.dynamic(n).or_else(|| unparked_room(heap, host, n));
+        if let Some(got) = host.dynamic(n).or_else(|| unparked_room(heap, host, n)) {
+            return Some(got);
+        }
     }
     crate::host::settle_for_fence();
+    if crate::pc_pipeline::on() {
+        crate::host::reclaim_finished_nonblocking();
+    }
     host.dynamic(n).or_else(|| unparked_room(heap, host, n))
 }
 

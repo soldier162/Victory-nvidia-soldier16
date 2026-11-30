@@ -84,16 +84,15 @@ impl VramPlan {
             }
         } else if mb > 0 && mb <= 12_800 {
             // 10-12 GB cards (DXGI budget ~10.2-11.2 GiB):
-            // Render targets (~1.8 GiB) + DLSS RR/SR + 4x MFG (~2.1 GiB) +
-            // RT arenas (~1.0 GiB) + shader-written buffers (~1.1 GiB) +
-            // windows (~0.5 GiB) + driver/heaps (~0.8 GiB) = ~7.3 GiB, leaving
-            // ~2.2-2.6 GiB for hot textures with ~700+ MiB under budget.
+            // Without RT, ~1.7 GiB of BVH arenas + Ray Reconstruction is freed,
+            // allowing higher texture residency and card-buffer capacity while
+            // staying safely below the DXGI budget.
             Self {
                 tier: VramTier::Mid12Gb,
-                whole_card_margin_bytes: 640 * MIB,
-                soft_texture_bytes: if rt_native { 2_240 * MIB } else { 2_944 * MIB },
-                soft_idle_ms: 3_000,
-                card_buffers_max_mb: if rt_native { 1_152 } else { 1_664 },
+                whole_card_margin_bytes: if rt_native { 640 * MIB } else { 256 * MIB },
+                soft_texture_bytes: if rt_native { 2_240 * MIB } else { 3_584 * MIB },
+                soft_idle_ms: if rt_native { 3_000 } else { 5_000 },
+                card_buffers_max_mb: if rt_native { 1_152 } else { 1_792 },
                 rt_arena_reserve_bytes: if rt_native { 1_280 * MIB } else { 0 },
             }
         } else if mb > 0 && mb <= 16_896 {
@@ -244,7 +243,9 @@ mod tests {
 
         let p12_no_rt = VramPlan::for_budget(10_437 * MIB, false);
         assert_eq!(p12_no_rt.rt_arena_reserve_bytes, 0);
-        assert_eq!(p12_no_rt.soft_texture_bytes, 2_944 * MIB);
+        assert_eq!(p12_no_rt.whole_card_margin_bytes, 256 * MIB);
+        assert_eq!(p12_no_rt.soft_texture_bytes, 3_584 * MIB);
+        assert_eq!(p12_no_rt.card_buffers_max_mb, 1_792);
 
         let p16 = VramPlan::for_budget(15_200 * MIB, true);
         assert_eq!(p16.tier, VramTier::High16Gb);

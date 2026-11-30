@@ -172,6 +172,11 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_PC_PIPELINE", "1"),
     ("VICTORY_SETTLE_UNLOCKED", "1"),
     ("VICTORY_THIN_COALESCE", "1"),
+    ("VICTORY_SWEEP_ASYNC", "1"),
+    ("VICTORY_SWEEP_AHEAD", "1"),
+    ("VICTORY_SUBMIT_SPLIT", "1"),
+    ("VICTORY_OFF_LINE", "1"),
+    ("VICTORY_LATE_WAIT_LISTS", "512"),
     // DLSS 2nd-Gen Transformer Preset L & NVIDIA Reflex Low Latency + Boost
     ("VICTORY_DLSS_PRESET", "l"),
     ("VICTORY_REFLEX", "boost"),

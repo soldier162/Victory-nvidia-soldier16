@@ -110,7 +110,7 @@ impl DynamicSlots {
         if n == 0 || n > self.len {
             return None;
         }
-        if self.segregated && n > 8 {
+        if self.segregated && n >= 64 {
             return self.alloc_top_down(n);
         }
         if self.free < n || n >= self.too_long {

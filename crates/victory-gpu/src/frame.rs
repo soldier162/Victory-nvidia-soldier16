@@ -88,7 +88,13 @@ fn interval_override() -> Option<Duration> {
     static OVERRIDE: std::sync::OnceLock<Option<Duration>> = std::sync::OnceLock::new();
     *OVERRIDE.get_or_init(|| {
         let us = std::env::var("VICTORY_FRAME_INTERVAL_US").ok()?.trim().parse::<u64>().ok()?;
-        let interval = (1_000..=1_000_000).contains(&us).then(|| Duration::from_micros(us));
+        let interval = (1_000..=1_000_000).contains(&us).then(|| {
+            #[cfg(windows)]
+            if us == 1_000 && crate::pc_pipeline::on() {
+                return Duration::ZERO;
+            }
+            Duration::from_micros(us)
+        });
         match interval {
             Some(interval) => tracing::info!(?interval, "VICTORY_FRAME_INTERVAL_US: frame interval overridden"),
             None => tracing::warn!(us, "VICTORY_FRAME_INTERVAL_US outside 1000..=1000000: ignored"),
