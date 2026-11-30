@@ -143,8 +143,15 @@ enum CardCpu {
 pub(crate) static PRIVATE_CPU_BYTES: AtomicU64 = AtomicU64::new(0);
 
 impl CardCpu {
+    /// Where the bytes are: two-sided card copies keep their shader-visible buffer
+    /// in `DEFAULT` VRAM (`Shadow::buffer`) and only stage dirty CPU pages from
+    /// `Card::staging` into an upload buffer on submission (`own_sends`). Using
+    /// pageable `VirtualAlloc` pages (`CardCpu::Private`) instead of a second
+    /// `D3D12_HEAP_TYPE_CUSTOM` resource avoids pinning duplicate `L0` PCIe memory.
     fn private_enabled() -> bool {
-        crate::asked_for!("VICTORY_CARD_CPU_HEAP") && crate::host::own_sends() && !crate::host::upcheck::on()
+        let want = crate::asked_for!("VICTORY_CARD_CPU_HEAP")
+            || (crate::pc_pipeline::on() && crate::toggled!("VICTORY_CARD_CPU_HEAP"));
+        want && crate::host::own_sends() && !crate::host::upcheck::on()
     }
 
     fn allocate(size: u64) -> Option<(Self, *mut u8)> {
@@ -470,23 +477,31 @@ fn card_limits() -> (u64, u64) {
     *LIMITS.get_or_init(|| {
         let env_mb = |name: &str| std::env::var(name).ok().and_then(|v| v.trim().parse::<u64>().ok());
         let vram_budget = crate::host::host().and_then(|h| h.video_memory()).map(|[budget, ..]| budget);
+        let min_mb_override = env_mb("VICTORY_CARD_BUFFERS_MIN_MB");
+        let min_kb_raw = std::env::var("VICTORY_CARD_BUFFERS_MIN_KB").ok();
         let max_override = env_mb("VICTORY_CARD_BUFFERS_MB");
         let (mut min_bytes, mut max_bytes) = resolve_card_limits(
             vram_budget,
-            env_mb("VICTORY_CARD_BUFFERS_MIN_MB"),
+            min_mb_override,
             max_override,
         );
-        if max_override.is_none()
-            && let Some(plan) = crate::pc_pipeline::vram_plan(vram_budget, rt_arenas_on())
-        {
-            max_bytes = max_bytes.min(plan.card_buffers_max_mb << 20);
+        // Under `VICTORY_PC_PIPELINE=1`, `VramPlan` admits every >= 64 KiB title
+        // buffer onto `DEFAULT` VRAM (bypassing the 512 KiB floor) and sizes the
+        // buffer pool directly from the discrete-VRAM tier unless overridden.
+        if let Some(plan) = crate::pc_pipeline::vram_plan(vram_budget, rt_arenas_on()) {
+            if min_mb_override.is_none() && min_kb_raw.is_none() {
+                min_bytes = plan.card_buffers_min_kb << 10;
+            }
+            if max_override.is_none() {
+                max_bytes = plan.card_buffers_max_mb << 20;
+            }
         }
         // `VICTORY_CARD_BUFFERS_MIN_KB` (after fxceless c36971b2) says the
         // least size in KiB, so that it can go under 1 MiB: 64 is every title
         // buffer. Copies under 1 MiB are nearly all there are and few bytes;
         // in the PC's memory every load, store and atomic a shader does on
         // them crosses the bus.
-        if let Some(kib) = std::env::var("VICTORY_CARD_BUFFERS_MIN_KB").ok().and_then(|v| v.trim().parse::<u64>().ok())
+        if let Some(kib) = min_kb_raw.as_deref().and_then(|v| v.trim().parse::<u64>().ok())
             && kib > 0
         {
             min_bytes = kib << 10;
@@ -853,7 +868,13 @@ fn window_card_most() -> u64 {
     *MOST.get_or_init(|| {
         let asked = std::env::var("VICTORY_CARD_WINDOWS_MB").ok().and_then(|v| v.trim().parse::<u64>().ok());
         let vram = crate::host::host().and_then(|h| h.video_memory()).map(|[budget, ..]| budget);
-        let mut mb = asked.unwrap_or_else(|| default_window_card_mb(vram));
+        let mut mb = match asked {
+            Some(mb) => mb,
+            None => match crate::pc_pipeline::vram_plan(vram, rt_arenas_on()) {
+                Some(plan) => plan.window_card_mb,
+                None => default_window_card_mb(vram),
+            },
+        };
         // On <= 12 GiB cards with native ray tracing on, `ARENA_CARD_BYTES` holds ~1 GiB of
         // card memory; capping windows at 512 MiB leaves local VRAM for the arenas and
         // shader-written title buffers without crossing the adapter budget.
@@ -898,7 +919,10 @@ fn window_card_percent(budget: u64) -> u64 {
             .and_then(|v| v.trim().parse::<u64>().ok())
             .map(|percent| percent.clamp(50, 97))
     })
-    .unwrap_or_else(|| default_window_card_percent(budget))
+    .unwrap_or_else(|| {
+        crate::pc_pipeline::vram_plan(Some(budget), rt_arenas_on())
+            .map_or_else(|| default_window_card_percent(budget), |plan| plan.window_card_percent)
+    })
 }
 
 /// The default of [`window_card_percent`] for a budget of `budget` bytes:
@@ -1069,21 +1093,33 @@ fn window_room_for(size: u64) -> Option<ID3D12Resource> {
         return None;
     }
     // Windows stay under their line ([`window_line`]: a share of the budget by the card's
-    // size, less the room kept) and never pass the texture line either.
+    // size, less the room kept). Under `VICTORY_PC_PIPELINE=1`, streamed textures are
+    // governed by `soft_texture_bytes`, so active world windows may fill `DEFAULT` VRAM up
+    // to `plan.window_card_percent` (below `whole_card_margin_bytes`) instead of stopping
+    // at `VICTORY_TEXTURE_ROOM_PERCENT` (80-86%) and spilling vertex/meshlet reads to PCIe.
     let memory = host.video_memory();
-    if let Some([budget, used, ..]) = memory
-        && (used + size
+    if let Some([budget, used, ..]) = memory {
+        let percent = window_card_percent(budget);
+        let pc_cap = crate::pc_pipeline::vram_plan(Some(budget), rt_arenas_on())
+            .map(|plan| (budget / 100 * percent).min(budget.saturating_sub(plan.whole_card_margin_bytes)));
+        let cap = pc_cap.unwrap_or_else(|| crate::resource::room_line(budget));
+        let fits = match pc_cap {
+            Some(limit) => used.saturating_add(size) <= limit,
+            None => crate::resource::card_copy_fits(budget, used, size),
+        };
+        if used + size
             > window_line(
                 budget,
-                window_card_percent(budget),
+                percent,
                 card_room_kept() + crate::resource::targets_room_kept(memory),
-                crate::resource::room_line(budget),
+                cap,
             )
-            || !crate::resource::card_copy_fits(budget, used, size))
-    {
-        WINDOW_ROOM_REFUSED[0].fetch_add(1, Ordering::Relaxed);
-        WINDOW_ROOM_REFUSED[1].fetch_add(size, Ordering::Relaxed);
-        return None;
+            || !fits
+        {
+            WINDOW_ROOM_REFUSED[0].fetch_add(1, Ordering::Relaxed);
+            WINDOW_ROOM_REFUSED[1].fetch_add(size, Ordering::Relaxed);
+            return None;
+        }
     }
     if WINDOW_CARD_BYTES.fetch_add(size, Ordering::Relaxed) + size > most {
         WINDOW_CARD_BYTES.fetch_sub(size, Ordering::Relaxed);
@@ -1109,9 +1145,11 @@ pub(crate) type DirtyRanges = Arc<Vec<(usize, usize)>>;
 fn card_late() -> u32 {
     static FRAMES: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *FRAMES.get_or_init(|| {
-        match std::env::var("VICTORY_CARD_WINDOWS_LATE").ok().and_then(|v| v.trim().parse::<u32>().ok()) {
-            Some(1) => 2,
-            Some(frames) => frames,
+        match std::env::var("VICTORY_CARD_WINDOWS_LATE").ok().as_deref().map(str::trim) {
+            Some("0") => 0,
+            Some("1") => 2,
+            Some(s) => s.parse::<u32>().unwrap_or(if crate::pc_pipeline::on() { 2 } else { 0 }),
+            None if crate::pc_pipeline::on() => 2,
             None => 0,
         }
     })
@@ -1242,7 +1280,13 @@ static WINDOW_ROOM_REFUSED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 fn card_windows_idle_ms() -> u64 {
     static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *MS.get_or_init(|| {
-        std::env::var("VICTORY_CARD_WINDOWS_IDLE_MS").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0)
+        std::env::var("VICTORY_CARD_WINDOWS_IDLE_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or_else(|| {
+                let vram = crate::host::host().and_then(|h| h.video_memory()).map(|[budget, ..]| budget);
+                crate::pc_pipeline::vram_plan(vram, rt_arenas_on()).map_or(0, |plan| plan.window_idle_ms)
+            })
     })
 }
 
@@ -10029,16 +10073,26 @@ pub(crate) fn exact_alloc_size(len: u64) -> u64 {
 
 /// Byte budget for quarantined + ready recycled buffers in [`exact`]
 /// (`VICTORY_EXACT_POOL_MB`; `0` disables pooling and bucket rounding; unset
-/// defaults to 64 MiB on a small host, 256 MiB under limited host RAM, else
-/// 320 MiB — a small host's L0 must not fill what Windows lets the card
-/// share, issue #1520).
-fn exact_pool_limit_from(small_ram: bool, limited_ram: bool, override_mb: Option<u64>) -> u64 {
+/// defaults to 64 MiB on a small host or under `VICTORY_PC_PIPELINE=1`, 256 MiB
+/// under limited host RAM, else 320 MiB — capping idle `L0` shared-memory
+/// quarantine saves 256 MiB of pinned PCIe RAM on discrete GPUs, and a small
+/// host's L0 must not fill what Windows lets the card share, issue #1520).
+fn exact_pool_limit_for(
+    small_ram: bool,
+    limited_ram: bool,
+    pc_pipeline: bool,
+    override_mb: Option<u64>,
+) -> u64 {
     match override_mb {
         Some(mb) => mb.saturating_mul(1 << 20),
-        None if small_ram => 64 << 20,
+        None if small_ram || pc_pipeline => 64 << 20,
         None if limited_ram => 256 << 20,
         None => 320 << 20,
     }
+}
+
+fn exact_pool_limit_from(small_ram: bool, limited_ram: bool, override_mb: Option<u64>) -> u64 {
+    exact_pool_limit_for(small_ram, limited_ram, crate::pc_pipeline::on(), override_mb)
 }
 
 fn exact_pool_limit() -> u64 {
@@ -11126,7 +11180,7 @@ mod exact_tests {
 
     use super::{
         EXACT_IDLE_FRAMES, EXACT_MIN_ALLOC, EXACT_MOST, EXACT_QUARANTINE_FRAMES, ExactPolicy,
-        ExactPool, ExactStore, exact_bucket, exact_pool_limit_from,
+        ExactPool, ExactStore, exact_bucket, exact_pool_limit_for, exact_pool_limit_from,
     };
 
     #[test]
@@ -11146,6 +11200,8 @@ mod exact_tests {
         assert_eq!(exact_pool_limit_from(false, true, None), 256 * MIB);
         assert_eq!(exact_pool_limit_from(true, true, None), 64 * MIB);
         assert_eq!(exact_pool_limit_from(true, false, None), 64 * MIB);
+        assert_eq!(exact_pool_limit_for(false, false, true, None), 64 * MIB);
+        assert_eq!(exact_pool_limit_for(false, false, true, Some(192)), 192 * MIB);
         assert_eq!(exact_pool_limit_from(false, false, Some(0)), 0);
         assert_eq!(exact_pool_limit_from(true, true, Some(128)), 128 * MIB);
         assert_eq!(exact_pool_limit_from(false, false, Some(u64::MAX)), u64::MAX);

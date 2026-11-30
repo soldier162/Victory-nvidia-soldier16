@@ -361,10 +361,11 @@ const ITEMS: &[Item] = &[
     Item { var: "VICTORY_PLACED_READS", label: "PLACED READS (UNTESTED)", values: UNSET_ON, live: false },
     Item { var: "VICTORY_PLACED_ORDER", label: "PLACED ORDER (UNTESTED)", values: UNSET_ON, live: false },
     // One refresh step per host copy between title writes, over the span of its ranges (`refresh_spans`).
-    Item { var: "VICTORY_REFRESH_SPANS", label: "REFRESH SPANS", values: UNSET_ON, live: false },
+    Item { var: "VICTORY_REFRESH_SPANS", label: "REFRESH SPANS", values: ON_UNSET, live: false },
     Item { var: "VICTORY_PLACED_FILLS", label: "CONSTANTS AFTER PLACED COPIES", values: UNSET_ON, live: false },
-    Item { var: "VICTORY_NARROW_BARRIERS", label: "NARROW GPU BARRIERS", values: UNSET_ON, live: false },
-    Item { var: "VICTORY_INDIRECT_BATCH", label: "INDIRECT BATCH", values: STAGES, live: false },
+    Item { var: "VICTORY_NARROW_BARRIERS", label: "NARROW GPU BARRIERS", values: ON_UNSET, live: false },
+    Item { var: "VICTORY_INDIRECT_BATCH", label: "INDIRECT BATCH", values: &[("3", "3"), ("2", "2"), ("1", "1"), ("0", "0 OFF")], live: false },
+    Item { var: "VICTORY_TEXTURE_CACHE", label: "PC TEXTURE CACHE", values: ON_UNSET, live: false },
     // Lists' command allocators taken anew when 30 s old, idle pooled lists and spare scratch nobody took let go
     // (`crate::host::allocator_trim`; read once at start): for long sessions and PCs short of memory. Upstream's port of
     // skornuta's memory stack; the row stands in for Zeitad/VIctory-NVIDIA-MemoryStack's profile switch. On by
@@ -575,6 +576,11 @@ fn about_item(var: &str) -> [&'static str; 3] {
             "DRAWS THE GAME HAS THE CARD WORK OUT ARE SENT IN BATCHES.",
             "HIGHER STAGES BATCH MORE: FASTER. LOWER IT IF PARTS OF",
             "THE PICTURE GO MISSING.",
+        ],
+        "VICTORY_TEXTURE_CACHE" => [
+            "ON: DETILED PC TEXTURES ARE SAVED IN CACHE SO LATER RUNS",
+            "LOAD THEM STRAIGHT TO THE CARD WITHOUT DETILING AGAIN.",
+            "OFF: DETILED FROM GAME MEMORY EVERY RUN.",
         ],
         "VICTORY_CARD_BUFFERS_MIN_KB" => [
             "THE SMALLEST GAME BUFFER CHECKED FOR CHANGES ON THE CARD",
@@ -2680,7 +2686,7 @@ mod tests {
 
     #[test]
     fn a_shared_save_name_is_shown_in_letters_the_menu_has() {
-        let names = vec!["save 2026-11-27 23-45-10.zip".to_owned(), "Jason's boat ~ 100% [\u{e9}] and a very long name that goes on and on.zip".to_owned()];
+        let names = vec!["save 2026-11-27 23-45-10.zip".to_owned(), "player's boat ~ 100% [\u{e9}] and a very long name that goes on and on.zip".to_owned()];
         let mut menu = Menu { values: vec![String::new(); ITEMS.len() + BINDS.len()], started: Vec::new(), at: ACTS + IMPORT, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: names, import_at: 0, picking: true, binds: None, capturing: None };
         menu.started = menu.values.clone();
         let check = |menu: &Menu| {

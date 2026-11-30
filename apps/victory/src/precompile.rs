@@ -1299,7 +1299,7 @@ fn pipelines(every: bool, computes: &HashSet<String>) -> Result<Ended> {
     if made.stopped {
         return Ok(Ended::Stopped);
     }
-    let (stored, asked) = warm::into_library(None, computes)?;
+    let (stored, asked) = warm::into_library(None, computes, every)?;
     println!("Library: {} of {} stored.", grouped(stored as u64), grouped(asked as u64));
     // what `--every-pipeline` would add
     let more = made.known.saturating_sub(made.asked);
@@ -1451,10 +1451,20 @@ pub(crate) fn run(o: &play::Precompile, exe: &Path) -> Result<()> {
         .filter(|d| !d.as_os_str().is_empty())
         .with_context(|| format!("no folder around {}", exe.display()))?
         .to_path_buf();
-    let ended = steps(vec![folder], o.jobs, o.deep, o.every_pipeline, o.shaders_only)?;
+    let ended = steps(vec![folder.clone()], o.jobs, o.deep, o.every_pipeline, o.shaders_only)?;
     if ended == Ended::Stopped {
         exit_stopped();
     }
+    let cfg = victory_core::Config::load()?;
+    let textures_dir = cfg.cache_subdir("textures")?;
+    let (tex_count, tex_warmed) =
+        victory_hle::modules::d3d12x::prepare_and_warm_textures(&textures_dir, &folder)?;
+    println!(
+        "Textures: {} cached in {} ({} MB preloaded).",
+        grouped(tex_count as u64),
+        textures_dir.display(),
+        grouped(tex_warmed >> 20)
+    );
     // Only a whole precompile (shaders and pipelines both) ends the offer.
     if ended == Ended::Whole
         && !o.shaders_only

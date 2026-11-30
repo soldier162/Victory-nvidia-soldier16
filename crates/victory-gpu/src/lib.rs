@@ -169,6 +169,8 @@ mod ab;
 #[cfg(windows)]
 mod tdr;
 #[cfg(windows)]
+pub mod texstore;
+#[cfg(windows)]
 mod texture;
 pub mod timeline;
 #[cfg(windows)]

@@ -442,6 +442,23 @@ impl Pending {
         &self.key
     }
 
+    pub(crate) fn masked_key(
+        shaders: &[Arc<Shader>],
+        graphics: Option<&GraphicsState>,
+    ) -> Option<String> {
+        let ps = shaders.iter().position(|s| s.stage == "pixel")?;
+        let mut key = blake3::Hasher::new();
+        for (i, s) in shaders.iter().enumerate() {
+            key.update(s.stage.as_bytes());
+            key.update(s.hash.as_bytes());
+            if i == ps {
+                key.update(b"-mask");
+            }
+        }
+        key.update(graphics.map(|g| g.describe()).unwrap_or_default().as_bytes());
+        Some(key.finalize().to_hex()[..32].to_owned())
+    }
+
     /// Why it is left out on purpose ([`left_out`]), as a run takes it: a
     /// pipeline written down ahead of a run (`known::note_compute`) and left
     /// out is never asked to be made, as a run never makes it.
@@ -473,6 +490,7 @@ impl Pending {
                     // pipeline state are on the worker `victory-ours-twin`, never
                     // on this thread, and until it is made the title's program runs.
                     if let Some(made) = &made {
+                        super::library::note_stored(&self.key);
                         made.queue_twin();
                     }
                     made
@@ -1004,7 +1022,7 @@ static PREFETCHED: Mutex<Option<std::collections::HashMap<String, Arc<Pending>>>
 /// (RTX 3060). Started from the book at the title's first pipeline, they
 /// are loaded during the logos and the menu.
 pub(crate) fn adopt(p: Pending) -> Arc<Pending> {
-    if !prefetch_on() || !super::library::wanted_early(&p.key) {
+    if !prefetch_on() || !(super::library::wanted_early(&p.key) || super::library::has_stored(&p.key)) {
         return Arc::new(p);
     }
     let mut map = PREFETCHED.lock().unwrap_or_else(|e| e.into_inner());
@@ -1057,7 +1075,12 @@ fn early_start(p: &Arc<Pending>) {
         return;
     }
     let screen = p.screen && screens_first() && screen_early();
-    if !p.shaders.is_empty() && (p.scene_input || screen || super::library::wanted_early(&p.key)) {
+    if !p.shaders.is_empty()
+        && (p.scene_input
+            || screen
+            || super::library::wanted_early(&p.key)
+            || super::library::has_stored(&p.key))
+    {
         super::library::EARLY.fetch_add(1, Ordering::Relaxed);
         start(p, if p.scene_input { REQUESTED } else { EARLY });
     }

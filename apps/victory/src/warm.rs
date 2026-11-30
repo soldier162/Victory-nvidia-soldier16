@@ -817,6 +817,7 @@ fn fill_library(dir: &Path, keys: &[String], fingerprint: &str, made: &[usize], 
                     }
                     Some((_, why)) => {
                         if why.is_none() && last == Some(n) {
+                            victory_hle::modules::d3d12x::note_stored_pipeline(&keys[n]);
                             stored.fetch_add(1, Ordering::Relaxed);
                             lock(pending).push(n);
                         }
@@ -861,34 +862,63 @@ fn library_workers(jobs: Option<usize>, pipelines: usize) -> usize {
 /// The library's save writes the slow list back from its first reading:
 /// nothing in this process may read that list (through the library) before
 /// `run` has ended, or the lines `run` added would be written over.
-pub(crate) fn into_library(jobs: Option<usize>, computes: &HashSet<String>) -> Result<(usize, usize)> {
+pub(crate) fn into_library(
+    jobs: Option<usize>,
+    computes: &HashSet<String>,
+    every_pipeline: bool,
+) -> Result<(usize, usize)> {
+    const LIBRARY_CAP_BYTES: u64 = 3_200 << 20;
     let dir = folder()?;
     let cfg = victory_core::Config::load()?;
     known::use_library(cfg.cache_subdir("shaders")?);
     let keys = known::keys(&dir);
     let read = |file: &str| std::fs::read_to_string(dir.join(file)).unwrap_or_default();
-    let (bad, early) = (read("warm-bad.txt"), read("early-pipelines.txt"));
+    let (bad, early, listed_done) = (read("warm-bad.txt"), read("early-pipelines.txt"), read("warm-done.txt"));
+    let fp = fingerprint().0;
     // As `run` took them: one that ended a process for another translator,
     // driver or card was tried again there.
-    let bad = bad_keys(&bad, &fingerprint().0);
+    let bad = bad_keys(&bad, &fp);
+    let done_in_warm: HashSet<&str> = listed_done
+        .lines()
+        .filter_map(|line| line.split_once(' ').and_then(|(of, key)| (of == fp).then_some(key)))
+        .collect();
     let early: HashSet<&str> = early.lines().collect();
     let drawn = drawn_with(&dir);
     // `VICTORY_WARM_LIBRARY=1`: the compute pipelines of the files (`computes`, those
     // `run` was asked for) go in too: a child made or quarantined each, so none is
     // compiled cold here, where a compiler crash would end the whole warm.
+    // `VICTORY_WARM_LIBRARY_ALL=1` (or `--every-pipeline`): every pipeline `run` already
+    // compiled into the driver cache (`warm-done.txt`) goes into `host-pipelines.bin` up to
+    // `LIBRARY_CAP_BYTES` (3.2 GiB), without cold-compiling unquarantined entries in one process.
+    let all_warmed = every_pipeline
+        || std::env::var_os("VICTORY_WARM_LIBRARY_ALL").is_some_and(|v| v == "1");
     let no_keys = HashSet::new();
     let compute = if library_on() { computes } else { &no_keys };
     let mut all: Vec<usize> = (0..keys.len())
         .filter(|&n| {
             let key = keys[n].as_str();
-            !bad.contains(key) && (drawn.contains(key) || compute.contains(key))
+            !bad.contains(key)
+                && ((all_warmed && done_in_warm.contains(key)) || drawn.contains(key) || compute.contains(key))
         })
         .collect();
-    all.sort_by_key(|&n| (!early.contains(keys[n].as_str()), &keys[n]));
+    all.sort_by_key(|&n| {
+        let key = keys[n].as_str();
+        (!early.contains(key), !(drawn.contains(key) || compute.contains(key)), &keys[n])
+    });
     let threads = library_workers(jobs, all.len());
-    println!("into the pipeline library: {} pipelines (loading and slow ones), {threads} threads", all.len());
+    println!(
+        "into the pipeline library: {} pipelines ({}), {threads} threads",
+        all.len(),
+        if all_warmed { "all warmed up to 3.2 GiB" } else { "loading and slow ones" }
+    );
+    let disk_bytes = |d: &Path| {
+        std::fs::metadata(d.join("host-pipelines.bin"))
+            .map_or(0, |m| m.len())
+            .max(std::fs::metadata(d.join("host-pipelines.next")).map_or(0, |m| m.len()))
+    };
     let began = Instant::now();
     let made = AtomicUsize::new(0);
+    let capped = AtomicBool::new(disk_bytes(&dir) > LIBRARY_CAP_BYTES);
     // (The threads pull pipelines one at a time off `next`, in this order: early ones
     // first, and no thread is left with a chunk of slow ones at the end.)
     let next = AtomicUsize::new(0);
@@ -900,30 +930,42 @@ pub(crate) fn into_library(jobs: Option<usize>, computes: &HashSet<String>) -> R
     progress.watch(|| {
         std::thread::scope(|s| {
             for _ in 0..threads {
-                let (made, kept, saving, progress, dir, began, all, next) =
-                    (&made, &kept, &saving, &progress, &dir, &began, &all, &next);
+                let (made, capped, kept, saving, progress, dir, began, all, next, keys) =
+                    (&made, &capped, &kept, &saving, &progress, &dir, &began, &all, &next, &keys);
                 s.spawn(move || {
                     // pipelines are pulled off one index, not dealt by thread number
                     // beforehand: a thread with slow ones does not keep the others
                     // waiting at the end; the book's index is read once a thread
-                    if !precompile::stopped() {
-                        known::make_pulled(dir, all, next, |_, came| {
-                            // before a pipeline: on unless a stop was asked for
-                            let Some((_, why)) = came else { return !precompile::stopped() };
-                            made.fetch_add(usize::from(why.is_none()), Ordering::Relaxed);
+                    if !precompile::stopped() && !capped.load(Ordering::Relaxed) {
+                        known::make_pulled(dir, all, next, |n, came| {
+                            // before a pipeline: on unless a stop was asked for or 3.2 GiB reached
+                            let Some((_, why)) = came else {
+                                return !precompile::stopped() && !capped.load(Ordering::Relaxed);
+                            };
+                            let done_now = if why.is_none() {
+                                victory_hle::modules::d3d12x::note_stored_pipeline(&keys[n]);
+                                made.fetch_add(1, Ordering::Relaxed) + 1
+                            } else {
+                                made.load(Ordering::Relaxed)
+                            };
                             progress.add(1);
-                            // what is stored so far written out once a minute, by
-                            // whichever thread gets there (another one saving: the next time)
+                            // what is stored so far written out once a minute (or every 1,000
+                            // pipelines once 15,000 are stored so the 3.2 GiB cap is checked),
+                            // by whichever thread gets there
                             let since = |at: u64| (began.elapsed().as_millis() as u64).saturating_sub(at);
-                            if since(kept.load(Ordering::Relaxed)) >= KEEP_EVERY.as_millis() as u64
+                            let check_cap = done_now >= 15_000 && done_now.is_multiple_of(1000);
+                            if (check_cap || since(kept.load(Ordering::Relaxed)) >= KEEP_EVERY.as_millis() as u64)
                                 && !saving.swap(true, Ordering::AcqRel)
                             {
                                 known::keep_library();
+                                if disk_bytes(dir) > LIBRARY_CAP_BYTES {
+                                    capped.store(true, Ordering::Release);
+                                }
                                 // the minute counts from the end of the save, which can take a while
                                 kept.store(began.elapsed().as_millis() as u64, Ordering::Relaxed);
                                 saving.store(false, Ordering::Release);
                             }
-                            true
+                            !capped.load(Ordering::Relaxed)
                         });
                     }
                 });

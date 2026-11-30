@@ -701,23 +701,49 @@ pub(crate) fn sync_heaps() {
         // for per-draw tables; raw writes there must not be mirrored.
         let mirrored_count = heap.desc.count.min(host.count());
         // The records of some frames ago that no draw read through a table
-        // since: a shader may pick them by index.
-        let before = host.copied_before(frame);
-        let of_tables = std::sync::atomic::AtomicU64::new(0);
-        crate::land::each_view(true, before.len().div_ceil(records_a_job), &|n| {
-            let mut batch = host::QueueFlusher::new(host);
-            for &index in before.chunks(records_a_job).nth(n).unwrap_or_default() {
-                if host.copied_tabled(index, frame) {
-                    of_tables.fetch_add(1, Relaxed);
-                } else {
-                    batch.mirror(index, start + u64::from(index) * step, false);
+        // since: a shader may pick them by index. `copied_before` only pops
+        // entries written >= `COPIED_GRACE` (4) frames ago, so running once
+        // per `(host.id(), frame)` avoids ~20 redundant lock/sort passes a frame.
+        static LAST_COPIED_BEFORE: std::sync::Mutex<Vec<(u64, u64)>> =
+            std::sync::Mutex::new(Vec::new());
+        let host_id = host.id();
+        let need_copied_before = {
+            let mut seen = LAST_COPIED_BEFORE.lock().unwrap_or_else(|e| e.into_inner());
+            match seen.iter_mut().find(|(id, _)| *id == host_id) {
+                Some((_, last)) if *last == frame => false,
+                Some((_, last)) => {
+                    *last = frame;
+                    true
+                }
+                None => {
+                    if seen.len() >= 64 {
+                        seen.remove(0);
+                    }
+                    seen.push((host_id, frame));
+                    true
                 }
             }
-        });
-        let of_tables = of_tables.into_inner();
-        tabled += of_tables;
-        mirrored += before.len() as u64 - of_tables;
-        kinds[4] += before.len() as u64 - of_tables;
+        };
+        if need_copied_before {
+            let before = host.copied_before(frame);
+            if !before.is_empty() {
+                let of_tables = std::sync::atomic::AtomicU64::new(0);
+                crate::land::each_view(true, before.len().div_ceil(records_a_job), &|n| {
+                    let mut batch = host::QueueFlusher::new(host);
+                    for &index in before.chunks(records_a_job).nth(n).unwrap_or_default() {
+                        if host.copied_tabled(index, frame) {
+                            of_tables.fetch_add(1, Relaxed);
+                        } else {
+                            batch.mirror(index, start + u64::from(index) * step, false);
+                        }
+                    }
+                });
+                let of_tables = of_tables.into_inner();
+                tabled += of_tables;
+                mirrored += before.len() as u64 - of_tables;
+                kinds[4] += before.len() as u64 - of_tables;
+            }
+        }
         // Those of the changed pages, made together at the end.
         let mut make: Vec<u32> = Vec::new();
         // Ranges of the heap to look at.

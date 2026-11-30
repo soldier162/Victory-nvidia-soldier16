@@ -341,16 +341,43 @@ pub fn warm_shader(container: &[u8]) -> Result<bool, String> {
 }
 
 /// Keeps the host's translations of the title's shaders in `dir` (a
-/// folder of the cache) across runs, and its compiled pipelines beside it
-/// (`pipelines`).
+/// folder of the cache) across runs, and its compiled pipelines and
+/// PC-native texture cache beside it (`pipelines`, `textures`).
 pub fn use_shader_cache(dir: std::path::PathBuf) {
     #[cfg(windows)]
     {
         victory_gpu::pipeline::use_pipeline_cache(dir.with_file_name("pipelines"));
+        victory_gpu::texstore::use_texture_cache(dir.with_file_name("textures"));
         victory_gpu::shader_cache::use_shader_cache(dir);
     }
     #[cfg(not(windows))]
     let _ = dir;
+}
+
+/// Records that `key` is stored in `host-pipelines.bin` so the next run
+/// deserializes it on worker threads as soon as the title creates it.
+pub fn note_stored_pipeline(key: &str) {
+    #[cfg(windows)]
+    victory_gpu::pipeline::note_stored_pipeline(key);
+    #[cfg(not(windows))]
+    let _ = key;
+}
+
+/// Prepares `<cache_dir>\textures` and warms cached detiled textures plus any
+/// loose `.png`/`.dds` files under `game_dir` into the OS standby cache.
+pub fn prepare_and_warm_textures(
+    textures_dir: &std::path::Path,
+    game_dir: &std::path::Path,
+) -> std::io::Result<(usize, u64)> {
+    #[cfg(windows)]
+    {
+        victory_gpu::texstore::prepare_and_warm(textures_dir, game_dir)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (textures_dir, game_dir);
+        Ok((0, 0))
+    }
 }
 
 pub(crate) fn module() -> HleModule {

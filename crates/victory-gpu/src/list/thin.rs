@@ -200,9 +200,13 @@ impl Front {
         if self.closed || self.recording.is_none() {
             return;
         }
-        if coalesce() && repeats(&self.words, self.last, op, args) {
-            REPEATS.fetch_add(1, Relaxed);
-            return;
+        if !self.here && coalesce() {
+            if repeats(&self.words, self.last, op, args)
+                || coalesce_sync(&mut self.words, self.last, op, args)
+            {
+                REPEATS.fetch_add(1, Relaxed);
+                return;
+            }
         }
         self.last = Some(self.words.len());
         self.words.push(op | (args.len() as u64) << 16);
@@ -219,8 +223,21 @@ impl Front {
         if self.closed || self.recording.is_none() {
             return;
         }
+        if !self.here
+            && op == BARRIER
+            && coalesce()
+            && args.len() == 1
+            && blobs.len() == 1
+            && coalesce_barrier(&mut self.words, self.last, args[0] as u32, blobs[0])
+        {
+            REPEATS.fetch_add(1, Relaxed);
+            if self.words.len() >= chunk_words() {
+                self.hand_over();
+            }
+            return;
+        }
         let at = self.words.len();
-        self.last = None;
+        self.last = if op == BARRIER { Some(at) } else { None };
         self.words.push(0);
         self.words.extend_from_slice(args);
         for blob in blobs {
@@ -725,6 +742,115 @@ fn repeats(words: &[u64], last: Option<usize>, op: u64, args: &[u64]) -> bool {
                 && words[at] == op | (args.len() as u64) << 16
                 && words[at + 1..] == *args
         })
+}
+
+/// Coalesces two consecutive `Plain::SYNC` records on the thin tape in place
+/// when no draw, dispatch, copy or state call ran between them. Where the bytes
+/// are: only the recording thread's `Front::words` stream in PC memory is
+/// updated in place. Note `flags == 0` is a full sync in `sync_flags_need_uav`,
+/// so merging `0` with non-zero flags preserves `0`.
+fn coalesce_sync(words: &mut [u64], last: Option<usize>, op: u64, args: &[u64]) -> bool {
+    if op != Plain::SYNC as u64 || args.len() != 4 {
+        return false;
+    }
+    let Some(at) = last else {
+        return false;
+    };
+    if words.len() != at + 5 || words[at] != (Plain::SYNC as u64 | (4 << 16)) {
+        return false;
+    }
+    let same_span = (words[at + 3] == 0 && words[at + 4] == 0 && args[2] == 0 && args[3] == 0)
+        || words[at + 2..at + 5] == args[1..4];
+    if !same_span {
+        return false;
+    }
+    let f1 = words[at + 1] as u32;
+    let f2 = args[0] as u32;
+    words[at + 1] = if f1 == 0 || f2 == 0 { 0 } else { u64::from(f1 | f2) };
+    words[at + 2] |= args[1];
+    true
+}
+
+const BARRIER_WORDS: usize = size_of::<Barrier>() / 8;
+const _: () = assert!(size_of::<Barrier>() == BARRIER_WORDS * 8);
+const _: () = assert!(align_of::<Barrier>() <= align_of::<u64>());
+
+/// Coalesces two consecutive `BARRIER` records on the thin tape in place when
+/// no work ran between them, neither batch carries aliasing barriers (`kind == 1`),
+/// and no transition (`kind == 0`) in the second batch names a resource already
+/// transitioned in the first (preserving D3D12 single-batch legality).
+fn coalesce_barrier(words: &mut Vec<u64>, last: Option<usize>, count: u32, blob: &[u8]) -> bool {
+    let incoming_n = count as usize;
+    if blob.len() != incoming_n.saturating_mul(size_of::<Barrier>()) {
+        return false;
+    }
+    let Some(at) = last else {
+        return false;
+    };
+    if at + 2 > words.len() || (words[at] & 0xffff) != BARRIER {
+        return false;
+    }
+    let prev_n = words[at + 1] as usize;
+    if words.len() != at + 2 + prev_n.saturating_mul(BARRIER_WORDS) {
+        return false;
+    }
+    if incoming_n == 0 {
+        return true;
+    }
+    if prev_n > 32 || incoming_n > 32 {
+        return false;
+    }
+    // SAFETY: `words[at + 2..]` holds `prev_n * BARRIER_WORDS` initialized `u64`
+    // words and `align_of::<Barrier>() <= align_of::<u64>()`.
+    let prev = unsafe {
+        std::slice::from_raw_parts(words.as_ptr().add(at + 2).cast::<Barrier>(), prev_n)
+    };
+    if prev.iter().any(|b| b.kind == 1) {
+        return false;
+    }
+    let mut to_add: Vec<Barrier> = Vec::with_capacity(incoming_n);
+    for idx in 0..incoming_n {
+        // SAFETY: `blob.len() == incoming_n * size_of::<Barrier>()`.
+        let b = unsafe {
+            blob.as_ptr()
+                .add(idx * size_of::<Barrier>())
+                .cast::<Barrier>()
+                .read_unaligned()
+        };
+        if b.kind == 1 {
+            return false;
+        }
+        if b.kind == 0
+            && !b.first.is_null()
+            && prev.iter().any(|p| p.kind == 0 && p.first == b.first)
+        {
+            return false;
+        }
+        if b.kind == 2
+            && (prev.iter().any(|p| p.kind == 2 && p.first == b.first)
+                || to_add.iter().any(|p| p.kind == 2 && p.first == b.first))
+        {
+            continue;
+        }
+        to_add.push(b);
+    }
+    if !to_add.is_empty() {
+        let from = words.len();
+        words.resize(from + to_add.len() * BARRIER_WORDS, 0);
+        // SAFETY: `words` was resized for `to_add.len()` `Barrier` values.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                to_add.as_ptr().cast::<u8>(),
+                words.as_mut_ptr().add(from).cast::<u8>(),
+                to_add.len() * size_of::<Barrier>(),
+            );
+        }
+        let new_count = prev_n + to_add.len();
+        words[at + 1] = new_count as u64;
+        let new_len = (words.len() - at - 1) as u64;
+        words[at] = BARRIER | (new_len << 16);
+    }
+    true
 }
 
 /// The methods whose arguments are all plain values: the one the title calls,
@@ -1656,6 +1782,45 @@ mod repeat_tests {
         words.push(0);
         assert!(!repeats(&words, last, table, &[2, 0x5000]));
         assert!(!repeats(&words, None, table, &[2, 0x5000]));
+    }
+
+    #[test]
+    fn consecutive_sync_and_barrier_records_coalesce_in_place() {
+        use super::{BARRIER, BARRIER_WORDS, Barrier, bytes_of, coalesce_barrier, coalesce_sync};
+        let sync_op = Plain::SYNC as u64;
+        let (mut words, last) = written(sync_op, &[0x2000, 1, 0, 0]);
+        assert!(coalesce_sync(&mut words, last, sync_op, &[0x0020_0000, 2, 0, 0]));
+        assert_eq!(&words[2..6], &[0x0020_2000, 3, 0, 0]);
+        // Full-sync `flags == 0` stays `0` when merged with partial cache flags.
+        assert!(coalesce_sync(&mut words, last, sync_op, &[0, 4, 0, 0]));
+        assert_eq!(&words[2..6], &[0, 7, 0, 0]);
+        // Address-scoped syncs with distinct ranges stay separate.
+        assert!(!coalesce_sync(&mut words, last, sync_op, &[1, 0, 0x1000, 64]));
+
+        let b1 = Barrier { kind: 0, flags: 0, first: 0x1000 as _, second: 0, last: 4 };
+        let b2 = Barrier { kind: 0, flags: 0, first: 0x2000 as _, second: 0, last: 8 };
+        let uav = Barrier { kind: 2, flags: 0, first: 0x3000 as _, second: 0, last: 0 };
+        let mut stream = vec![99u64];
+        let at = stream.len();
+        stream.push(BARRIER | ((1 + BARRIER_WORDS) as u64) << 16);
+        stream.push(1);
+        stream.resize(at + 2 + BARRIER_WORDS, 0);
+        // SAFETY: `stream` has `BARRIER_WORDS` u64s reserved after `at + 2`.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                (&raw const b1).cast::<u8>(),
+                stream.as_mut_ptr().add(at + 2).cast::<u8>(),
+                size_of::<Barrier>(),
+            );
+        }
+        // Distinct resource transitions + duplicate UAV barriers coalesce in place.
+        let batch2 = [b2, uav, uav];
+        assert!(coalesce_barrier(&mut stream, Some(at), 3, bytes_of(batch2.as_ptr(), 3)));
+        assert_eq!(stream[at + 1], 3);
+        assert_eq!(stream.len(), at + 2 + 3 * BARRIER_WORDS);
+        // Same-resource transition is kept as a separate `ResourceBarrier` call.
+        let same_res = [Barrier { kind: 0, flags: 0, first: 0x1000 as _, second: 4, last: 0 }];
+        assert!(!coalesce_barrier(&mut stream, Some(at), 1, bytes_of(same_res.as_ptr(), 1)));
     }
 }
 

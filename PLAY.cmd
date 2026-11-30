@@ -38,7 +38,7 @@ set "C_RES=1440"
 set "C_WIDE="
 set "C_DLSS=balanced"
 set "C_RR=0"
-set "C_FG=ready"
+set "C_FG=none"
 set "C_HDR=0"
 set "C_HDRW=203"
 set "C_FPS=1000"
@@ -160,22 +160,22 @@ if "%A%"=="2" set "C_RR=0"
 rem ---- 4. frame generation ----
 cls
 echo 5/10  Frame generation   (needs DLSS on; by DLSS on RTX 40 and later, 3x-6x on an RTX 50; by AMD FSR 3, 2x, on other cards)
-echo   1. Ready, off   (switch it on in the F1 menu while playing; recommended)
+echo   1. Not loaded at all   (native DXGI swap chain; recommended)
 echo   2. 2x
 echo   3. 3x
 echo   4. 4x
 echo   5. 5x
 echo   6. 6x
-echo   7. Not loaded at all   (a little more memory for textures)
+echo   7. Ready, off          (switch it on in the F1 menu while playing)
 set "A="
 set /p A=Choice [1]:
-set "C_FG=ready"
+set "C_FG=none"
 if "%A%"=="2" set "C_FG=2"
 if "%A%"=="3" set "C_FG=3"
 if "%A%"=="4" set "C_FG=4"
 if "%A%"=="5" set "C_FG=5"
 if "%A%"=="6" set "C_FG=6"
-if "%A%"=="7" set "C_FG=none"
+if "%A%"=="7" set "C_FG=ready"
 
 rem ---- reflex ----
 cls
@@ -284,6 +284,7 @@ rem off is passed as the option that wins. With DLSS off the choice is not asked
 rem not passed, so it stays what it was when DLSS is turned back on.
 if not "%C_DLSS%"=="off" if "%C_RR%"=="1" (set "ARGS=!ARGS! --ray-reconstruction") else (set "ARGS=!ARGS! --no-ray-reconstruction")
 if "%C_FG%"=="none" set "ARGS=!ARGS! --no-framegen-ready"
+if "%C_FG%"=="ready" set "ARGS=!ARGS! --framegen-ready"
 if not "%C_FG%"=="ready" if not "%C_FG%"=="none" set "ARGS=!ARGS! --framegen %C_FG%"
 if not "%C_WIDE%"=="" set "ARGS=!ARGS! --set VICTORY_DISPLAY_WIDE=%C_WIDE%"
 rem HDR and fullscreen are on only for 1; off is no switch at all (the strip
@@ -366,6 +367,9 @@ set "ARGS=!ARGS! --set VICTORY_PIPELINE_PIECES=1 --set VICTORY_PIPELINE_PIECES_R
 set "ARGS=!ARGS! --set VICTORY_REFRESH_SET=1 --set VICTORY_TITLE_WRITE_RANGE=1 --set VICTORY_UNDER_PARTS=1 --set VICTORY_SEND_THREAD=1"
 set "ARGS=!ARGS! --set VICTORY_SAME_TABLES=1 --set VICTORY_PROCESS_MEMORY=0 --set VICTORY_PC_PIPELINE=1 --set VICTORY_SETTLE_UNLOCKED=1 --set VICTORY_THIN_COALESCE=1"
 set "ARGS=!ARGS! --set VICTORY_SWEEP_ASYNC=1 --set VICTORY_SWEEP_AHEAD=1 --set VICTORY_SUBMIT_SPLIT=1 --set VICTORY_OFF_LINE=1 --set VICTORY_LATE_WAIT_LISTS=512"
+set "ARGS=!ARGS! --set VICTORY_LIBRARY_KEEP_MB=0 --set VICTORY_WARM_LIBRARY_ALL=1 --set VICTORY_TEXTURE_CACHE=1"
+set "ARGS=!ARGS! --set VICTORY_CARD_BUFFERS_MIN_KB=64 --set VICTORY_CARD_CPU_HEAP=1 --set VICTORY_NARROW_BARRIERS=1 --set VICTORY_QUIET_WAITS=1"
+set "ARGS=!ARGS! --set VICTORY_INDIRECT_MERGE=1 --set VICTORY_INDIRECT_BATCH=3 --set VICTORY_CLOSE_LEAN=2 --set VICTORY_REFRESH_SPANS=1 --set VICTORY_HEAP_HOOKS=1"
 exit /b 0
 
 :hdrwhite
@@ -522,11 +526,10 @@ if /i "!F_K!"=="VICTORY_MENU_RES" for %%R in (1440 1080to1440 4k wide ultrawide)
   set "C_WIDE="
 )
 if /i "!F_K!"=="VICTORY_MENU_DLSS" for %%D in (quality balanced performance dlaa off) do if /i "!F_V!"=="%%D" set "C_DLSS=%%D"
-rem frame generation: F1's OFF is loaded and off, the launcher's "ready";
-rem one not loaded at all stays so
+rem frame generation: F1's OFF is not loaded ("none")
 if /i "!F_K!"=="VICTORY_MENU_FRAMEGEN" (
   for %%N in (2 3 4 5 6) do if "!F_V!"=="%%N" set "C_FG=%%N"
-  if "!F_V!"=="0" if not "!C_FG!"=="none" set "C_FG=ready"
+  if "!F_V!"=="0" set "C_FG=none"
 )
 rem the cap only when it is one victory.exe takes, so a bad one changes nothing
 if /i "!F_K!"=="VICTORY_MENU_FPS" (

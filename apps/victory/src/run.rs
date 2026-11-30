@@ -350,6 +350,19 @@ pub fn run(
     }
     // A title that relaunched itself: the old process must be gone first.
     victory_hle::modules::lifecycle::wait_for_previous();
+    if std::env::var_os("VICTORY_CACHE_DIR").filter(|v| !v.is_empty()).is_none()
+        && let Ok(found) = title_executable(exe)
+        && let Some(parent) = found.parent()
+        && parent.join("game_scarlett_master.exe").is_file()
+    {
+        let cache = parent.join("Cache");
+        if victory_core::ensure_outside_repo(&cache).is_ok() {
+            // SAFETY: single-threaded startup before Config::load or title threads.
+            unsafe {
+                std::env::set_var("VICTORY_CACHE_DIR", &cache);
+            }
+        }
+    }
     let cfg = victory_core::Config::load()?;
     if let Some(dir) = cfg.prepare_page_files()? {
         victory_hle::modules::xmem::use_page_files(dir);

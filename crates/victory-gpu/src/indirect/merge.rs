@@ -46,10 +46,17 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
-/// Whether executions are joined (`VICTORY_INDIRECT_MERGE=1`).
+/// Whether executions are joined (`VICTORY_INDIRECT_MERGE=1`, or on under
+/// `VICTORY_PC_PIPELINE=1` unless `VICTORY_INDIRECT_MERGE=0`).
 pub(crate) fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_INDIRECT_MERGE").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| {
+        if crate::pc_pipeline::on() {
+            std::env::var_os("VICTORY_INDIRECT_MERGE").is_none_or(|v| v != "0")
+        } else {
+            std::env::var_os("VICTORY_INDIRECT_MERGE").is_some_and(|v| v == "1")
+        }
+    })
 }
 
 /// An indirect execution as the joining weighs it.

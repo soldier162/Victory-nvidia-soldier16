@@ -104,14 +104,30 @@ impl Config {
                 .collect(),
             _ => file.test_titles,
         };
-        let cache_dir = env_path("VICTORY_CACHE_DIR")
-            .or(file.cache_dir)
-            .map_or_else(|| default_dir("cache"), Ok)?;
+        let game_dir = env_path("VICTORY_GAME_DIR")
+            .or(file.game_dir)
+            .or_else(detect_game_dir);
         // Neither the environment nor the file named a data folder: the
         // default one, or the saves an earlier start left behind (below).
         let data_dir = env_path("VICTORY_DATA_DIR")
             .or(file.data_dir)
             .map_or_else(default_data_dir, Ok)?;
+        let cache_dir = match env_path("VICTORY_CACHE_DIR").or(file.cache_dir) {
+            Some(explicit) => explicit,
+            None => match game_dir.as_ref().filter(|gd| gd.join(TITLE_EXE).is_file()) {
+                Some(gd) => {
+                    let candidate_cache = gd.join("Cache");
+                    if ensure_outside_repo(&candidate_cache).is_ok()
+                        && !is_within(&data_dir, &candidate_cache).unwrap_or(true)
+                    {
+                        candidate_cache
+                    } else {
+                        default_dir("cache")?
+                    }
+                }
+                None => default_dir("cache")?,
+            },
+        };
         let directory = file.physical_pages_dir.filter(|p| !p.as_os_str().is_empty());
         let physical_pages_dir = match env("VICTORY_FILE_BACKED_PAGES").filter(|v| !v.is_empty()) {
             Some(v) if v == "1" => Some(directory.unwrap_or_else(|| cache_dir.join("physical-pages"))),
@@ -127,7 +143,7 @@ impl Config {
             );
         }
         Ok(Config {
-            game_dir: env_path("VICTORY_GAME_DIR").or(file.game_dir),
+            game_dir,
             physical_pages_dir,
             cache_dir,
             data_dir,
@@ -163,6 +179,21 @@ impl Config {
     pub fn data_subdir(&self, sub: &str) -> Result<PathBuf> {
         subdir(&self.data_dir, sub)
     }
+}
+
+const TITLE_EXE: &str = "game_scarlett_master.exe";
+
+/// Finds the title's folder when neither the environment nor `victory.toml`
+/// named one: the working folder or the folder beside `victory.exe`, when
+/// `game_scarlett_master.exe` lies there outside the repository.
+fn detect_game_dir() -> Option<PathBuf> {
+    let cwd = std::env::current_dir().ok();
+    let beside = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf));
+    [cwd, beside].into_iter().flatten().find(|candidate| {
+        candidate.join(TITLE_EXE).is_file() && ensure_outside_repo(candidate).is_ok()
+    })
 }
 
 /// The config file explicitly named by the environment, if any. An empty
@@ -569,5 +600,44 @@ mod tests {
         assert!(resolve_dirs(&cache, &tmp.path().join("cache-old")).is_ok());
         let data = tmp.path().join("data");
         assert!(resolve_dirs(&data.join("cache"), &data).is_ok());
+    }
+
+    #[test]
+    fn title_folder_with_executable_defaults_cache_to_local_cache_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let game = tmp.path().join("dump");
+        let data = tmp.path().join("saves");
+        std::fs::create_dir_all(&game).unwrap();
+        std::fs::write(game.join(TITLE_EXE), b"mz").unwrap();
+
+        let file = FilePaths {
+            game_dir: Some(game.clone()),
+            data_dir: Some(data.clone()),
+            ..Default::default()
+        };
+        let cfg = Config::resolve(file, None, |_| None).unwrap();
+        assert_eq!(cfg.cache_dir, game.join("Cache"));
+
+        let explicit = tmp.path().join("override-cache");
+        let file_override = FilePaths {
+            game_dir: Some(game.clone()),
+            cache_dir: Some(explicit.clone()),
+            data_dir: Some(data.clone()),
+            ..Default::default()
+        };
+        let cfg = Config::resolve(file_override, None, |_| None).unwrap();
+        assert_eq!(cfg.cache_dir, explicit);
+
+        let env_override = tmp.path().join("env-cache");
+        let file_env = FilePaths {
+            game_dir: Some(game.clone()),
+            data_dir: Some(data),
+            ..Default::default()
+        };
+        let cfg = Config::resolve(file_env, None, |k| {
+            (k == "VICTORY_CACHE_DIR").then(|| env_override.as_os_str().to_os_string())
+        })
+        .unwrap();
+        assert_eq!(cfg.cache_dir, env_override);
     }
 }

@@ -95,11 +95,23 @@ fn is_ampere_adapter_name(name: &str) -> bool {
     false
 }
 
-fn resolve_port_mode(raw: Option<&str>, adapter_name: Option<&str>) -> bool {
+/// Where the bytes are: `OpenExistingHeapFromAddress1` maps PC RAM (`L0`)
+/// directly so every shader load or store crosses PCIe, intercepting title
+/// buffers ahead of `card_for`. Under `VICTORY_PC_PIPELINE=1`, when
+/// `VICTORY_PORT_CONSTANTS` is unset, keep this off so buffers land in
+/// `DEFAULT` VRAM via `card_for` (changed CPU pages move once per submission,
+/// shaders read and write on the card).
+fn resolve_port_mode_for(raw: Option<&str>, adapter_name: Option<&str>, pc_pipeline: bool) -> bool {
     match parse_mode(raw) {
         Some(explicit) => explicit,
+        None if pc_pipeline => false,
         None => !adapter_name.is_some_and(is_ampere_adapter_name),
     }
+}
+
+#[cfg(test)]
+fn resolve_port_mode(raw: Option<&str>, adapter_name: Option<&str>) -> bool {
+    resolve_port_mode_for(raw, adapter_name, false)
 }
 
 pub(crate) fn on() -> bool {
@@ -108,7 +120,7 @@ pub(crate) fn on() -> bool {
     *ON.get_or_init(|| {
         let raw = std::env::var("VICTORY_PORT_CONSTANTS").ok();
         let adapter_name = victory_shader::emit::host::hardware_adapter().map(|(_, name, _)| name);
-        resolve_port_mode(raw.as_deref(), adapter_name.as_deref())
+        resolve_port_mode_for(raw.as_deref(), adapter_name.as_deref(), crate::pc_pipeline::on())
     })
 }
 
@@ -458,5 +470,7 @@ mod tests {
         assert!(resolve_port_mode(Some("1"), Some("NVIDIA GeForce RTX 3090")));
         assert!(!resolve_port_mode(Some("0"), Some("NVIDIA GeForce RTX 4090")));
         assert!(resolve_port_mode(None, Some("NVIDIA GeForce RTX 4090")));
+        assert!(!resolve_port_mode_for(None, Some("NVIDIA GeForce RTX 5070"), true));
+        assert!(resolve_port_mode_for(Some("1"), Some("NVIDIA GeForce RTX 5070"), true));
     }
 }

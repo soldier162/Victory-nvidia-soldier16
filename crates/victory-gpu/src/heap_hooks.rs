@@ -59,11 +59,20 @@ use std::sync::atomic::{
     Ordering::{AcqRel, Acquire, Relaxed, Release},
 };
 
-/// Whether the hooks are asked for.
+/// Whether the hooks are asked for (`VICTORY_HEAP_HOOKS=1`, or on under
+/// `VICTORY_PC_PIPELINE=1` unless `VICTORY_HEAP_HOOKS=0`; if the launcher did
+/// not install store stubs on the executable, `working()` stays false and
+/// `descriptor::sync_heaps` falls back to write-watched page scanning).
 pub fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     // Read once, here: the switch of the heap hooks.
-    *ON.get_or_init(|| std::env::var("VICTORY_HEAP_HOOKS").is_ok_and(|v| v.trim() == "1"))
+    *ON.get_or_init(|| {
+        if crate::pc_pipeline::on() {
+            std::env::var("VICTORY_HEAP_HOOKS").map_or(true, |v| v.trim() != "0")
+        } else {
+            std::env::var("VICTORY_HEAP_HOOKS").is_ok_and(|v| v.trim() == "1")
+        }
+    })
 }
 
 /// What the journal says of a slot: a record written (or bytes that may be

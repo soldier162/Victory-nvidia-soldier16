@@ -10,10 +10,12 @@
 //!
 //! Where the bytes are, and who moves them:
 //! - Hot GPU-read/GPU-written structures (`by_address` ray-tracing BVH arenas,
-//!   `>= 512 KiB` shader-written title buffers, render targets, and DLSS/MFG
-//!   surfaces) are budgeted so their card copies stay 100 % in local GDDR VRAM
-//!   (`D3D12_HEAP_TYPE_DEFAULT`). Changed CPU pages move once (`CardCpu` -> card),
-//!   and GPU passes read and write them in place on the card without crossing PCIe.
+//!   `>= 64 KiB` title buffers, active `4 MiB` world allocator windows, render
+//!   targets, and DLSS/MFG surfaces) are budgeted so their card copies stay in
+//!   local GDDR VRAM (`D3D12_HEAP_TYPE_DEFAULT`), with pageable `VirtualAlloc`
+//!   CPU mirrors (`CardCpu::Private`) instead of `L0` PCIe custom heaps.
+//!   Changed CPU pages move once (`CardCpu::Private` -> upload -> card), and GPU
+//!   passes read and write them in place on the card without crossing PCIe.
 //! - Streamed title textures (`KINDS[1]`) are governed by a tiered soft sweep
 //!   target and a whole-card headroom guard below the DXGI budget, so first
 //!   uploads never push `DEFAULT` heaps over budget or crowd ray-tracing arenas
@@ -59,9 +61,21 @@ pub(crate) struct VramPlan {
     /// Idle milliseconds after which texture copies above `soft_texture_bytes`
     /// become eligible for sweeping.
     pub(crate) soft_idle_ms: u64,
+    /// Minimum KiB size for title buffers admitted onto `DEFAULT` VRAM (`card_for`).
+    pub(crate) card_buffers_min_kb: u64,
     /// Maximum MiB of `DEFAULT`-heap copies for shader-written title buffers
     /// (`CARD_BYTES[0]`) so ray-tracing arenas are never crowded into PCIe RAM.
     pub(crate) card_buffers_max_mb: u64,
+    /// Maximum MiB of `DEFAULT`-heap copies for active `4 MiB` title memory
+    /// windows (`WINDOW_CARD_BYTES`) so vertex/index/meshlet/constant reads stay
+    /// in local VRAM instead of crossing PCIe from `L0`.
+    pub(crate) window_card_mb: u64,
+    /// Share of DXGI local `budget` (percent) up to which active windows may
+    /// take `DEFAULT` VRAM once target and buffer reserves settle.
+    pub(crate) window_card_percent: u64,
+    /// Idle milliseconds after which unreferenced card-backed windows release
+    /// their `WINDOW_CARD_BYTES` slot for active world windows.
+    pub(crate) window_idle_ms: u64,
     /// Bytes reserved in the texture queue for `by_address` ray-tracing arenas
     /// not yet allocated when `VICTORY_RT_NATIVE=1`.
     pub(crate) rt_arena_reserve_bytes: u64,
@@ -79,20 +93,29 @@ impl VramPlan {
                 whole_card_margin_bytes: 512 * MIB,
                 soft_texture_bytes: if rt_native { 1_408 * MIB } else { 1_920 * MIB },
                 soft_idle_ms: 2_500,
+                card_buffers_min_kb: 256,
                 card_buffers_max_mb: if rt_native { 768 } else { 1_152 },
+                window_card_mb: 512,
+                window_card_percent: 82,
+                window_idle_ms: 10_000,
                 rt_arena_reserve_bytes: if rt_native { 1_024 * MIB } else { 0 },
             }
         } else if mb > 0 && mb <= 12_800 {
             // 10-12 GB cards (DXGI budget ~10.2-11.2 GiB):
             // Without RT, ~1.7 GiB of BVH arenas + Ray Reconstruction is freed,
-            // allowing higher texture residency and card-buffer capacity while
-            // staying safely below the DXGI budget.
+            // allowing every >= 64 KiB title buffer (~940 MB total) and up to
+            // 2.75 GiB of active 4 MiB world windows to live in local VRAM
+            // instead of crossing PCIe from shared PC memory.
             Self {
                 tier: VramTier::Mid12Gb,
                 whole_card_margin_bytes: if rt_native { 640 * MIB } else { 256 * MIB },
-                soft_texture_bytes: if rt_native { 2_240 * MIB } else { 3_584 * MIB },
+                soft_texture_bytes: if rt_native { 2_240 * MIB } else { 3_456 * MIB },
                 soft_idle_ms: if rt_native { 3_000 } else { 5_000 },
-                card_buffers_max_mb: if rt_native { 1_152 } else { 1_792 },
+                card_buffers_min_kb: 64,
+                card_buffers_max_mb: if rt_native { 1_280 } else { 1_536 },
+                window_card_mb: if rt_native { 512 } else { 2_816 },
+                window_card_percent: if rt_native { 85 } else { 92 },
+                window_idle_ms: if rt_native { 12_000 } else { 15_000 },
                 rt_arena_reserve_bytes: if rt_native { 1_280 * MIB } else { 0 },
             }
         } else if mb > 0 && mb <= 16_896 {
@@ -101,7 +124,11 @@ impl VramPlan {
                 whole_card_margin_bytes: 640 * MIB,
                 soft_texture_bytes: if rt_native { 3_840 * MIB } else { 4_864 * MIB },
                 soft_idle_ms: 4_000,
+                card_buffers_min_kb: 64,
                 card_buffers_max_mb: 2_048,
+                window_card_mb: if rt_native { 2_048 } else { 3_840 },
+                window_card_percent: 92,
+                window_idle_ms: 20_000,
                 rt_arena_reserve_bytes: if rt_native { 1_536 * MIB } else { 0 },
             }
         } else {
@@ -110,7 +137,11 @@ impl VramPlan {
                 whole_card_margin_bytes: 768 * MIB,
                 soft_texture_bytes: 8_192 * MIB,
                 soft_idle_ms: 5_000,
+                card_buffers_min_kb: 64,
                 card_buffers_max_mb: 6_144,
+                window_card_mb: 6_144,
+                window_card_percent: 93,
+                window_idle_ms: 30_000,
                 rt_arena_reserve_bytes: if rt_native { 2_048 * MIB } else { 0 },
             }
         }
@@ -132,7 +163,11 @@ pub(crate) fn vram_plan(budget_bytes: Option<u64>, rt_native: bool) -> Option<Vr
                 rt_native,
                 whole_card_margin_mb = plan.whole_card_margin_bytes >> 20,
                 soft_texture_mb = plan.soft_texture_bytes >> 20,
+                card_buffers_min_kb = plan.card_buffers_min_kb,
                 card_buffers_max_mb = plan.card_buffers_max_mb,
+                window_card_mb = plan.window_card_mb,
+                window_card_percent = plan.window_card_percent,
+                window_idle_ms = plan.window_idle_ms,
                 rt_arena_reserve_mb = plan.rt_arena_reserve_bytes >> 20,
                 "PC discrete-VRAM pipeline plan active (VICTORY_PC_PIPELINE=1)"
             );
@@ -230,30 +265,56 @@ mod tests {
         const MIB: u64 = 1 << 20;
         let p8 = VramPlan::for_budget(7_200 * MIB, true);
         assert_eq!(p8.tier, VramTier::Tight8Gb);
+        assert_eq!(p8.card_buffers_min_kb, 256);
         assert_eq!(p8.card_buffers_max_mb, 768);
+        assert_eq!(p8.window_card_mb, 512);
+        assert_eq!(p8.window_card_percent, 82);
+        assert_eq!(p8.window_idle_ms, 10_000);
         assert_eq!(p8.rt_arena_reserve_bytes, 1_024 * MIB);
 
-        // RTX 5070 / 4070 SUPER class (~10,300-11,200 MiB DXGI budget).
+        // RTX 5070 / 4070 SUPER class (~10,180-11,200 MiB DXGI budget).
         let p12_rt = VramPlan::for_budget(10_437 * MIB, true);
         assert_eq!(p12_rt.tier, VramTier::Mid12Gb);
         assert_eq!(p12_rt.whole_card_margin_bytes, 640 * MIB);
         assert_eq!(p12_rt.soft_texture_bytes, 2_240 * MIB);
-        assert_eq!(p12_rt.card_buffers_max_mb, 1_152);
+        assert_eq!(p12_rt.soft_idle_ms, 3_000);
+        assert_eq!(p12_rt.card_buffers_min_kb, 64);
+        assert_eq!(p12_rt.card_buffers_max_mb, 1_280);
+        assert_eq!(p12_rt.window_card_mb, 512);
+        assert_eq!(p12_rt.window_card_percent, 85);
+        assert_eq!(p12_rt.window_idle_ms, 12_000);
         assert_eq!(p12_rt.rt_arena_reserve_bytes, 1_280 * MIB);
 
-        let p12_no_rt = VramPlan::for_budget(10_437 * MIB, false);
+        let p12_no_rt = VramPlan::for_budget(10_183 * MIB, false);
+        assert_eq!(p12_no_rt.tier, VramTier::Mid12Gb);
         assert_eq!(p12_no_rt.rt_arena_reserve_bytes, 0);
         assert_eq!(p12_no_rt.whole_card_margin_bytes, 256 * MIB);
-        assert_eq!(p12_no_rt.soft_texture_bytes, 3_584 * MIB);
-        assert_eq!(p12_no_rt.card_buffers_max_mb, 1_792);
+        assert_eq!(p12_no_rt.soft_texture_bytes, 3_456 * MIB);
+        assert_eq!(p12_no_rt.soft_idle_ms, 5_000);
+        assert_eq!(p12_no_rt.card_buffers_min_kb, 64);
+        assert_eq!(p12_no_rt.card_buffers_max_mb, 1_536);
+        assert_eq!(p12_no_rt.window_card_mb, 2_816);
+        assert_eq!(p12_no_rt.window_card_percent, 92);
+        assert_eq!(p12_no_rt.window_idle_ms, 15_000);
 
-        let p16 = VramPlan::for_budget(15_200 * MIB, true);
-        assert_eq!(p16.tier, VramTier::High16Gb);
-        assert_eq!(p16.card_buffers_max_mb, 2_048);
+        let p16_rt = VramPlan::for_budget(15_200 * MIB, true);
+        assert_eq!(p16_rt.tier, VramTier::High16Gb);
+        assert_eq!(p16_rt.card_buffers_min_kb, 64);
+        assert_eq!(p16_rt.card_buffers_max_mb, 2_048);
+        assert_eq!(p16_rt.window_card_mb, 2_048);
+        assert_eq!(p16_rt.window_card_percent, 92);
+        assert_eq!(p16_rt.window_idle_ms, 20_000);
+
+        let p16_no_rt = VramPlan::for_budget(15_200 * MIB, false);
+        assert_eq!(p16_no_rt.window_card_mb, 3_840);
 
         let p24 = VramPlan::for_budget(23_000 * MIB, true);
         assert_eq!(p24.tier, VramTier::Ultra24GbPlus);
+        assert_eq!(p24.card_buffers_min_kb, 64);
         assert_eq!(p24.card_buffers_max_mb, 6_144);
+        assert_eq!(p24.window_card_mb, 6_144);
+        assert_eq!(p24.window_card_percent, 93);
+        assert_eq!(p24.window_idle_ms, 30_000);
     }
 
     #[test]

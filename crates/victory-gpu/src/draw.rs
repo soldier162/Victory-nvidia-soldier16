@@ -586,10 +586,12 @@ fn windows() -> bool {
 /// anywhere) the batch ends as with 2.
 pub(crate) fn batches() -> u8 {
     static ON: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| match std::env::var("VICTORY_INDIRECT_BATCH").as_deref() {
-        Ok("0") => 0,
-        Ok("2") => 2,
-        Ok("3") => 3,
+    *ON.get_or_init(|| match std::env::var("VICTORY_INDIRECT_BATCH").ok().as_deref().map(str::trim) {
+        Some("0") => 0,
+        Some("1") => 1,
+        Some("2") => 2,
+        Some("3") => 3,
+        None if crate::pc_pipeline::on() => 3,
         _ => 1,
     })
 }
@@ -611,7 +613,13 @@ pub(crate) fn batches() -> u8 {
 /// waits. The first wait in each host list is always kept.
 pub(crate) fn quiet_waits() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_QUIET_WAITS").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| {
+        if crate::pc_pipeline::on() {
+            std::env::var_os("VICTORY_QUIET_WAITS").is_none_or(|v| v != "0")
+        } else {
+            std::env::var_os("VICTORY_QUIET_WAITS").is_some_and(|v| v == "1")
+        }
+    })
 }
 
 /// The records clamped by the pass opened last ([`batches`]).

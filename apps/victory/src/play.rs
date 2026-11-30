@@ -83,7 +83,8 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_CARD_STEPS", "2"),
     ("VICTORY_CARD_AWAKE", "1"),
     ("VICTORY_INDIRECT_WINDOW", "1"),
-    ("VICTORY_INDIRECT_BATCH", "2"),
+    ("VICTORY_INDIRECT_BATCH", "3"),
+    ("VICTORY_INDIRECT_MERGE", "1"),
     ("VICTORY_UPLOAD_AHEAD", "1"),
     ("VICTORY_SHOW_AFTER", "1"),
     ("VICTORY_MAP_THREADS", "1"),
@@ -177,6 +178,16 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_SUBMIT_SPLIT", "1"),
     ("VICTORY_OFF_LINE", "1"),
     ("VICTORY_LATE_WAIT_LISTS", "512"),
+    ("VICTORY_LIBRARY_KEEP_MB", "0"),
+    ("VICTORY_WARM_LIBRARY_ALL", "1"),
+    ("VICTORY_TEXTURE_CACHE", "1"),
+    ("VICTORY_CARD_BUFFERS_MIN_KB", "64"),
+    ("VICTORY_CARD_CPU_HEAP", "1"),
+    ("VICTORY_NARROW_BARRIERS", "1"),
+    ("VICTORY_QUIET_WAITS", "1"),
+    ("VICTORY_CLOSE_LEAN", "2"),
+    ("VICTORY_REFRESH_SPANS", "1"),
+    ("VICTORY_HEAP_HOOKS", "1"),
     // DLSS 2nd-Gen Transformer Preset L & NVIDIA Reflex Low Latency + Boost
     ("VICTORY_DLSS_PRESET", "l"),
     ("VICTORY_REFLEX", "boost"),
@@ -284,18 +295,17 @@ pub(crate) struct Play {
     #[arg(long)]
     no_ray_reconstruction: bool,
     /// DLSS frame generation on from the start: frames shown for each one
-    /// rendered, 2 to 6. Without it, it is ready and the F1 menu switches it.
+    /// rendered, 2 to 6. Without it (and without `--framegen-ready`), frame
+    /// generation is not loaded and the native DXGI swap chain presents.
     #[arg(long, value_parser = clap::value_parser!(u32).range(2..=6))]
     framegen: Option<u32>,
     /// Frame generation made ready but off at the start, so that the F1 menu
-    /// switches it while playing. (The default; still taken, and handed on
-    /// to a restart.)
+    /// switches it while playing.
     #[arg(long)]
     framegen_ready: bool,
-    /// Frame generation not made ready at the start. Ready but off, frames
-    /// go through Streamline's swap chain, which held an RTX 5070 Ti's first
-    /// playable part at 14 a second (20 without); the first start of a new
-    /// victory.exe preloads every shader for that reason.
+    /// Frame generation not made ready at the start (the default unless
+    /// `--framegen` or `--framegen-ready` is passed; still accepted for
+    /// existing command lines and restarts).
     #[arg(long)]
     no_framegen_ready: bool,
     /// Which frame generation: auto (DLSS frame generation where the card has
@@ -695,15 +705,19 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
     {
         dlss = *mode;
     }
-    // 0: off; 2 to 6: that many frames shown for each one rendered (1, from an older file: 2).
+    // 0 or unset: off (not loaded); 2 to 6: that many frames shown for each one rendered
+    // (1, from an older file: 2).
     let (mut framegen, mut times) = (o.framegen.is_some(), o.framegen.unwrap_or(2));
+    let mut menu_fg_off = false;
     if let Some(saved) = saved("VICTORY_MENU_FRAMEGEN") {
         let n = saved.parse::<u32>().ok().filter(|n| (1..=6).contains(n));
         framegen = n.is_some();
+        menu_fg_off = n.is_none();
         if let Some(n) = n.filter(|n| *n >= 2) {
             times = n;
         }
     }
+    let ready_asked = o.framegen_ready && !o.no_framegen_ready && !menu_fg_off;
     let fg_type = saved("VICTORY_MENU_FG_TYPE").filter(|t| FG_TYPES.contains(t)).unwrap_or(&o.fg_type);
     let pc_fsr = fg_type == "fsr4";
     let fps = saved("VICTORY_MENU_FPS")
@@ -750,7 +764,7 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
         set("VICTORY_DLSS_RR", if o.no_ray_reconstruction { "0" } else { "1" });
         if framegen {
             framegen_x = Some(times);
-        } else if !o.no_framegen_ready {
+        } else if ready_asked {
             framegen_x = Some(0); // ready, off
         }
         if let Some(x) = framegen_x {
@@ -763,14 +777,15 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
             set("VICTORY_FRAMEGEN_ROOM_RESERVE", "1");
         }
     }
-    // AMD FSR 3 frame generation, made ready as DLSS frame generation is: auto, the layer uses
-    // it only where DLSS frame generation does not run; fsr, DLSS frame generation is not asked.
+    // AMD FSR 3 frame generation, made ready when `--framegen` or `--framegen-ready` is asked:
+    // auto, the layer uses it only where DLSS frame generation does not run; fsr, DLSS frame
+    // generation is not asked.
     // The layer checks the files and the card and says at the start what runs and why not.
     // Only with DLSS upscaling on (not DLAA, which runs at native resolution): it never runs
     // without DLSS's upscaling, and made ready without it (the
     // title's FidelityFX then left with AMD's files) the title stopped during the boot screens
     // (0x80000003 at +0x2219650, or exit code 3; #331, #459: --no-framegen-ready avoided it).
-    let wants_fg = framegen || !o.no_framegen_ready;
+    let wants_fg = framegen || ready_asked;
     if (pc_fsr || dlss_on && dlss != "dlaa" && fg_type != "dlss") && wants_fg {
         set("VICTORY_FSR_FRAMEGEN", if pc_fsr { "4" } else { "1" });
         if matches!(fg_type, "fsr" | "fsr4") {
@@ -1645,6 +1660,26 @@ pub(crate) struct Precompile {
     pub(crate) offer: bool,
 }
 
+/// Defaults `VICTORY_CACHE_DIR` to `<game_folder>\Cache` when unset and the
+/// title's executable lies outside the repository, so precompile, warm workers,
+/// run, and F1 restarts share one folder beside the title.
+fn default_title_cache_dir(exe: &Path) {
+    if std::env::var_os("VICTORY_CACHE_DIR").is_some_and(|v| !v.is_empty()) {
+        return;
+    }
+    if let Some(parent) = exe.parent()
+        && parent.join(GAME).is_file()
+    {
+        let cache = parent.join("Cache");
+        if victory_core::ensure_outside_repo(&cache).is_ok() {
+            // SAFETY: single-threaded startup before any worker or title thread runs.
+            unsafe {
+                std::env::set_var("VICTORY_CACHE_DIR", &cache);
+            }
+        }
+    }
+}
+
 /// The settings a start with these options would run with, put into the
 /// environment, and the title's executable: nothing else a start does.
 /// Called first thing, as `prepare` is. What `prepare` adds after
@@ -1658,6 +1693,7 @@ pub(crate) fn settle(o: &Play) -> Result<PathBuf> {
     // only the executable, and goes on doing so).
     let named = o.exe.as_ref().map(|p| if p.is_dir() { p.join(GAME) } else { p.clone() });
     let exe = title(named.as_deref(), &here)?;
+    default_title_cache_dir(&exe);
     // What the F1 menu saved goes over the options, as at a start.
     let home = home()?;
     let menu = parse_menu(&std::fs::read_to_string(home.join("victory-settings.txt")).unwrap_or_default());
@@ -1675,6 +1711,7 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
     let program = std::env::current_exe().context("this program's own path")?;
     let here = program.parent().map(Path::to_path_buf).unwrap_or_default();
     let exe = title(o.exe.as_deref(), &here)?;
+    default_title_cache_dir(&exe);
 
     let home = home()?;
     std::fs::create_dir_all(&home).with_context(|| format!("creating {}", home.display()))?;
@@ -2017,17 +2054,28 @@ mod tests {
         assert_eq!(get("VICTORY_NATIVE_1440P"), Some("1"));
         assert_eq!((get("VICTORY_DLSS"), get("VICTORY_DLSS_MODE")), (Some("1"), Some("quality")));
         assert_eq!(get("VICTORY_STREAMLINE_DIR"), Some(r"C:\nvidia"));
-        // frame generation ready, off, with a little memory held back for it (FSR 3's too,
-        // for a card without DLSS frame generation)
+        // frame generation is completely unloaded by default (native DXGI swap chain,
+        // no Streamline proxy swap chain or texture-room clamp)
+        assert!(!s.contains_key("VICTORY_FRAMEGEN") && !s.contains_key("VICTORY_FRAMEGEN_X"));
+        assert!(!s.contains_key("VICTORY_FSR_FRAMEGEN") && !s.contains_key("VICTORY_TEXTURE_ROOM_PERCENT"));
+        assert!(!s.contains_key("VICTORY_FRAMEGEN_ROOM_RESERVE"));
+        assert_eq!((get("VICTORY_DLSS_PRESET"), get("VICTORY_REFLEX")), (Some("l"), Some("boost")));
+        assert_eq!(get("VICTORY_FRAME_INTERVAL_US"), Some("1000"));
+        assert_eq!((get("VICTORY_MENU_DLSS"), get("VICTORY_MENU_FRAMEGEN")), (Some("quality"), Some("0")));
+        assert_eq!((get("VICTORY_MENU_CONSOLE"), get("VICTORY_MENU_FPS")), (Some("series-x"), Some("1000")));
+        // `VICTORY_MENU_FRAMEGEN=0` also stays unloaded (not ready)
+        let (s_zero, _) = settings(&options(), &parse_menu("VICTORY_MENU_FRAMEGEN=0\r\n"), Some(dir));
+        assert!(!s_zero.contains_key("VICTORY_FRAMEGEN") && !s_zero.contains_key("VICTORY_FSR_FRAMEGEN"));
+        // `--framegen-ready`: explicitly made ready, off, with memory held back
+        let mut o = options();
+        o.framegen_ready = true;
+        let (s, _) = settings(&o, &[], Some(dir));
+        let get = |k: &str| s.get(k).map(String::as_str);
         assert_eq!((get("VICTORY_FRAMEGEN"), get("VICTORY_FRAMEGEN_X")), (Some("1"), Some("0")));
         assert_eq!(get("VICTORY_FSR_FRAMEGEN"), Some("1"));
         assert_eq!(get("VICTORY_TEXTURE_ROOM_PERCENT"), Some("86"));
         assert_eq!(get("VICTORY_FRAMEGEN_ROOM_RESERVE"), Some("1"));
-        assert_eq!(get("VICTORY_FRAME_INTERVAL_US"), Some("1000"));
-        assert_eq!((get("VICTORY_MENU_DLSS"), get("VICTORY_MENU_FRAMEGEN")), (Some("quality"), Some("0")));
-        assert_eq!((get("VICTORY_MENU_CONSOLE"), get("VICTORY_MENU_FPS")), (Some("series-x"), Some("1000")));
-        // `--no-framegen-ready`: not made ready, no swap chain of Streamline's, no memory held back
-        let mut o = options();
+        // `--no-framegen-ready` wins over `--framegen-ready`
         o.no_framegen_ready = true;
         let (s, _) = settings(&o, &[], Some(dir));
         assert!(!s.contains_key("VICTORY_FRAMEGEN") && !s.contains_key("VICTORY_FRAMEGEN_X"));
@@ -2386,10 +2434,10 @@ VICTORY_MENU_S_RES=360
         // the option off: never asked, or turned off in the menu
         assert!(!loaded(&o, &[]));
         assert!(!loaded(&o, &parse_menu("VICTORY_MFG_UNLOCKER=1\r\nVICTORY_MFG_UNLOCKER=\r\n")));
-        // ready but off, the default: the F1 menu switches it on while playing, so the mod is
-        // there for it (`--framegen-ready` asks the same)
+        // default start: frame generation is off and not made ready, so MFG Unlocker stays unloaded;
+        // `--framegen-ready` explicitly makes it ready, so the mod loads then
         (o.framegen, o.no_framegen_ready) = (None, false);
-        assert!(loaded(&o, &on));
+        assert!(!loaded(&o, &on));
         o.framegen_ready = true;
         assert!(loaded(&o, &on));
         // without NVIDIA's files there is no DLSS, nor its frame generation

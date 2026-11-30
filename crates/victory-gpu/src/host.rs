@@ -3078,9 +3078,11 @@ impl Budget {
 fn close_lean() -> u8 {
     static LEAN: OnceLock<u8> = OnceLock::new();
     *LEAN.get_or_init(|| match std::env::var("VICTORY_CLOSE_LEAN").as_deref() {
-        Err(_) | Ok("0") => 0,
+        Ok("0") => 0,
         Ok("notes") => 1,
         Ok(_) => 2,
+        Err(_) if crate::pc_pipeline::on() => 2,
+        Err(_) => 0,
     })
 }
 
@@ -4520,7 +4522,13 @@ impl Deferred {
 /// for why the copies get the same bytes.
 fn refresh_spans() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| crate::switch::on("VICTORY_REFRESH_SPANS"))
+    *ON.get_or_init(|| {
+        if crate::pc_pipeline::on() {
+            std::env::var_os("VICTORY_REFRESH_SPANS").is_none_or(|v| v != "0")
+        } else {
+            crate::switch::on("VICTORY_REFRESH_SPANS")
+        }
+    })
 }
 
 impl Drop for Deferred {

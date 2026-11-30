@@ -852,7 +852,11 @@ pub(crate) fn host_pipeline_masked<'a>(this: This) -> Option<&'a host::HostPipel
             let mut shaders = p.shaders.clone();
             shaders[ps] = shaders[ps].masked();
             let graphics = p.host.graphics.as_deref().map(|g| Box::new(g.clone()));
-            Some(Arc::new(make::Pending::new(shaders, graphics)))
+            let m = Arc::new(make::Pending::new(shaders, graphics));
+            if library::has_stored(m.key()) {
+                make::early(&m);
+            }
+            Some(m)
         })
         .as_ref()?;
     make::made_or_start(masked)
@@ -1027,13 +1031,29 @@ fn hand_out(
             make::ahead(&host);
         }
     }
+    #[cfg(windows)]
+    let masked = {
+        let cell = OnceLock::new();
+        if let Some(mkey) = make::Pending::masked_key(&shaders, host.graphics.as_deref())
+            && (library::has_stored(&mkey) || library::wanted_early(&mkey))
+            && let Some(ps) = shaders.iter().position(|s| s.stage == "pixel")
+        {
+            let mut mshaders = shaders.clone();
+            mshaders[ps] = mshaders[ps].masked();
+            let mgraphics = host.graphics.as_deref().map(|g| Box::new(g.clone()));
+            let m = Arc::new(make::Pending::new(mshaders, mgraphics));
+            make::early(&m);
+            let _ = cell.set(Some(m));
+        }
+        cell
+    };
     let pipeline = Box::new(Pipeline {
         object: Object::new(&FUNCTIONS),
         packet: [0; 8],
         #[cfg(windows)]
         host,
         #[cfg(windows)]
-        masked: OnceLock::new(),
+        masked,
         #[cfg(windows)]
         builder,
         shaders,
@@ -1578,6 +1598,12 @@ pub fn use_pipeline_cache(dir: std::path::PathBuf) {
 pub fn save_pipeline_cache() {
     refused::summary(true);
     library::finish();
+}
+
+/// Records that `key` is stored in `host-pipelines.bin` (`stored-pipelines.txt`).
+#[cfg(windows)]
+pub fn note_stored_pipeline(key: &str) {
+    library::note_stored(key);
 }
 
 #[cfg(test)]

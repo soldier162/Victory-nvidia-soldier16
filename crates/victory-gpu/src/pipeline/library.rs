@@ -656,8 +656,13 @@ const NEXT_FILE: &str = "host-pipelines.next";
 /// Held locked by the run writing the library ([`writer`]).
 const LOCK_FILE: &str = "host-pipelines.lock";
 const EARLY_FILE: &str = "early-pipelines.txt";
+const STORED_FILE: &str = "stored-pipelines.txt";
 /// Title pipelines listed for an early start, at most.
 const EARLY_MAX: usize = 100_000;
+/// Title pipelines listed as stored in `host-pipelines.bin`, at most.
+const STORED_MAX: usize = 250_000;
+/// Safety ceiling (`3.5 GiB`) near D3D12's 4 GiB `u32` pipeline library limit.
+const COMPACT_CEILING: u64 = 3_500 * 1024 * 1024;
 
 fn library() -> Option<&'static Library> {
     static LIBRARY: OnceLock<Option<Library>> = OnceLock::new();
@@ -1147,6 +1152,7 @@ pub(crate) fn save(now: bool) {
     // of the library again: run 60's second save). Also 0 while another run
     // writes the shared library: the pipelines stay counted as added, for
     // the next save. A save at the end waits for that run; others do not.
+    let stored_changed = STORED_CHANGED.swap(false, Ordering::Relaxed);
     let (bytes, _lock) = {
         let _all = one_call();
         // No store between asking the size and writing; loads go on.
@@ -1154,7 +1160,7 @@ pub(crate) fn save(now: bool) {
         // (Once the library was rebuilt at the end of the run, what is
         // stored later is not written over it: [`compact`].)
         let added = if COMPACTED.load(Ordering::Relaxed) { 0 } else { library.added.load(Ordering::Relaxed) };
-        if !USED_CHANGED.swap(false, Ordering::Relaxed) && added == 0 {
+        if !USED_CHANGED.swap(false, Ordering::Relaxed) && !stored_changed && added == 0 {
             return;
         }
         let wait = std::time::Duration::from_secs(if now { 30 } else { 0 });
@@ -1201,9 +1207,21 @@ pub(crate) fn save(now: bool) {
         });
     }
     let slow: Vec<String> = slow_ones().iter().flatten().map(|(key, ms)| format!("{key} {ms}")).collect();
-    let written = library_written
+    let stored_list: Option<Vec<String>> = (stored_changed || bytes > 0).then(|| {
+        let mut all: Vec<String> = stored_set().read().unwrap_or_else(|e| e.into_inner()).iter().cloned().collect();
+        all.sort_unstable();
+        all
+    });
+    let mut written = library_written
         .and_then(|()| write_atomically(&dir.join(SLOW_FILE), slow.join("\n").as_bytes()))
         .and_then(|()| write_atomically(&dir.join(EARLY_FILE), used.join("\n").as_bytes()));
+    if let Some(ref stored_keys) = stored_list {
+        let text = stored_keys.join("\n");
+        written = written.and_then(|()| write_atomically(&shared.join(STORED_FILE), text.as_bytes()));
+        if dir != &shared {
+            written = written.and_then(|()| write_atomically(&dir.join(STORED_FILE), text.as_bytes()));
+        }
+    }
     match written {
         Ok(()) => tracing::info!(
             bytes,
@@ -1236,21 +1254,22 @@ static LIVE: Mutex<Vec<(HSTRING, Later)>> = Mutex::new(Vec::new());
 static COMPACTED: AtomicBool = AtomicBool::new(false);
 
 fn note_live(name: &HSTRING, pso: &ID3D12PipelineState) {
-    if keep_bytes() != 0 {
-        LIVE.lock().unwrap_or_else(|e| e.into_inner()).push((name.clone(), Later(pso.clone())));
-    }
+    LIVE.lock().unwrap_or_else(|e| e.into_inner()).push((name.clone(), Later(pso.clone())));
 }
 
 /// The library is rebuilt at the end of a title's run once it is larger
-/// than this (`VICTORY_LIBRARY_KEEP_MB`, 1024; 0: never, it grows as
-/// before). The host's library has no way to take a pipeline out, and
-/// every change of a translation stores its pipelines under new names
-/// beside the old ones: the library of an RTX run of 2026-11-28 held
-/// 80,703 pipelines in 4.78 GB, of which the run loaded 986.
+/// than this (`VICTORY_LIBRARY_KEEP_MB`, 1024; 0 or unset with
+/// [`crate::pc_pipeline::on`]: never, up to [`COMPACT_CEILING`]). The host's
+/// library has no way to take a pipeline out, and every change of a
+/// translation stores its pipelines under new names beside the old ones: the
+/// library of an RTX run of 2026-11-28 held 80,703 pipelines in 4.78 GB, of
+/// which the run loaded 986.
 fn keep_bytes() -> u64 {
     static BYTES: OnceLock<u64> = OnceLock::new();
-    *BYTES.get_or_init(|| {
-        std::env::var("VICTORY_LIBRARY_KEEP_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(1024) << 20
+    *BYTES.get_or_init(|| match std::env::var("VICTORY_LIBRARY_KEEP_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()) {
+        Some(mb) => mb << 20,
+        None if crate::pc_pipeline::on() => 0,
+        None => 1024 << 20,
     })
 }
 
@@ -1260,9 +1279,11 @@ fn keep_bytes() -> u64 {
 const COMPACT_LEAST: usize = 1000;
 
 /// Whether a library of `bytes`, at the end of a run that used `used`
-/// pipelines, is rebuilt from those alone.
+/// pipelines, is rebuilt from those alone. Always compacts above
+/// [`COMPACT_CEILING`] (`3.5 GiB`) so `ID3D12PipelineLibrary::Serialize`
+/// never approaches D3D12's 4 GiB limit.
 fn compacts(bytes: u64, used: usize, keep: u64) -> bool {
-    keep != 0 && bytes > keep && used >= COMPACT_LEAST
+    used >= COMPACT_LEAST && ((keep != 0 && bytes > keep) || bytes > COMPACT_CEILING)
 }
 
 /// What [`rebuild`] put in the new library: pipelines kept, names that
@@ -1550,6 +1571,89 @@ pub(crate) fn note_used(key: &str) {
     }
 }
 
+static STORED_AT_LAUNCH: OnceLock<HashSet<String>> = OnceLock::new();
+static STORED_NOW: OnceLock<RwLock<HashSet<String>>> = OnceLock::new();
+static STORED_ADDED: AtomicBool = AtomicBool::new(false);
+static STORED_CHANGED: AtomicBool = AtomicBool::new(false);
+
+fn load_stored_from_dirs(shared: Option<&std::path::Path>, local: Option<&std::path::Path>) -> HashSet<String> {
+    let has_bin = |d: &std::path::Path| {
+        std::fs::metadata(d.join(LIBRARY_FILE)).is_ok_and(|m| m.len() > 0)
+            || std::fs::metadata(d.join(NEXT_FILE)).is_ok_and(|m| m.len() > 0)
+    };
+    if !shared.is_some_and(has_bin) && !local.is_some_and(has_bin) {
+        return HashSet::new();
+    }
+    let mut out = HashSet::new();
+    let mut had_stored_file = false;
+    for dir in [shared, local].into_iter().flatten() {
+        if let Ok(text) = std::fs::read_to_string(dir.join(STORED_FILE)) {
+            had_stored_file = true;
+            out.extend(text.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_owned));
+        }
+    }
+    if !had_stored_file {
+        for dir in [shared, local].into_iter().flatten() {
+            if let Ok(text) = std::fs::read_to_string(dir.join(EARLY_FILE)) {
+                out.extend(text.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_owned));
+            }
+            if let Ok(text) = std::fs::read_to_string(dir.join(SLOW_FILE)) {
+                out.extend(text.lines().filter_map(|l| l.split_once(' ').map(|(k, _)| k.to_owned())));
+            }
+        }
+    }
+    out
+}
+
+fn startup_stored() -> &'static HashSet<String> {
+    STORED_AT_LAUNCH.get_or_init(|| {
+        let shared = library_dir();
+        let set = load_stored_from_dirs(shared.as_deref(), DIR.get().map(PathBuf::as_path));
+        if !set.is_empty() {
+            tracing::info!(pipelines = set.len(), "title pipelines stored in host-pipelines.bin");
+        }
+        set
+    })
+}
+
+fn stored_set() -> &'static RwLock<HashSet<String>> {
+    STORED_NOW.get_or_init(|| RwLock::new(startup_stored().clone()))
+}
+
+/// Lock-free check against the startup stored-keys set (plus a tiny read lock
+/// only for pipelines compiled during the current session): true when `key` is
+/// resident in `host-pipelines.bin`, so worker threads can deserialize it in
+/// ~50-150 us at pipeline creation with zero draw-time misses.
+pub(crate) fn has_stored(key: &str) -> bool {
+    let opened = OPENED.load(Ordering::Relaxed);
+    if opened != 1 && startup_stored().contains(key) {
+        return true;
+    }
+    if STORED_ADDED.load(Ordering::Relaxed) {
+        return stored_set().read().unwrap_or_else(|e| e.into_inner()).contains(key);
+    }
+    false
+}
+
+/// Records that the title pipeline with `key` is stored in the host pipeline library.
+pub(crate) fn note_stored(key: &str) {
+    if read_only() || key.is_empty() {
+        return;
+    }
+    if OPENED.load(Ordering::Relaxed) != 1 && startup_stored().contains(key) {
+        return;
+    }
+    let set = stored_set();
+    if set.read().unwrap_or_else(|e| e.into_inner()).contains(key) {
+        return;
+    }
+    let mut guard = set.write().unwrap_or_else(|e| e.into_inner());
+    if guard.len() < STORED_MAX && guard.insert(key.to_owned()) {
+        STORED_ADDED.store(true, Ordering::Relaxed);
+        STORED_CHANGED.store(true, Ordering::Relaxed);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1577,10 +1681,23 @@ mod tests {
     #[test]
     fn only_large_libraries_of_runs_that_reached_the_world_are_rebuilt() {
         let gb = 1u64 << 30;
-        assert!(compacts(5 * gb, 2700, gb));
+        assert!(compacts(3 * gb, 2700, gb));
         assert!(!compacts(gb / 2, 2700, gb), "small enough");
-        assert!(!compacts(5 * gb, 200, gb), "a run that ended at the menu");
-        assert!(!compacts(5 * gb, 2700, 0), "switched off");
+        assert!(!compacts(3 * gb, 200, gb), "a run that ended at the menu");
+        assert!(!compacts(3 * gb, 2700, 0), "switched off below the 3.5 GiB safety ceiling");
+        assert!(compacts(4 * gb, 2700, 0), "compacted near D3D12's 4 GiB library limit");
+    }
+
+    #[test]
+    fn stored_pipeline_keys_load_when_library_exists() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        std::fs::write(dir.join(STORED_FILE), "00112233445566778899aabbccddeeff\n").unwrap();
+        assert!(load_stored_from_dirs(Some(dir), None).is_empty(), "empty without host-pipelines.bin");
+
+        std::fs::write(dir.join(LIBRARY_FILE), b"d3d12-pso-lib").unwrap();
+        let loaded = load_stored_from_dirs(Some(dir), None);
+        assert!(loaded.contains("00112233445566778899aabbccddeeff"));
     }
 
     /// A rebuilt library holds what it was given, each name once, and

@@ -1089,9 +1089,6 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
         }
         // SAFETY: the title passes `count` barriers.
         let barriers = unsafe { std::slice::from_raw_parts(barriers, count as usize) };
-        let needs_uav = barriers.iter().any(|b| {
-            b.kind != 1 && !b.first.is_null() && crate::resource::buffer_bytes(b.first).is_some()
-        }) && wait_needed(this);
         let submit = |slice: &[Barrier]| {
             if slice.iter().any(|h| h.kind == 2) {
                 title_wait(this, slice.iter().any(|h| h.kind == 2 && h.first.is_null()));
@@ -1206,15 +1203,20 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
                 }
             }
             if need_global {
-                host.push(UAV_BARRIER);
                 crate::host::place::NARROW_STATS[6].fetch_add(1, Relaxed);
-                #[cfg(feature = "diagnostics")]
-                crate::copystat::add(crate::copystat::C::WaitsForBuffers, 1);
+                if wait_needed(this) {
+                    host.push(UAV_BARRIER);
+                    #[cfg(feature = "diagnostics")]
+                    crate::copystat::add(crate::copystat::C::WaitsForBuffers, 1);
+                }
             }
             submit(&host);
             // Aliased textures that took over pages are discarded after the batch.
             list.record_discards();
         } else {
+            let needs_uav = barriers.iter().any(|b| {
+                b.kind != 1 && !b.first.is_null() && crate::resource::buffer_bytes(b.first).is_some()
+            }) && wait_needed(this);
             // Every other batch goes through one list, short ones too: with
             // the second wave, a stack array for short batches made foliage
             // vanish. Seen in play, not yet understood.
@@ -3604,10 +3606,13 @@ pub(crate) fn replay_narrow_barrier_groups(this: This, count: usize, items: *con
             unsafe { std::mem::ManuallyDrop::drop(&mut b.pResource) };
         }
         crate::host::place::NARROW_STATS[3].fetch_add(1, Relaxed);
-        // SAFETY: the same layout; no resource named.
-        let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
-        // SAFETY: an open list.
-        unsafe { list.list.ResourceBarrier(&[barrier]) };
+        title_wait(this, true);
+        if wait_needed(this) {
+            // SAFETY: the same layout; no resource named.
+            let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
+            // SAFETY: an open list.
+            unsafe { crate::barstat::rb(&list.list, &[barrier]) };
+        }
         return;
     }
     let mut emitted_enhanced = false;
@@ -3643,10 +3648,13 @@ pub(crate) fn replay_narrow_barrier_groups(this: This, count: usize, items: *con
     }
     if !emitted_enhanced && (!globals.is_empty() || !buffers.is_empty()) {
         crate::host::place::NARROW_STATS[3].fetch_add(1, Relaxed);
-        // SAFETY: the same layout; no resource named.
-        let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
-        // SAFETY: an open list.
-        unsafe { list.list.ResourceBarrier(&[barrier]) };
+        title_wait(this, true);
+        if wait_needed(this) {
+            // SAFETY: the same layout; no resource named.
+            let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
+            // SAFETY: an open list.
+            unsafe { crate::barstat::rb(&list.list, &[barrier]) };
+        }
         return;
     }
     if !legacy_uavs.is_empty() {
