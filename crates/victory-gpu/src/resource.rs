@@ -2163,6 +2163,20 @@ fn first_upload_allowance_mb() -> u64 {
 /// `VICTORY_TEXTURE_FIRST_UPLOAD_MB` (default 128, 0..=512) sets it; 0 keeps
 /// the old strict line.
 #[cfg(windows)]
+fn effective_first_upload_memory(memory: Option<[u64; 4]>) -> Option<[u64; 4]> {
+    let mut mem = memory?;
+    if let Some(plan) = crate::pc_pipeline::vram_plan(Some(mem[0]), crate::shadow::rt_arenas_on()) {
+        // Guard local GDDR VRAM against WDDM oversubscription and preserve any
+        // unallocated ray-tracing arena reserve when admitting new texture heaps.
+        let keep = plan
+            .whole_card_margin_bytes
+            .saturating_add(crate::shadow::arena_room_kept());
+        mem[0] = mem[0].saturating_sub(keep);
+    }
+    Some(mem)
+}
+
+#[cfg(windows)]
 pub(crate) fn room_for_first_upload(memory: Option<[u64; 4]>, reserve: u64) -> bool {
     let mb = first_upload_allowance_mb();
     let filled = KINDS[1].load(std::sync::atomic::Ordering::Relaxed) + crate::tiles::given_total();
@@ -2173,8 +2187,9 @@ pub(crate) fn room_for_first_upload(memory: Option<[u64; 4]>, reserve: u64) -> b
     let counted = memory.map_or(0, |[_, used, ..]| {
         used.saturating_sub(free_blocks) + crate::shadow::card_room_kept() + targets_room_kept(memory)
     });
+    let eff = effective_first_upload_memory(memory);
     let why = first_upload_decision(
-        memory,
+        eff,
         reserve,
         room(memory),
         texture_budget_limit().is_some(),
@@ -2186,7 +2201,7 @@ pub(crate) fn room_for_first_upload(memory: Option<[u64; 4]>, reserve: u64) -> b
         // ranges under the pool's lock otherwise.
         // ponytail: a scan per over-budget decision; keep a running widest in
         // pool.rs if it shows in a profile.
-        if memory.is_some_and(|[budget, used, ..]| used >= budget) { crate::pool::texture_widest_free() } else { 0 },
+        if eff.is_some_and(|[budget, used, ..]| used >= budget) { crate::pool::texture_widest_free() } else { 0 },
     );
     FIRST_UPLOAD_REASONS[why as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     why == FirstUpload::Allow
@@ -2295,7 +2310,8 @@ pub(crate) fn first_upload_headroom(memory: Option<[u64; 4]>, reserve: u64) -> u
     let counted = memory.map_or(0, |[_, used, ..]| {
         used.saturating_sub(free_blocks) + crate::shadow::card_room_kept() + targets_room_kept(memory)
     });
-    first_upload_headroom_from(memory, reserve, first_upload_allowance_mb(), filled, counted, free_blocks)
+    let eff = effective_first_upload_memory(memory);
+    first_upload_headroom_from(eff, reserve, first_upload_allowance_mb(), filled, counted, free_blocks)
 }
 
 /// The headroom calculation with every input passed in, so a test can replay
@@ -2976,10 +2992,25 @@ pub(crate) fn let_go_idle() {
     let (idle_ms, most, unmapped_only) = idle_sweep_policy(host_idle, card_rule);
     // Past the soft budget the copies idle for a while go down to it, as on
     // a full card; nothing is refused for it ([`room`] stands).
-    let (idle_ms, most) = match soft_budget() {
-        Some(soft) => {
+    let soft_rule = soft_budget()
+        .map(|s| (s, SOFT_IDLE_MS))
+        .or_else(|| {
+            crate::pc_pipeline::vram_plan(memory.map(|[b, ..]| b), crate::shadow::rt_arenas_on())
+                .map(|p| (p.soft_texture_bytes, p.soft_idle_ms))
+        });
+    let (idle_ms, most) = match soft_rule {
+        Some((soft, soft_idle)) => {
             let filled = KINDS[1].load(Relaxed) + crate::tiles::given_total();
-            let kept = soft_keep(filled, soft, (idle_ms, most));
+            let kept = if filled <= soft {
+                (idle_ms, most)
+            } else {
+                let over = filled - soft;
+                if idle_ms > soft_idle {
+                    (soft_idle, over)
+                } else {
+                    (idle_ms, most.max(over))
+                }
+            };
             if kept != (idle_ms, most) {
                 SOFT_SWEEPS.fetch_add(1, Relaxed);
             }
@@ -3531,9 +3562,10 @@ fn slot_evict_settings() -> Option<(u64, u64, u64)> {
     *S.get_or_init(|| {
         let num = |k: &str| std::env::var(k).ok().and_then(|v| v.trim().parse::<u64>().ok());
         (std::env::var("VICTORY_SLOT_EVICT").is_ok_and(|v| v == "1")).then(|| {
-            let high = num("VICTORY_SLOT_EVICT_PERCENT").unwrap_or(85).clamp(50, 97);
-            let low = num("VICTORY_SLOT_EVICT_LOW_PERCENT").unwrap_or(high.saturating_sub(10)).clamp(40, high - 1);
-            (high, low, num("VICTORY_SLOT_EVICT_MB").unwrap_or(256).clamp(16, 2048) << 20)
+            let default_high = if crate::pc_pipeline::on() { 76 } else { 85 };
+            let high = num("VICTORY_SLOT_EVICT_PERCENT").unwrap_or(default_high).clamp(50, 97);
+            let low = num("VICTORY_SLOT_EVICT_LOW_PERCENT").unwrap_or(high.saturating_sub(8)).clamp(40, high - 1);
+            (high, low, num("VICTORY_SLOT_EVICT_MB").unwrap_or(384).clamp(16, 2048) << 20)
         })
     })
 }

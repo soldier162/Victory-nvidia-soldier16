@@ -15,13 +15,23 @@
 pub(crate) struct DynamicSlots {
     /// Total number of allocatable slots (`0..len`).
     len: u32,
-    /// Next-fit search cursor (`0..len`, or `0` when `len == 0`).
+    /// Next-fit search cursor for small requests (`0..len`, or `0` when `len == 0`).
     cursor: u32,
+    /// Top-down search cursor for large contiguous tables (`0..=len`).
+    hi_cursor: u32,
     /// Number of currently free slots (`0..=len`).
     free: u32,
-    /// Shortest request length that found no contiguous free run since slots
-    /// were last given back (`u32::MAX`: none).
+    /// Shortest bottom-up request length that found no contiguous free run since
+    /// slots were last given back (`u32::MAX`: none).
     too_long: u32,
+    /// Shortest top-down request length that found no contiguous free run since
+    /// slots were last given back (`u32::MAX`: none).
+    too_long_hi: u32,
+    /// When true (`VICTORY_PC_PIPELINE=1`), requests of `> 8` slots allocate
+    /// top-down from `len` while `<= 8` allocate bottom-up from `0`, preventing
+    /// 1-slot root-view pins across concurrent lists from fragmenting 258-slot
+    /// descriptor tables.
+    segregated: bool,
     /// Level 0 bitmap: bit `i` is `1` iff slot `i` is taken (or `i >= len`).
     bits: Vec<u64>,
     /// Level 1 coarse summary bitmap: bit `w` is `1` iff `bits[w] == u64::MAX`
@@ -36,8 +46,11 @@ impl DynamicSlots {
             return Self {
                 len: 0,
                 cursor: 0,
+                hi_cursor: 0,
                 free: 0,
                 too_long: u32::MAX,
+                too_long_hi: u32::MAX,
+                segregated: false,
                 bits: Vec::new(),
                 full: Vec::new(),
             };
@@ -57,11 +70,21 @@ impl DynamicSlots {
         Self {
             len,
             cursor: 0,
+            hi_cursor: len,
             free: len,
             too_long: u32::MAX,
+            too_long_hi: u32::MAX,
+            segregated: false,
             bits,
             full,
         }
+    }
+
+    /// Enables bi-directional size segregation (`<= 8` bottom-up, `> 8` top-down).
+    #[cfg_attr(not(any(windows, test)), allow(dead_code))]
+    pub(crate) fn with_segregated(mut self, segregated: bool) -> Self {
+        self.segregated = segregated;
+        self
     }
 
     /// Number of free slots remaining.
@@ -86,6 +109,9 @@ impl DynamicSlots {
     pub(crate) fn alloc(&mut self, n: u32) -> Option<u32> {
         if n == 0 || n > self.len {
             return None;
+        }
+        if self.segregated && n > 8 {
+            return self.alloc_top_down(n);
         }
         if self.free < n || n >= self.too_long {
             return None;
@@ -121,6 +147,32 @@ impl DynamicSlots {
         Some(first)
     }
 
+    /// Top-down allocation for contiguous multi-slot descriptor tables (`n > 8`).
+    fn alloc_top_down(&mut self, n: u32) -> Option<u32> {
+        if self.free < n || n >= self.too_long_hi {
+            return None;
+        }
+        let len = self.len as usize;
+        let hi = self.hi_cursor as usize;
+        let count = n as usize;
+        let found = self.find_run_rev(0, hi, count).or_else(|| {
+            if hi < len {
+                let second_lo = hi.saturating_sub(count - 1);
+                self.find_run_rev(second_lo, len, count)
+            } else {
+                None
+            }
+        });
+        let Some(first) = found else {
+            self.too_long_hi = self.too_long_hi.min(n);
+            return None;
+        };
+        self.set_range(first as usize, count);
+        self.free -= n;
+        self.hi_cursor = if first == 0 { self.len } else { first };
+        Some(first)
+    }
+
     /// Releases `n` slots starting at relative index `at`. Safe with
     /// overlapping, duplicate, zero-length, or out-of-range inputs. Returns
     /// the number of slots that were actually taken and freed.
@@ -133,6 +185,7 @@ impl DynamicSlots {
         if given > 0 {
             self.free += given;
             self.too_long = u32::MAX;
+            self.too_long_hi = u32::MAX;
         }
         given
     }
@@ -152,6 +205,7 @@ impl DynamicSlots {
         if total_given > 0 {
             self.free += total_given;
             self.too_long = u32::MAX;
+            self.too_long_hi = u32::MAX;
         }
         total_given
     }
@@ -323,6 +377,116 @@ impl DynamicSlots {
         }
     }
 
+    /// Finds the highest non-full word index in `lo_word..=from_word` using the
+    /// Level 1 `full` summary bitmap (skipping 4,096 taken slots per word).
+    #[inline]
+    fn prev_non_full(&self, lo_word: usize, from_word: usize) -> Option<usize> {
+        if lo_word > from_word {
+            return None;
+        }
+        let mut sw = from_word >> 6;
+        let last_sw = lo_word >> 6;
+        loop {
+            let mut s = self.full[sw];
+            if sw == (from_word >> 6) {
+                let top_bit = from_word & 63;
+                if top_bit < 63 {
+                    s |= u64::MAX << (top_bit + 1);
+                }
+            }
+            if sw == last_sw {
+                let low_bit = lo_word & 63;
+                if low_bit > 0 {
+                    s |= (1u64 << low_bit) - 1;
+                }
+            }
+            if s != u64::MAX {
+                return Some((sw << 6) + 63 - (!s).leading_zeros() as usize);
+            }
+            if sw == last_sw {
+                break;
+            }
+            sw -= 1;
+        }
+        None
+    }
+
+    /// Finds the highest starting slot `first` in `[lo, hi)` such that all `n`
+    /// slots `first..first + n` are free (`n >= 2`).
+    fn find_run_rev(&self, lo: usize, hi: usize, n: usize) -> Option<u32> {
+        debug_assert!(n >= 2);
+        if hi.saturating_sub(lo) < n {
+            return None;
+        }
+        let start_word = lo >> 6;
+        let start_bit = lo & 63;
+        let end_word = (hi - 1) >> 6;
+        let end_bit = ((hi - 1) & 63) + 1;
+        let low_taken = (1u64 << start_bit) - 1;
+        let high_taken = if end_bit == 64 {
+            0
+        } else {
+            u64::MAX << end_bit
+        };
+
+        let mut w = if self.bits[end_word] != u64::MAX {
+            end_word
+        } else {
+            self.prev_non_full(start_word, end_word.checked_sub(1)?)?
+        };
+        let mut run = 0usize;
+
+        loop {
+            if ((w + 1) << 6).saturating_add(run) < lo.saturating_add(n) {
+                return None;
+            }
+            let mut word = self.bits[w];
+            if w == start_word {
+                word |= low_taken;
+            }
+            if w == end_word {
+                word |= high_taken;
+            }
+
+            if word == 0 {
+                run += 64;
+                if run >= n {
+                    return Some(((w << 6) + run - n) as u32);
+                }
+                if w == start_word {
+                    return None;
+                }
+                w -= 1;
+                continue;
+            }
+
+            if word != u64::MAX {
+                let high_zeros = word.leading_zeros() as usize;
+                if high_zeros + run >= n {
+                    return Some((((w + 1) << 6) + run - n) as u32);
+                }
+                if n < 64
+                    && word.count_zeros() as usize >= n
+                    && let Some(bit) = find_highest_zero_run_in_word(word, n as u32)
+                {
+                    return Some(((w << 6) + bit as usize) as u32);
+                }
+                run = word.trailing_zeros() as usize;
+            } else {
+                run = 0;
+            }
+
+            if w == start_word {
+                return None;
+            }
+            if run == 0 {
+                w = self.prev_non_full(start_word, w - 1)?;
+            } else {
+                w -= 1;
+            }
+        }
+    }
+
     #[inline]
     fn set_full(&mut self, w: usize) {
         self.full[w >> 6] |= 1u64 << (w & 63);
@@ -472,6 +636,35 @@ fn find_zero_run_in_word(word: u64, n: u32) -> Option<u32> {
         step <<= 1;
     }
     (acc != u64::MAX).then(|| (!acc).trailing_zeros())
+}
+
+/// Returns the highest bit index `b` such that bits `b..b + n` of `word` are
+/// all `0` (with `b + n <= 64`), for `2 <= n <= 63`.
+#[inline]
+fn find_highest_zero_run_in_word(word: u64, n: u32) -> Option<u32> {
+    debug_assert!((2..64).contains(&n));
+    let mut rem = n;
+    let mut span = word;
+    let mut step = 1u32;
+    let mut acc = 0u64;
+    let mut acc_len = 0u32;
+    loop {
+        if rem & 1 != 0 {
+            if acc_len == 0 {
+                acc = span;
+            } else {
+                acc |= (span >> acc_len) | (u64::MAX << (64 - acc_len));
+            }
+            acc_len += step;
+        }
+        rem >>= 1;
+        if rem == 0 {
+            break;
+        }
+        span |= (span >> step) | (u64::MAX << (64 - step));
+        step <<= 1;
+    }
+    (acc != u64::MAX).then(|| 63 - (!acc).leading_zeros())
 }
 
 #[cfg(test)]
@@ -1024,5 +1217,46 @@ mod tests {
         // Releasing a genuinely taken slot resets `too_long`.
         assert_eq!(s.release(8, 4), 4);
         assert_eq!(s.too_long, u32::MAX);
+    }
+
+    #[test]
+    fn segregated_top_down_tables_avoid_single_slot_fragmentation() {
+        const CAP: u32 = 262_144;
+        let mut unseg = DynamicSlots::new(CAP);
+        let mut seg = DynamicSlots::new(CAP).with_segregated(true);
+
+        // Interleave 2,000 single-slot root views with released 200-slot gaps:
+        // single-cursor next-fit peppers 1-slot pins every 201 slots across the
+        // ring, whereas segregated allocation keeps 1-slot pins at the bottom
+        // and 258-slot tables contiguous at the top.
+        let mut temp = Vec::new();
+        for _ in 0..1_304 {
+            let u1 = unseg.alloc(1).unwrap();
+            let u200 = unseg.alloc(200).unwrap();
+            let s1 = seg.alloc(1).unwrap();
+            let s200 = seg.alloc(200).unwrap();
+            temp.push((u1, u200, s1, s200));
+        }
+        for &(_, u200, _, s200) in &temp {
+            unseg.release(u200, 200);
+            seg.release(s200, 200);
+        }
+
+        // Unsegregated ring has > 260,000 free slots yet zero 258-slot runs!
+        assert!(unseg.free() > 260_000);
+        assert_eq!(unseg.alloc(258), None);
+
+        // Segregated ring serves hundreds of 258-slot tables cleanly with zero overlap.
+        let mut tables = Vec::new();
+        for _ in 0..500 {
+            let first = seg.alloc(258).expect("segregated 258-slot table must succeed");
+            assert!(first >= 1_304, "table {first} overlapped bottom 1-slot region");
+            tables.push((first, 258));
+        }
+        assert_eq!(seg.release_batch(tables), 500 * 258);
+        for &(_, _, s1, _) in &temp {
+            assert_eq!(seg.release(s1, 1), 1);
+        }
+        assert_eq!(seg.free(), CAP);
     }
 }

@@ -5,7 +5,7 @@
 
 /// The system's processor sets of group 0: each one's id, its efficiency
 /// class (higher is faster), its logical processor and its physical core index.
-fn cpu_sets() -> Vec<(u32, u8, u8, u8)> {
+pub(crate) fn cpu_sets() -> Vec<(u32, u8, u8, u8)> {
     use windows_sys::Win32::System::SystemInformation::{GetSystemCpuSetInformation, SYSTEM_CPU_SET_INFORMATION};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     let mut bytes = 0u32;
@@ -332,12 +332,24 @@ fn placed() -> Option<&'static (Vec<u32>, Vec<u32>)> {
 }
 
 /// Asks the system to run the calling thread, one below the frame's in priority (a pipeline maker, DirectStorage's), on
-/// the half the process was not put on ([`place_process`]); nothing where it was not. Parking goes before it.
+/// the half the process was not put on ([`place_process`]), or on efficiency cores when [`crate::pc_pipeline::on`]
+/// detects a hybrid P+E processor; nothing where neither applies. Parking goes before it.
 pub(crate) fn keep_off_the_frames_cores(what: &str) {
     use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadSelectedCpuSets};
-    let Some((_, rest)) = placed() else { return };
+    static EFFICIENCY: std::sync::OnceLock<Vec<u32>> = std::sync::OnceLock::new();
+    let targets: &[u32] = if let Some((_, rest)) = placed() {
+        rest.as_slice()
+    } else if crate::pc_pipeline::on() {
+        let slow = EFFICIENCY.get_or_init(|| crate::pc_pipeline::efficiency_cpu_sets(&cpu_sets()));
+        if slow.is_empty() {
+            return;
+        }
+        slow.as_slice()
+    } else {
+        return;
+    };
     // SAFETY: our own thread and a list of the system's own set ids.
-    if unsafe { SetThreadSelectedCpuSets(GetCurrentThread(), rest.as_ptr(), rest.len() as u32) } == 0 {
+    if unsafe { SetThreadSelectedCpuSets(GetCurrentThread(), targets.as_ptr(), targets.len() as u32) } == 0 {
         tracing::warn!(what, error = %std::io::Error::last_os_error(), "the thread could not be kept off the frames' cores");
     }
 }
@@ -418,7 +430,10 @@ pub(crate) fn keep_submit_core(what: &str) {
     let prio = match std::env::var("VICTORY_SUBMIT_PRIORITY").ok().and_then(|v| v.trim().parse::<i32>().ok()) {
         Some(p) => p.clamp(-2, 2),
         None => {
-            if PLACED.load(std::sync::atomic::Ordering::Acquire) || SUBMIT_ALONE.load(std::sync::atomic::Ordering::Acquire) {
+            if crate::pc_pipeline::on()
+                || PLACED.load(std::sync::atomic::Ordering::Acquire)
+                || SUBMIT_ALONE.load(std::sync::atomic::Ordering::Acquire)
+            {
                 THREAD_PRIORITY_HIGHEST
             } else {
                 THREAD_PRIORITY_ABOVE_NORMAL
@@ -474,12 +489,22 @@ fn list_priority_for(is_placed: bool, override_val: Option<&str>, helper_prio: O
 
 /// Priority and core selection for command-list translators (`victory-list-*`).
 /// When placed on one V-Cache CCD, inherits its CPU sets and yields via `BELOW_NORMAL`.
+/// Under `VICTORY_PC_PIPELINE=1`, runs at `NORMAL` across all unparked cores so
+/// `victory-submit` (`HIGHEST`) and its synchronous fork-join helpers (`ABOVE_NORMAL`)
+/// are never preempted by ahead-of-time list translation.
 pub(crate) fn keep_list_worker(what: &str) {
-    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
-    select_fast_cores(what, 3);
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_NORMAL};
+    if !crate::pc_pipeline::on() {
+        select_fast_cores(what, 3);
+    }
     let env = std::env::var("VICTORY_LIST_PRIORITY").ok();
     let placed_now = PLACED.load(std::sync::atomic::Ordering::Acquire);
-    if let Some(priority) = list_priority_for(placed_now, env.as_deref(), helper_priority()) {
+    let default_helper = if crate::pc_pipeline::on() {
+        Some(THREAD_PRIORITY_NORMAL)
+    } else {
+        helper_priority()
+    };
+    if let Some(priority) = list_priority_for(placed_now, env.as_deref(), default_helper) {
         // SAFETY: this thread's own priority.
         let set = unsafe { SetThreadPriority(GetCurrentThread(), priority) } != 0;
         tracing::debug!(what, priority, set, "list translator priority (VICTORY_LIST_PRIORITY)");

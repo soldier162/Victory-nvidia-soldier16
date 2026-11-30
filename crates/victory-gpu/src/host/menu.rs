@@ -380,6 +380,7 @@ const ITEMS: &[Item] = &[
     // (PR 66: RTX 5070, 5070 Ti and 5080); on a Ryzen 5 9600X with an RTX 5080 THIN was the faster
     // (23.6 frames a second against 21.1, warm cache). Frame generation needs the line of submissions:
     // without THIN, ASYNC SUBMIT gives it.
+    Item { var: "VICTORY_PC_PIPELINE", label: "PC PIPELINE", values: ON_UNSET, live: false },
     Item { var: "VICTORY_THIN", label: "THIN LISTS", values: ON_UNSET, live: false },
     Item { var: "VICTORY_JOIN_PARTS", label: "JOIN PARTS", values: &[("8", "8"), ("", "1 (OFF)")], live: false },
     Item { var: "VICTORY_ASYNC_SUBMIT", label: "ASYNC SUBMIT (FRAME GEN WITHOUT THIN)", values: UNSET_ON, live: false },
@@ -584,6 +585,11 @@ fn about_item(var: &str) -> [&'static str; 3] {
             "ON: THE SMALL GRAPHICS HEAP OF THE GAME LIVES IN CARD",
             "MEMORY IN PLACE, NOT AS COPIES. A TEST: OFF IF THE",
             "PICTURE BREAKS.",
+        ],
+        "VICTORY_PC_PIPELINE" => [
+            "PC CPU AND DISCRETE GPU PIPELINE: HYBRID CORE SCHEDULING,",
+            "SEGREGATED DESCRIPTOR SLOTS, UNLOCKED FENCE SETTLES AND",
+            "STRICT LOCAL VRAM BUDGETING FOR RAY TRACING.",
         ],
         "VICTORY_THIN" => [
             "ON: THE DRAWING CALLS OF THE GAME ARE RECORDED ON OUR",

@@ -3438,10 +3438,11 @@ impl State {
             index
         } else {
             let shadow = address.and_then(|a| find(a).map(|s| (a, s)));
-            let Some(index) = host.dynamic(1).or_else(|| unparked_room(key.0, host, 1)).or_else(|| {
-                crate::host::settle_for_fence();
-                host.dynamic(1).or_else(|| unparked_room(key.0, host, 1))
-            }) else {
+            let Some(index) = host
+                .dynamic(1)
+                .or_else(|| unparked_room(key.0, host, 1))
+                .or_else(|| reclaim_dynamic_room(key.0, host, 1))
+            else {
                 return false;
             };
             self.dynamic.push((key.0, host.id(), index, 1));
@@ -3514,10 +3515,11 @@ impl State {
             index
         } else {
             let shadow = address.and_then(|a| crate::shadow::find(a, 1).map(|s| (a, s)));
-            let Some(index) = host.dynamic(1).or_else(|| unparked_room(key.0, host, 1)).or_else(|| {
-                crate::host::settle_for_fence();
-                host.dynamic(1).or_else(|| unparked_room(key.0, host, 1))
-            }) else {
+            let Some(index) = host
+                .dynamic(1)
+                .or_else(|| unparked_room(key.0, host, 1))
+                .or_else(|| reclaim_dynamic_room(key.0, host, 1))
+            else {
                 return false;
             };
             self.dynamic.push((key.0, host.id(), index, 1));
@@ -6552,10 +6554,11 @@ impl State {
                 made.push((slot, first * 32));
                 continue;
             }
-            let Some(first) = host.dynamic(n).or_else(|| unparked_room(heap_key.0, host, n)).or_else(|| {
-                crate::host::settle_for_fence();
-                host.dynamic(n).or_else(|| unparked_room(heap_key.0, host, n))
-            }) else {
+            let Some(first) = host
+                .dynamic(n)
+                .or_else(|| unparked_room(heap_key.0, host, n))
+                .or_else(|| reclaim_dynamic_room(heap_key.0, host, n))
+            else {
                 // No room, but another list made a table of the same
                 // records this frame at another table: the draw reads that
                 // run, and this table's title slots are marked a table's as
@@ -8436,6 +8439,19 @@ fn same_tables() -> bool {
 /// `heap` went back, if any were.
 fn unparked_room(heap: usize, host: &crate::descriptor::host::HostHeap, n: u32) -> Option<u32> {
     SharedTables::unpark(heap, host).then(|| host.dynamic(n)).flatten()
+}
+
+/// Reclaims dynamic descriptor slots from settled flights: on `VICTORY_THIN=1`
+/// worker threads under `VICTORY_PC_PIPELINE=1`, drains already-landed flights
+/// non-blockingly so worker threads never stall on GPU fences or contend on
+/// `host.submitted` against `victory-submit`.
+fn reclaim_dynamic_room(heap: usize, host: &crate::descriptor::host::HostHeap, n: u32) -> Option<u32> {
+    if crate::pc_pipeline::on() && crate::list::thin::is_worker() {
+        crate::host::reclaim_finished_nonblocking();
+        return host.dynamic(n).or_else(|| unparked_room(heap, host, n));
+    }
+    crate::host::settle_for_fence();
+    host.dynamic(n).or_else(|| unparked_room(heap, host, n))
 }
 
 /// Title heap, then the table, its slot count and a hash of its records.

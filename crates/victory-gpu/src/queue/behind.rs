@@ -301,8 +301,13 @@ impl<W: Work> Lane<W> {
                     } else {
                         // It stands at something the CPU may write without
                         // a call of ours.
+                        let poll = if crate::pc_pipeline::on() {
+                            Duration::from_micros(crate::pc_pipeline::cpu_plan().submit_poll_us)
+                        } else {
+                            Duration::from_millis(1)
+                        };
                         let (back, out) =
-                            self.work.wait_timeout(state, Duration::from_millis(1)).unwrap_or_else(|e| e.into_inner());
+                            self.work.wait_timeout(state, poll).unwrap_or_else(|e| e.into_inner());
                         state = back;
                         if out.timed_out() {
                             break;

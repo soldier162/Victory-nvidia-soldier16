@@ -6128,7 +6128,11 @@ pub(crate) fn settle_now(why: usize) {
 /// present or fence wait that settles.
 fn settle_unlocked() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_SETTLE_UNLOCKED").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| match std::env::var("VICTORY_SETTLE_UNLOCKED").ok().as_deref().map(str::trim) {
+        Some("1") => true,
+        Some("0") => false,
+        _ => crate::pc_pipeline::on(),
+    })
 }
 
 /// Whether flights that may write pages land before the pages are remapped
@@ -6192,6 +6196,17 @@ fn land() {
         let n = line.landed.len().saturating_sub(bury_lag() as usize);
         line.landed.drain(..n).collect()
     };
+    for (lists, order) in landed {
+        crate::list::recycle(lists, &order);
+    }
+}
+
+/// Reclaims host lists and dynamic descriptor slots of flights whose GPU fences
+/// have already completed (`line.landed`), without taking `host.submitted` or
+/// waiting on unfinished GPU work. Prevents `VICTORY_THIN=1` worker threads from
+/// blocking `victory-submit` for hundreds of milliseconds on dynamic-slot retries.
+pub(crate) fn reclaim_finished_nonblocking() {
+    let landed = std::mem::take(&mut line().landed);
     for (lists, order) in landed {
         crate::list::recycle(lists, &order);
     }

@@ -40,6 +40,15 @@ use windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT;
 /// Words after which a stream is handed to the translating threads.
 const CHUNK: usize = 1024;
 
+#[inline]
+fn chunk_words() -> usize {
+    if crate::pc_pipeline::on() {
+        crate::pc_pipeline::cpu_plan().thin_chunk_words
+    } else {
+        CHUNK
+    }
+}
+
 /// Whether list calls are only written down (`VICTORY_THIN=1`; needs the line
 /// of submissions, which it turns on).
 pub(crate) fn on() -> bool {
@@ -200,7 +209,7 @@ impl Front {
         self.words.extend_from_slice(args);
         if self.here {
             self.run_here();
-        } else if self.words.len() >= CHUNK {
+        } else if self.words.len() >= chunk_words() {
             self.hand_over();
         }
     }
@@ -226,7 +235,7 @@ impl Front {
         self.words[at] = op | len << 16;
         if self.here {
             self.run_here();
-        } else if self.words.len() >= CHUNK {
+        } else if self.words.len() >= chunk_words() {
             self.hand_over();
         }
     }
@@ -236,7 +245,7 @@ impl Front {
         if self.words.is_empty() {
             return;
         }
-        let fresh = held(&WORDS).pop().unwrap_or_else(|| Vec::with_capacity(CHUNK + 256));
+        let fresh = held(&WORDS).pop().unwrap_or_else(|| Vec::with_capacity(chunk_words() + 256));
         let words = std::mem::replace(&mut self.words, fresh);
         self.last = None;
         CHUNKS.fetch_add(1, Relaxed);
@@ -295,6 +304,12 @@ static THREAD_US: [AtomicU64; THREADS_MOST] = [const { AtomicU64::new(0) }; THRE
 thread_local! {
     /// This thread's place in [`THREAD_US`]; none for a thread that is not one of [`start`]'s.
     static WORKER: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
+}
+
+/// Whether the current thread is one of [`start`]'s `victory-list-*` workers.
+#[inline]
+pub(crate) fn is_worker() -> bool {
+    WORKER.with(|w| w.get() != usize::MAX)
 }
 
 /// The translating threads that run, and by thread the microseconds translated so far while
@@ -531,7 +546,16 @@ fn back_list(kind: u32) -> This {
 }
 
 fn start() {
-    let threads = std::env::var("VICTORY_THIN_THREADS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(8usize).clamp(1, THREADS_MOST);
+    let default_threads = if crate::pc_pipeline::on() {
+        crate::pc_pipeline::cpu_plan().thin_threads
+    } else {
+        8usize
+    };
+    let threads = std::env::var("VICTORY_THIN_THREADS")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(default_threads)
+        .clamp(1, THREADS_MOST);
     for i in 0..threads {
         let worker = move || {
             // (Its place among the counts by thread, for the stage times.)
@@ -674,10 +698,15 @@ impl Word for f32 {
 }
 
 /// Whether a state call written again right after itself is left out of the
-/// stream (`VICTORY_THIN_COALESCE=1`, off by default).
+/// stream (`VICTORY_THIN_COALESCE=1`, or on under `VICTORY_PC_PIPELINE=1`
+/// unless `VICTORY_THIN_COALESCE=0`).
 fn coalesce() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_THIN_COALESCE").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| match std::env::var("VICTORY_THIN_COALESCE").ok().as_deref().map(str::trim) {
+        Some("1") => true,
+        Some("0") => false,
+        _ => crate::pc_pipeline::on(),
+    })
 }
 
 /// Calls left out as repeats since the last line of the log.

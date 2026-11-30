@@ -3332,7 +3332,7 @@ impl HostHeap {
             away: Mutex::default(),
             gone_slots: Mutex::default(),
             kept: (0..count + extra).map(|_| Mutex::new(None)).collect(),
-            next: Mutex::new(DynamicSlots::new(extra)),
+            next: Mutex::new(DynamicSlots::new(extra).with_segregated(crate::pc_pipeline::on())),
             free: std::sync::atomic::AtomicU32::new(extra),
             strides,
             addressed: Slots::new(if sampler { 0 } else { count as usize }),

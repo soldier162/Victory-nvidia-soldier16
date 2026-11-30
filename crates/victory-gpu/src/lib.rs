@@ -113,6 +113,8 @@ pub mod loading;
 pub mod object;
 pub mod pipeline;
 #[cfg(windows)]
+mod pc_pipeline;
+#[cfg(windows)]
 mod picked;
 #[cfg(windows)]
 mod pool;

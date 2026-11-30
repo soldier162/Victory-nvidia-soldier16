@@ -1,0 +1,290 @@
+//! PC-native CPU and discrete-GPU execution pipeline (`VICTORY_PC_PIPELINE=1`).
+//!
+//! Why this module exists: the title was authored for a fixed-frequency console
+//! with 8 symmetric cores and a single unified memory pool shared by CPU and GPU.
+//! A modern gaming PC instead combines:
+//! - asymmetric / hybrid CPU topologies (P-cores + E-cores or multi-CCD layouts)
+//!   under a preemptive desktop scheduler; and
+//! - a discrete GPU connected across PCIe, with a hard local VRAM budget enforced
+//!   by WDDM paging (`QueryVideoMemoryInfo`).
+//!
+//! Where the bytes are, and who moves them:
+//! - Hot GPU-read/GPU-written structures (`by_address` ray-tracing BVH arenas,
+//!   `>= 512 KiB` shader-written title buffers, render targets, and DLSS/MFG
+//!   surfaces) are budgeted so their card copies stay 100 % in local GDDR VRAM
+//!   (`D3D12_HEAP_TYPE_DEFAULT`). Changed CPU pages move once (`CardCpu` -> card),
+//!   and GPU passes read and write them in place on the card without crossing PCIe.
+//! - Streamed title textures (`KINDS[1]`) are governed by a tiered soft sweep
+//!   target and a whole-card headroom guard below the DXGI budget, so first
+//!   uploads never push `DEFAULT` heaps over budget or crowd ray-tracing arenas
+//!   into PC shared memory.
+//! - Command-list recording (`list::thin`), dynamic descriptor allocation
+//!   (`descriptor::slots`), and submission/landing (`queue::behind`, `host`)
+//!   are decoupled so `victory-list-*` workers never block on GPU fences or hold
+//!   `host.submitted` against `victory-submit`.
+
+use std::sync::OnceLock;
+
+/// Whether the PC-native CPU and GPU pipeline adaptations are active
+/// (`VICTORY_PC_PIPELINE=1`; off when unset or `0` so default legacy behavior
+/// is unchanged).
+pub(crate) fn on() -> bool {
+    crate::asked_for!("VICTORY_PC_PIPELINE")
+}
+
+/// Discrete GPU local-VRAM tier derived from DXGI's reported local budget.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum VramTier {
+    /// `<= 8.5 GiB` local budget (8 GB cards).
+    Tight8Gb,
+    /// `<= 12.5 GiB` local budget (10-12 GB cards, e.g. RTX 4070 / 5070).
+    Mid12Gb,
+    /// `<= 16.5 GiB` local budget (16 GB cards).
+    High16Gb,
+    /// `> 16.5 GiB` local budget (20-32+ GB cards).
+    Ultra24GbPlus,
+}
+
+/// Partitioned discrete-VRAM plan (in bytes) for a given local DXGI budget.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct VramPlan {
+    pub(crate) tier: VramTier,
+    /// Minimum local-VRAM margin kept below DXGI `budget` when admitting
+    /// optional new texture heap blocks (`room_for_first_upload`), before
+    /// adding any active ray-tracing arena reserve.
+    pub(crate) whole_card_margin_bytes: u64,
+    /// Soft byte target for title-filled host textures (`KINDS[1]`): idle copies
+    /// above this target are swept first without ever refusing active draws.
+    pub(crate) soft_texture_bytes: u64,
+    /// Idle milliseconds after which texture copies above `soft_texture_bytes`
+    /// become eligible for sweeping.
+    pub(crate) soft_idle_ms: u64,
+    /// Maximum MiB of `DEFAULT`-heap copies for shader-written title buffers
+    /// (`CARD_BYTES[0]`) so ray-tracing arenas are never crowded into PCIe RAM.
+    pub(crate) card_buffers_max_mb: u64,
+    /// Bytes reserved in the texture queue for `by_address` ray-tracing arenas
+    /// not yet allocated when `VICTORY_RT_NATIVE=1`.
+    pub(crate) rt_arena_reserve_bytes: u64,
+}
+
+impl VramPlan {
+    /// Pure discrete-VRAM partition for `budget_bytes` (`0` = unknown) and
+    /// whether native GPU ray tracing (`rt_native`) is enabled.
+    pub(crate) const fn for_budget(budget_bytes: u64, rt_native: bool) -> Self {
+        const MIB: u64 = 1 << 20;
+        let mb = budget_bytes >> 20;
+        if mb > 0 && mb <= 8_704 {
+            Self {
+                tier: VramTier::Tight8Gb,
+                whole_card_margin_bytes: 512 * MIB,
+                soft_texture_bytes: if rt_native { 1_408 * MIB } else { 1_920 * MIB },
+                soft_idle_ms: 2_500,
+                card_buffers_max_mb: if rt_native { 768 } else { 1_152 },
+                rt_arena_reserve_bytes: if rt_native { 1_024 * MIB } else { 0 },
+            }
+        } else if mb > 0 && mb <= 12_800 {
+            // 10-12 GB cards (DXGI budget ~10.2-11.2 GiB):
+            // Render targets (~1.8 GiB) + DLSS RR/SR + 4x MFG (~2.1 GiB) +
+            // RT arenas (~1.0 GiB) + shader-written buffers (~1.1 GiB) +
+            // windows (~0.5 GiB) + driver/heaps (~0.8 GiB) = ~7.3 GiB, leaving
+            // ~2.2-2.6 GiB for hot textures with ~700+ MiB under budget.
+            Self {
+                tier: VramTier::Mid12Gb,
+                whole_card_margin_bytes: 640 * MIB,
+                soft_texture_bytes: if rt_native { 2_240 * MIB } else { 2_944 * MIB },
+                soft_idle_ms: 3_000,
+                card_buffers_max_mb: if rt_native { 1_152 } else { 1_664 },
+                rt_arena_reserve_bytes: if rt_native { 1_280 * MIB } else { 0 },
+            }
+        } else if mb > 0 && mb <= 16_896 {
+            Self {
+                tier: VramTier::High16Gb,
+                whole_card_margin_bytes: 640 * MIB,
+                soft_texture_bytes: if rt_native { 3_840 * MIB } else { 4_864 * MIB },
+                soft_idle_ms: 4_000,
+                card_buffers_max_mb: 2_048,
+                rt_arena_reserve_bytes: if rt_native { 1_536 * MIB } else { 0 },
+            }
+        } else {
+            Self {
+                tier: VramTier::Ultra24GbPlus,
+                whole_card_margin_bytes: 768 * MIB,
+                soft_texture_bytes: 8_192 * MIB,
+                soft_idle_ms: 5_000,
+                card_buffers_max_mb: 6_144,
+                rt_arena_reserve_bytes: if rt_native { 2_048 * MIB } else { 0 },
+            }
+        }
+    }
+}
+
+/// Cached [`VramPlan`] for the active adapter, when [`on`] is enabled.
+pub(crate) fn vram_plan(budget_bytes: Option<u64>, rt_native: bool) -> Option<VramPlan> {
+    if !on() {
+        return None;
+    }
+    let plan = VramPlan::for_budget(budget_bytes.unwrap_or(0), rt_native);
+    static LOGGED: std::sync::Once = std::sync::Once::new();
+    if let Some(b) = budget_bytes.filter(|&b| b > 0) {
+        LOGGED.call_once(|| {
+            tracing::info!(
+                tier = ?plan.tier,
+                budget_mb = b >> 20,
+                rt_native,
+                whole_card_margin_mb = plan.whole_card_margin_bytes >> 20,
+                soft_texture_mb = plan.soft_texture_bytes >> 20,
+                card_buffers_max_mb = plan.card_buffers_max_mb,
+                rt_arena_reserve_mb = plan.rt_arena_reserve_bytes >> 20,
+                "PC discrete-VRAM pipeline plan active (VICTORY_PC_PIPELINE=1)"
+            );
+        });
+    }
+    Some(plan)
+}
+
+/// PC CPU core-scheduling parameters derived from logical processor count and
+/// hybrid efficiency classes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CpuPlan {
+    /// Number of `victory-list-*` worker threads for `VICTORY_THIN=1`.
+    pub(crate) thin_threads: usize,
+    /// Stream batch size in `u64` words before handing a chunk to a worker.
+    pub(crate) thin_chunk_words: usize,
+    /// Poll interval in microseconds when `victory-submit` waits on a CPU-written
+    /// memory value without an explicit wake.
+    pub(crate) submit_poll_us: u64,
+    /// Whether the CPU has slower efficiency cores (`EfficiencyClass < max`)
+    /// suitable for background compilation and deferred object drops.
+    pub(crate) has_efficiency_cores: bool,
+}
+
+impl CpuPlan {
+    /// Pure CPU pipeline sizing from `(logical_processors, fast_processors)`.
+    /// `fast_processors == 0` or `== logical_processors` means uniform cores.
+    pub(crate) const fn for_topology(logical_processors: usize, fast_processors: usize) -> Self {
+        let has_efficiency = fast_processors > 0 && fast_processors < logical_processors;
+        // Scale list-translation workers to half the logical processors (e.g.
+        // 10 workers on a 20-thread i5-13600K, 8 on 16-thread, 12 on 24+ threads)
+        // so list bursts drain without starving the title's simulation threads.
+        let half = logical_processors / 2;
+        let thin_threads = if half < 6 {
+            6
+        } else if half > 12 {
+            12
+        } else {
+            half
+        };
+        Self {
+            thin_threads,
+            // 4,096 words (32 KiB, fitting comfortably in L1d) reduces `READY`
+            // queue lock + condvar handoffs by 4x compared to 1,024 words.
+            thin_chunk_words: 4096,
+            submit_poll_us: 250,
+            has_efficiency_cores: has_efficiency,
+        }
+    }
+}
+
+/// Detected [`CpuPlan`] for this machine.
+pub(crate) fn cpu_plan() -> &'static CpuPlan {
+    static PLAN: OnceLock<CpuPlan> = OnceLock::new();
+    PLAN.get_or_init(|| {
+        let sets = crate::cores::cpu_sets();
+        let total = sets.len().max(std::thread::available_parallelism().map_or(8, |n| n.get()));
+        let best = sets.iter().map(|s| s.1).max().unwrap_or(0);
+        let fast = sets.iter().filter(|s| s.1 == best).count();
+        let plan = CpuPlan::for_topology(total, fast);
+        if on() {
+            tracing::info!(
+                logical = total,
+                fast = if plan.has_efficiency_cores { fast } else { total },
+                thin_threads = plan.thin_threads,
+                thin_chunk_words = plan.thin_chunk_words,
+                submit_poll_us = plan.submit_poll_us,
+                hybrid = plan.has_efficiency_cores,
+                "PC CPU pipeline plan active (VICTORY_PC_PIPELINE=1)"
+            );
+        }
+        plan
+    })
+}
+
+/// Efficiency-core CPU set IDs (`EfficiencyClass < max`), empty on uniform CPUs.
+pub(crate) fn efficiency_cpu_sets(sets: &[(u32, u8, u8, u8)]) -> Vec<u32> {
+    let Some(best) = sets.iter().map(|s| s.1).max() else {
+        return Vec::new();
+    };
+    let slow: Vec<u32> = sets.iter().filter(|s| s.1 < best).map(|s| s.0).collect();
+    if slow.len() == sets.len() {
+        Vec::new()
+    } else {
+        slow
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vram_plan_tiers_match_discrete_gpu_budgets() {
+        const MIB: u64 = 1 << 20;
+        let p8 = VramPlan::for_budget(7_200 * MIB, true);
+        assert_eq!(p8.tier, VramTier::Tight8Gb);
+        assert_eq!(p8.card_buffers_max_mb, 768);
+        assert_eq!(p8.rt_arena_reserve_bytes, 1_024 * MIB);
+
+        // RTX 5070 / 4070 SUPER class (~10,300-11,200 MiB DXGI budget).
+        let p12_rt = VramPlan::for_budget(10_437 * MIB, true);
+        assert_eq!(p12_rt.tier, VramTier::Mid12Gb);
+        assert_eq!(p12_rt.whole_card_margin_bytes, 640 * MIB);
+        assert_eq!(p12_rt.soft_texture_bytes, 2_240 * MIB);
+        assert_eq!(p12_rt.card_buffers_max_mb, 1_152);
+        assert_eq!(p12_rt.rt_arena_reserve_bytes, 1_280 * MIB);
+
+        let p12_no_rt = VramPlan::for_budget(10_437 * MIB, false);
+        assert_eq!(p12_no_rt.rt_arena_reserve_bytes, 0);
+        assert_eq!(p12_no_rt.soft_texture_bytes, 2_944 * MIB);
+
+        let p16 = VramPlan::for_budget(15_200 * MIB, true);
+        assert_eq!(p16.tier, VramTier::High16Gb);
+        assert_eq!(p16.card_buffers_max_mb, 2_048);
+
+        let p24 = VramPlan::for_budget(23_000 * MIB, true);
+        assert_eq!(p24.tier, VramTier::Ultra24GbPlus);
+        assert_eq!(p24.card_buffers_max_mb, 6_144);
+    }
+
+    #[test]
+    fn cpu_plan_scales_for_hybrid_and_uniform_processors() {
+        // 20-thread hybrid (6 P-cores / 12 threads + 8 E-cores / 8 threads).
+        let hybrid = CpuPlan::for_topology(20, 12);
+        assert!(hybrid.has_efficiency_cores);
+        assert_eq!(hybrid.thin_threads, 10);
+        assert_eq!(hybrid.thin_chunk_words, 4096);
+        assert_eq!(hybrid.submit_poll_us, 250);
+
+        // 16-thread uniform processor.
+        let uniform = CpuPlan::for_topology(16, 16);
+        assert!(!uniform.has_efficiency_cores);
+        assert_eq!(uniform.thin_threads, 8);
+
+        // 8-thread quad-core clamps up to 6 workers; 32-thread clamps at 12.
+        assert_eq!(CpuPlan::for_topology(8, 8).thin_threads, 6);
+        assert_eq!(CpuPlan::for_topology(32, 32).thin_threads, 12);
+    }
+
+    #[test]
+    fn efficiency_sets_extract_only_lower_class_processors() {
+        let hybrid = vec![
+            (100, 1, 0, 0),
+            (101, 1, 1, 0),
+            (102, 0, 2, 1),
+            (103, 0, 3, 2),
+        ];
+        assert_eq!(efficiency_cpu_sets(&hybrid), vec![102, 103]);
+
+        let uniform = vec![(100, 0, 0, 0), (101, 0, 1, 1)];
+        assert!(efficiency_cpu_sets(&uniform).is_empty());
+    }
+}

@@ -169,6 +169,9 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_SEND_THREAD", "1"),
     ("VICTORY_SAME_TABLES", "1"),
     ("VICTORY_PROCESS_MEMORY", "0"),
+    ("VICTORY_PC_PIPELINE", "1"),
+    ("VICTORY_SETTLE_UNLOCKED", "1"),
+    ("VICTORY_THIN_COALESCE", "1"),
     // DLSS 2nd-Gen Transformer Preset L & NVIDIA Reflex Low Latency + Boost
     ("VICTORY_DLSS_PRESET", "l"),
     ("VICTORY_REFLEX", "boost"),

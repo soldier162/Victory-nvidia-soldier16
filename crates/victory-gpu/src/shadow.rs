@@ -470,11 +470,17 @@ fn card_limits() -> (u64, u64) {
     *LIMITS.get_or_init(|| {
         let env_mb = |name: &str| std::env::var(name).ok().and_then(|v| v.trim().parse::<u64>().ok());
         let vram_budget = crate::host::host().and_then(|h| h.video_memory()).map(|[budget, ..]| budget);
-        let (mut min_bytes, max_bytes) = resolve_card_limits(
+        let max_override = env_mb("VICTORY_CARD_BUFFERS_MB");
+        let (mut min_bytes, mut max_bytes) = resolve_card_limits(
             vram_budget,
             env_mb("VICTORY_CARD_BUFFERS_MIN_MB"),
-            env_mb("VICTORY_CARD_BUFFERS_MB"),
+            max_override,
         );
+        if max_override.is_none()
+            && let Some(plan) = crate::pc_pipeline::vram_plan(vram_budget, rt_arenas_on())
+        {
+            max_bytes = max_bytes.min(plan.card_buffers_max_mb << 20);
+        }
         // `VICTORY_CARD_BUFFERS_MIN_KB` (after fxceless c36971b2) says the
         // least size in KiB, so that it can go under 1 MiB: 64 is every title
         // buffer. Copies under 1 MiB are nearly all there are and few bytes;
@@ -544,7 +550,7 @@ static CARD_REFUSED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// Whether the title's ray-tracing builder runs natively (`VICTORY_RT_NATIVE=1`),
 /// creating `by_address` arenas that every ray step and builder pass reads and
 /// writes on the card.
-fn rt_arenas_on() -> bool {
+pub(crate) fn rt_arenas_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_RT_NATIVE").is_some_and(|v| v == "1"))
 }
@@ -560,11 +566,13 @@ pub(crate) fn arena_room_kept() -> u64 {
     if !card_room_kept_on() || !cards() || !rt_arenas_on() {
         return 0;
     }
-    const RESERVE: u64 = 1280 << 20;
+    let budget = crate::host::host().and_then(|h| h.video_memory()).map(|[b, ..]| b);
+    let reserve = crate::pc_pipeline::vram_plan(budget, true)
+        .map_or(1280 << 20, |p| p.rt_arena_reserve_bytes);
     let placed = ARENA_CARD_BYTES
         .load(Ordering::Relaxed)
         .saturating_add(ARENA_SPILLED_BYTES.load(Ordering::Relaxed));
-    arena_card_most().min(RESERVE).saturating_sub(placed)
+    arena_card_most().min(reserve).saturating_sub(placed)
 }
 
 /// The bytes of the card's memory the texture queue leaves free for card
@@ -9691,7 +9699,13 @@ pub(crate) fn by_address(start: u64, len: u64, fresh: bool) -> Option<Arc<Shadow
     // blocked at the texture queue's `room_line` (which left 0 MB of 15 arenas on a 12 GB card
     // and forced every ray step across PCIe).
     let room = host.video_memory().is_none_or(|[budget, used, ..]| {
-        if card_room_kept_on() {
+        if crate::pc_pipeline::on() && card_room_kept_on() {
+            // Under `VICTORY_PC_PIPELINE=1`, `VramPlan` holds `whole_card_margin_bytes`
+            // plus `arena_room_kept()` below `budget` in texture first uploads, so
+            // `by_address` BVH arenas are admitted up to `budget - 128 MiB` (within
+            // `arena_card_most`) rather than spilling 576 MB of ray walks onto PCIe.
+            used.saturating_add(len) <= budget.saturating_sub(128 << 20)
+        } else if card_room_kept_on() {
             used.saturating_add(len) <= budget / 100 * 97
         } else {
             crate::resource::card_copy_fits(budget, used, len)
