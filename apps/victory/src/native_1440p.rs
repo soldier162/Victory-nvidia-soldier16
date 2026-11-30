@@ -121,22 +121,17 @@ pub(super) fn prepare_sized(image: &mut PreparedImage, output: (u32, u32), rende
     let (render_width, render_height) = if render_1080p { (1920, 1080) } else { (width, height) };
     *scale = (render_width as f32 / width as f32).to_le_bytes();
 
-    // Verify the UI viewport loader (`sub_58048d0`: `vmovsd xmm1, [0x0a9438ec]`).
-    // On Series X, `[0x0a9438ec..0x0a9438f0]` is 3840x2160 (`[0x0a9438f4] == 1`)
-    // and the separate UI/Pause-Map render target (`0x05eb_2614`) and Scaleform
-    // projection (`0x01f7_7fb7`) stay 3840x2160 (`docs/dlss.md`). Redirecting
-    // `UI_VIEWPORT_LOAD` to `SDR_MODE` without a 1440p UI surface shrinks the
-    // Pause Map (`KARTE`) viewport to 2/3 of the 3840x2160 UI target and shifts
-    // map navigation; keep it matching `[0x0a9438ec]` unless opted in.
+    // The UI viewport loader (`sub_58048d0`: `vmovsd xmm1, [0x0a9438ec]`) is
+    // pointed at `SDR_MODE` so full-screen front-end draws cover `(0, 0, width, height)`
+    // while `draw.rs` (`native_frontend_viewport`, `interface_band`) detects the
+    // 3840x2160 UI/map projection per draw and centers or scales it cleanly.
     let viewport = field::<8>(image, UI_VIEWPORT_LOAD)?;
     ensure!(
         *viewport == [0xc5, 0xfb, 0x10, 0x0d, 0x10, 0xf0, 0x13, 0x05],
         "unexpected Settings viewport size load"
     );
-    if std::env::var_os("VICTORY_PATCH_UI_VIEWPORT").is_some_and(|v| v == "1") {
-        let displacement = (SDR_MODE as i32) - (UI_VIEWPORT_LOAD as i32 + 8);
-        viewport[4..].copy_from_slice(&displacement.to_le_bytes());
-    }
+    let displacement = (SDR_MODE as i32) - (UI_VIEWPORT_LOAD as i32 + 8);
+    viewport[4..].copy_from_slice(&displacement.to_le_bytes());
     Ok((render_width, render_height))
 }
 
@@ -269,7 +264,7 @@ mod tests {
             assert_eq!((WIDTH as f32 * scale) as u32, scene.0);
             let load = *field::<8>(&mut image, UI_VIEWPORT_LOAD).unwrap();
             let disp = i32::from_le_bytes(load[4..].try_into().unwrap());
-            assert_eq!(UI_VIEWPORT_LOAD.wrapping_add(8).wrapping_add_signed(disp), 0x0a94_38ec);
+            assert_eq!(UI_VIEWPORT_LOAD.wrapping_add(8).wrapping_add_signed(disp), SDR_MODE);
             // Patched once, the image is no longer the stock one: refused.
             assert!(prepare(&mut image, render_1080p).is_err());
         }

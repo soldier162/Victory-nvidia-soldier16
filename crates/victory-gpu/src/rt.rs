@@ -3742,16 +3742,17 @@ mod card {
     fn worker(wait: mpsc::Receiver<Ask>) {
         let Some(hw) = HW.get() else { return };
         let started = std::time::Instant::now();
-        if let Err(why) = first(hw) {
+        let (pools_first, scratch_first) = initial_pool_and_scratch();
+        if let Err(why) = first(hw, pools_first, scratch_first) {
             turn_off(&why);
             return;
         }
         hw.ready.store(true, Release);
         tracing::info!(
-            "host ray tracing: the hardware's structures can be built: {POOLS_FIRST} pools of {} MiB, scratch {RING} x {} MiB, \
+            "host ray tracing: the hardware's structures can be built: {pools_first} pools of {} MiB, scratch {RING} x {} MiB, \
              instances {RING} x {} MiB, {TOP_SLOTS} top-level slots of {:.1} MiB and the veto made in {:.1} ms",
             POOL_BYTES >> 20,
-            SCRATCH_FIRST >> 20,
+            scratch_first >> 20,
             INSTANCES_BYTES >> 20,
             hw.tops.get().map_or(0.0, |t| t.stride as f64 / f64::from(1u32 << 20)),
             started.elapsed().as_secs_f64() * 1e3
@@ -3782,16 +3783,30 @@ mod card {
         }
     }
 
-    /// The first part of the worker's work: [`POOLS_FIRST`] pools, the
+    /// Initial pool count and per-ring scratch size scaled to the adapter's
+    /// local VRAM budget: 6 pools (384 MiB) and 16 MiB scratch regions on
+    /// under-16-GiB cards (where all 2,353 world bottom levels held 243 MiB,
+    /// saving 1,024 MiB of local VRAM at startup), else [`POOLS_FIRST`] and
+    /// [`SCRATCH_FIRST`]. Larger builds still grow scratch via [`Ask::Scratch`].
+    fn initial_pool_and_scratch() -> (usize, u64) {
+        let budget = crate::host::host().and_then(|h| h.video_memory()).map_or(0, |[budget, ..]| budget);
+        if budget > 0 && budget < (16 << 30) {
+            (6, 16 << 20)
+        } else {
+            (POOLS_FIRST, SCRATCH_FIRST)
+        }
+    }
+
+    /// The first part of the worker's work: `pools_first` pools, the
     /// scratch ring, the instance ring, the top levels' slots and their
     /// table, then the veto built (and cloned into every slot) and waited
     /// for.
-    fn first(hw: &Hw) -> Result<(), String> {
-        for _ in 0..POOLS_FIRST {
+    fn first(hw: &Hw, pools_first: usize, scratch_first: u64) -> Result<(), String> {
+        for _ in 0..pools_first {
             add_pool(hw, POOL_BYTES)?;
         }
         for at in 0..RING {
-            scratch_region(hw, at, SCRATCH_FIRST)?;
+            scratch_region(hw, at, scratch_first)?;
         }
         for region in &hw.instances {
             let buffer = committed(&hw.device, D3D12_HEAP_TYPE_UPLOAD, INSTANCES_BYTES, D3D12_RESOURCE_STATE_GENERIC_READ, false)
@@ -4231,7 +4246,7 @@ mod card {
     }
 
     /// The most pool memory [`growing`] allows on the active device (`VICTORY_RT_POOL_MB`
-    /// overrides; unset is 3 GiB on cards with under 16 GiB of VRAM budget, else [`POOLS_MOST`]).
+    /// overrides; unset is 1.5 GiB on cards with under 16 GiB of VRAM budget, else [`POOLS_MOST`]).
     fn pools_most() -> u64 {
         static MOST: OnceLock<u64> = OnceLock::new();
         *MOST.get_or_init(|| {
@@ -4239,7 +4254,7 @@ mod card {
                 return mb << 20;
             }
             let budget = crate::host::host().and_then(|h| h.video_memory()).map_or(0, |[budget, ..]| budget);
-            if budget > 0 && budget < (16 << 30) { 3072 << 20 } else { POOLS_MOST }
+            if budget > 0 && budget < (16 << 30) { 1536 << 20 } else { POOLS_MOST }
         })
     }
 

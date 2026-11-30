@@ -541,9 +541,35 @@ fn card_room_kept_on() -> bool {
 /// buffers, so no room is kept for them any more.
 static CARD_REFUSED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
+/// Whether the title's ray-tracing builder runs natively (`VICTORY_RT_NATIVE=1`),
+/// creating `by_address` arenas that every ray step and builder pass reads and
+/// writes on the card.
+fn rt_arenas_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_RT_NATIVE").is_some_and(|v| v == "1"))
+}
+
+/// Bytes of the card's memory kept free by the texture queue so `by_address`
+/// ray-tracing arenas land in card memory (`Arena::OnCard`) instead of spilling
+/// to PC shared memory over PCIe (where 15 arenas, ~836-1,041 MB, pushed ray
+/// updates + traces to 180+ ms/frame on a 12 GB card). Where the bytes are:
+/// once made, changed pages go once from the CPU side to the `DEFAULT` UAV
+/// buffer on the card, and builder + ray-walk compute shaders read and write
+/// nodes in place on the card with zero CPU readback.
+pub(crate) fn arena_room_kept() -> u64 {
+    if !card_room_kept_on() || !cards() || !rt_arenas_on() {
+        return 0;
+    }
+    const RESERVE: u64 = 1280 << 20;
+    let placed = ARENA_CARD_BYTES
+        .load(Ordering::Relaxed)
+        .saturating_add(ARENA_SPILLED_BYTES.load(Ordering::Relaxed));
+    arena_card_most().min(RESERVE).saturating_sub(placed)
+}
+
 /// The bytes of the card's memory the texture queue leaves free for card
-/// copies of title buffers not made yet ([`card_room_kept_on`]): 0 with
-/// the switch off or without card copies.
+/// copies of title buffers and ray-tracing arenas not made yet
+/// ([`card_room_kept_on`]): 0 with the switch off or without card copies.
 pub(crate) fn card_room_kept() -> u64 {
     if !card_room_kept_on() || !cards() {
         return 0;
@@ -554,7 +580,11 @@ pub(crate) fn card_room_kept() -> u64 {
     // no texture was made any more with 5 GB of the card free (session
     // play-1125-0127: 1,453 passes refused, the ground and people black).
     const SEEN: u64 = 1 << 30;
-    card_limits().1.min(SEEN).saturating_sub(CARD_BYTES[0].load(Ordering::Relaxed) + CARD_REFUSED[1].load(Ordering::Relaxed))
+    card_limits()
+        .1
+        .min(SEEN)
+        .saturating_sub(CARD_BYTES[0].load(Ordering::Relaxed) + CARD_REFUSED[1].load(Ordering::Relaxed))
+        .saturating_add(arena_room_kept())
 }
 
 /// The copies in the card's memory, and with [`find_copied`] the same
@@ -814,8 +844,14 @@ fn window_card_most() -> u64 {
     static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *MOST.get_or_init(|| {
         let asked = std::env::var("VICTORY_CARD_WINDOWS_MB").ok().and_then(|v| v.trim().parse::<u64>().ok());
-        let budget = || crate::host::host().and_then(|h| h.video_memory()).map(|[budget, ..]| budget);
-        let mb = asked.unwrap_or_else(|| default_window_card_mb(budget()));
+        let vram = crate::host::host().and_then(|h| h.video_memory()).map(|[budget, ..]| budget);
+        let mut mb = asked.unwrap_or_else(|| default_window_card_mb(vram));
+        // On <= 12 GiB cards with native ray tracing on, `ARENA_CARD_BYTES` holds ~1 GiB of
+        // card memory; capping windows at 512 MiB leaves local VRAM for the arenas and
+        // shader-written title buffers without crossing the adapter budget.
+        if asked.is_none() && rt_arenas_on() && vram.is_some_and(|b| (b >> 20) <= 12 * 1024) {
+            mb = mb.min(512);
+        }
         tracing::info!(window_card_mb = mb, asked = asked.is_some(), "card room for windows");
         mb << 20
     })
@@ -897,14 +933,15 @@ static ARENA_CARD_BYTES: AtomicU64 = AtomicU64::new(0);
 static ARENA_SPILLED_BYTES: AtomicU64 = AtomicU64::new(0);
 
 /// The most [`ARENA_CARD_BYTES`] may come to: 4 GiB unless `VICTORY_MEMORY_CARD_MB` says otherwise
-/// (2.5 GiB on cards with under 16 GiB of VRAM budget so textures, DLSS RR/MFG and DXR fit).
+/// (1.25-1.75 GiB on cards with under 16 GiB of VRAM budget so all ~1 GiB of world arenas stay on
+/// the card while textures, render targets, DLSS RR and frame generation fit under budget).
 fn arena_card_most() -> u64 {
     static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *MOST.get_or_init(|| {
         let mb = std::env::var("VICTORY_MEMORY_CARD_MB").ok().and_then(|v| v.trim().parse::<u64>().ok());
         let budget = crate::host::host().and_then(|h| h.video_memory()).map_or(0, |[budget, ..]| budget);
         let default_bytes = if budget > 0 && budget < (16 << 30) {
-            (budget / 4).max(2560 << 20)
+            (budget / 6).clamp(1280 << 20, 1792 << 20)
         } else {
             (4096 << 20).max(budget / 4)
         };
@@ -9648,11 +9685,18 @@ pub(crate) fn by_address(start: u64, len: u64, fresh: bool) -> Option<Arc<Shadow
     if !cards() || !host.card_ready() {
         return None;
     }
-    // At most `arena_card_most` on the card's own memory, and while the card has room for it
-    // ([`crate::resource::card_copy_fits`]); past that the side shaders see is in the PC's memory.
-    // `VICTORY_MEMORY_CARD_MB` says how much; unset it is 4 GiB, or a quarter of the card's
-    // budget where that is more ([`arena_card_most`]).
-    let room = host.video_memory().is_none_or(|[budget, used, ..]| crate::resource::card_copy_fits(budget, used, len));
+    // At most `arena_card_most` on the card's own memory. When `card_room_kept_on` is active,
+    // [`arena_room_kept`] already held this room back from the texture queue, so arenas may be
+    // placed up to 97 % of the adapter budget (matching `card_room_for`) rather than being
+    // blocked at the texture queue's `room_line` (which left 0 MB of 15 arenas on a 12 GB card
+    // and forced every ray step across PCIe).
+    let room = host.video_memory().is_none_or(|[budget, used, ..]| {
+        if card_room_kept_on() {
+            used.saturating_add(len) <= budget / 100 * 97
+        } else {
+            crate::resource::card_copy_fits(budget, used, len)
+        }
+    });
     let (staging, data) = CardCpu::allocate(len)?;
     let on_card = if room && take_under(&ARENA_CARD_BYTES, len, arena_card_most()) {
         let made = host.uav_buffer(len);

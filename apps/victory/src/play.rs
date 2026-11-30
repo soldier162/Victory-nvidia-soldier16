@@ -82,7 +82,6 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_JOIN_COPIES", "1"),
     ("VICTORY_CARD_STEPS", "2"),
     ("VICTORY_CARD_AWAKE", "1"),
-    ("VICTORY_CARD_BUFFERS_MIN_KB", "64"),
     ("VICTORY_INDIRECT_WINDOW", "1"),
     ("VICTORY_INDIRECT_BATCH", "2"),
     ("VICTORY_UPLOAD_AHEAD", "1"),
@@ -168,6 +167,8 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_TITLE_WRITE_RANGE", "1"),
     ("VICTORY_UNDER_PARTS", "1"),
     ("VICTORY_SEND_THREAD", "1"),
+    ("VICTORY_SAME_TABLES", "1"),
+    ("VICTORY_PROCESS_MEMORY", "0"),
     // DLSS 2nd-Gen Transformer Preset L & NVIDIA Reflex Low Latency + Boost
     ("VICTORY_DLSS_PRESET", "l"),
     ("VICTORY_REFLEX", "boost"),
@@ -830,6 +831,15 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
     }
     if !o.restarted {
         by_hand(&mut s);
+    }
+    // Native ray tracing adds ~1 GiB of card-resident `by_address` arenas; when no explicit
+    // texture-room percentage was given (`VICTORY_FRAMEGEN_ROOM_RESERVE` still stands), lower
+    // the texture line so 12 GB cards stay under the DXGI budget with frame generation on.
+    if s.get("VICTORY_RT_NATIVE").is_some_and(|v| v == "1") && s.contains_key("VICTORY_FRAMEGEN_ROOM_RESERVE") {
+        s.insert(
+            "VICTORY_TEXTURE_ROOM_PERCENT".to_owned(),
+            if framegen { "70" } else { "76" }.to_owned(),
+        );
     }
     // The Series S profile has no 1440p-class output: a wide size given by `--set` or the
     // menu's file is left out, as `--res wide` is above (run.rs otherwise ends the start with

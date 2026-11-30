@@ -2057,7 +2057,13 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
     if let Some(limit) = limit {
         return filled < limit;
     }
-    let floor = texture_floor_bytes(memory.map(|[budget, ..]| budget));
+    let mut floor = texture_floor_bytes(memory.map(|[budget, ..]| budget));
+    if crate::shadow::arena_room_kept() > 0
+        && let Some([budget, ..]) = memory
+        && budget <= (12 << 30)
+    {
+        floor = floor.min((budget / 8).min(1280 << 20));
+    }
     if filled < floor {
         return true;
     }

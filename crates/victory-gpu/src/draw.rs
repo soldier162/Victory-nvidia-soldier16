@@ -3440,7 +3440,7 @@ impl State {
             let shadow = address.and_then(|a| find(a).map(|s| (a, s)));
             let Some(index) = host.dynamic(1).or_else(|| unparked_room(key.0, host, 1)).or_else(|| {
                 crate::host::settle_for_fence();
-                host.dynamic(1)
+                host.dynamic(1).or_else(|| unparked_room(key.0, host, 1))
             }) else {
                 return false;
             };
@@ -3516,7 +3516,7 @@ impl State {
             let shadow = address.and_then(|a| crate::shadow::find(a, 1).map(|s| (a, s)));
             let Some(index) = host.dynamic(1).or_else(|| unparked_room(key.0, host, 1)).or_else(|| {
                 crate::host::settle_for_fence();
-                host.dynamic(1)
+                host.dynamic(1).or_else(|| unparked_room(key.0, host, 1))
             }) else {
                 return false;
             };
@@ -6554,7 +6554,7 @@ impl State {
             }
             let Some(first) = host.dynamic(n).or_else(|| unparked_room(heap_key.0, host, n)).or_else(|| {
                 crate::host::settle_for_fence();
-                host.dynamic(n)
+                host.dynamic(n).or_else(|| unparked_room(heap_key.0, host, n))
             }) else {
                 // No room, but another list made a table of the same
                 // records this frame at another table: the draw reads that
