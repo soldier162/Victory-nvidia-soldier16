@@ -114,24 +114,24 @@ impl VramPlan {
                 rt_arena_reserve_bytes: if rt_native { 1_024 * MIB } else { 0 },
             },
             // 10-12 GB cards (DXGI budget ~9,500-11,175 MiB):
-            // run 20261201-184621 reached 27.3 FPS (26.1-28.7 ms GPU, 25.7 ms CPU)
-            // while VRAM sat at ~8.9 GiB, then degraded once 3,958 MB of textures +
-            // 1,462 MB of windows + 1,073 MB of >= 64 KiB buffers + 102 depth twins
-            // pushed VRAM to 10,520/10,722 MB and 2,675 MB of private mirrors drove
-            // a 32 GB PC down to 225 MB free RAM (`card_buffers_min_kb=64` also
-            // doubled `card_before` and compare lists on < 256 KiB constant rings).
-            // Setting `whole_card_margin_bytes=896 MiB`, `soft_texture_bytes=2,688 MiB`
-            // (3,200 MiB first-upload ceiling), `card_buffers_min_kb=256` (`1,152 MiB`
-            // cap), and `window_card_mb=1,024` (`3,000 ms` idle) holds steady VRAM
-            // near ~9.1 GiB (~1.6 GiB below WDDM paging) and saves ~680 MiB of PC RAM.
+            // run 20261201-190622 vs 20261201-184621 proved `card_buffers_min_kb=64`
+            // saves ~35 ms on the GPU (63 ms -> 27 ms) and ~25 ms on the CPU (`putting
+            // under flights` 8.7 -> 1.3 ms, `after sending` 19.1 -> 0.3 ms) because
+            // 64..256 KiB UAV culling/indirect/water buffers otherwise cross PCIe.
+            // Keeping `whole_card_margin_bytes=640 MiB`, `soft_texture_bytes=2,816 MiB`
+            // on background `room()` (without an artificial `first_upload` ceiling,
+            // which refused 82,648 dock/water-shoreline uploads in 190622 while 1.35 GiB
+            // VRAM sat free), `card_buffers_min_kb=64` (`1,152 MiB` cap), and
+            // `window_card_mb=768` (`3,000 ms` idle) fits full 3440x1440 DLAA targets,
+            // all >= 64 KiB buffers, active geometry windows, and all visible textures.
             VramTier::Mid12Gb => Self {
                 tier,
-                whole_card_margin_bytes: if rt_native { 768 * MIB } else { 896 * MIB },
-                soft_texture_bytes: if rt_native { 1_792 * MIB } else { 2_688 * MIB },
+                whole_card_margin_bytes: if rt_native { 768 * MIB } else { 640 * MIB },
+                soft_texture_bytes: if rt_native { 1_792 * MIB } else { 2_816 * MIB },
                 soft_idle_ms: 3_000,
-                card_buffers_min_kb: if rt_native { 64 } else { 256 },
+                card_buffers_min_kb: 64,
                 card_buffers_max_mb: if rt_native { 768 } else { 1_152 },
-                window_card_mb: if rt_native { 384 } else { 1_024 },
+                window_card_mb: if rt_native { 384 } else { 768 },
                 window_card_percent: if rt_native { 84 } else { 90 },
                 window_idle_ms: if rt_native { 5_000 } else { 3_000 },
                 rt_arena_reserve_bytes: if rt_native { 1_280 * MIB } else { 0 },
@@ -341,12 +341,12 @@ mod tests {
         let p12_no_rt = VramPlan::for_budget(10_183 * MIB, false);
         assert_eq!(p12_no_rt.tier, VramTier::Mid12Gb);
         assert_eq!(p12_no_rt.rt_arena_reserve_bytes, 0);
-        assert_eq!(p12_no_rt.whole_card_margin_bytes, 896 * MIB);
-        assert_eq!(p12_no_rt.soft_texture_bytes, 2_688 * MIB);
+        assert_eq!(p12_no_rt.whole_card_margin_bytes, 640 * MIB);
+        assert_eq!(p12_no_rt.soft_texture_bytes, 2_816 * MIB);
         assert_eq!(p12_no_rt.soft_idle_ms, 3_000);
-        assert_eq!(p12_no_rt.card_buffers_min_kb, 256);
+        assert_eq!(p12_no_rt.card_buffers_min_kb, 64);
         assert_eq!(p12_no_rt.card_buffers_max_mb, 1_152);
-        assert_eq!(p12_no_rt.window_card_mb, 1_024);
+        assert_eq!(p12_no_rt.window_card_mb, 768);
         assert_eq!(p12_no_rt.window_card_percent, 90);
         assert_eq!(p12_no_rt.window_idle_ms, 3_000);
 

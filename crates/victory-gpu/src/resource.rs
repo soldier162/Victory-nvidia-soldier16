@@ -2209,22 +2209,6 @@ fn effective_first_upload_memory(memory: Option<[u64; 4]>) -> Option<[u64; 4]> {
 pub(crate) fn room_for_first_upload(memory: Option<[u64; 4]>, reserve: u64) -> bool {
     let mb = first_upload_allowance_mb();
     let filled = KINDS[1].load(std::sync::atomic::Ordering::Relaxed) + crate::tiles::given_total();
-    // On 8-12 GB cards under `VICTORY_PC_PIPELINE=1`, cap first-upload texture
-    // copies at `soft_texture_bytes + 512 MiB` (3,968 MiB on `Mid12Gb`, 451 MiB
-    // above the 3,517 MB active world + foliage + character working set measured
-    // in run 20261201-173956, and 1,090 MiB below the 5,058 MB runaway in
-    // run 20261201-180145) so never-uploaded objects always draw textured while
-    // total VRAM stays well below WDDM paging.
-    if let Some([budget, ..]) = memory
-        && let Some(plan) = crate::pc_pipeline::vram_plan(Some(budget), crate::shadow::rt_arenas_on())
-        && matches!(plan.tier, crate::pc_pipeline::VramTier::Tight8Gb | crate::pc_pipeline::VramTier::Mid12Gb)
-        && texture_budget_limit().is_none()
-        && filled.saturating_add(reserve) >= plan.soft_texture_bytes.saturating_add(512 << 20)
-    {
-        FIRST_UPLOAD_REASONS[FirstUpload::FilledCeiling as usize]
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        return false;
-    }
     // One look at the free part of the texture heaps: the same bytes are
     // subtracted from `used` below, and are what a placed texture takes before
     // a new block is asked for (pool.rs `texture_room`).
@@ -2359,18 +2343,7 @@ pub(crate) fn first_upload_headroom(memory: Option<[u64; 4]>, reserve: u64) -> u
         used.saturating_sub(free_blocks) + crate::shadow::card_room_kept() + targets_room_kept(memory)
     });
     let eff = effective_first_upload_memory(memory);
-    let base = first_upload_headroom_from(eff, reserve, first_upload_allowance_mb(), filled, counted, free_blocks);
-    if let Some([budget, ..]) = memory
-        && let Some(plan) = crate::pc_pipeline::vram_plan(Some(budget), crate::shadow::rt_arenas_on())
-        && matches!(plan.tier, crate::pc_pipeline::VramTier::Tight8Gb | crate::pc_pipeline::VramTier::Mid12Gb)
-    {
-        let plan_cap = plan
-            .soft_texture_bytes
-            .saturating_add(512 << 20)
-            .saturating_sub(filled.saturating_add(reserve));
-        return base.min(plan_cap);
-    }
-    base
+    first_upload_headroom_from(eff, reserve, first_upload_allowance_mb(), filled, counted, free_blocks)
 }
 
 /// The headroom calculation with every input passed in, so a test can replay
@@ -3633,7 +3606,7 @@ fn slot_evict_settings() -> Option<(u64, u64, u64)> {
     *S.get_or_init(|| {
         let num = |k: &str| std::env::var(k).ok().and_then(|v| v.trim().parse::<u64>().ok());
         (std::env::var("VICTORY_SLOT_EVICT").is_ok_and(|v| v == "1")).then(|| {
-            let default_high = if crate::pc_pipeline::on() { 82 } else { 85 };
+            let default_high = if crate::pc_pipeline::on() { 80 } else { 85 };
             let high = num("VICTORY_SLOT_EVICT_PERCENT").unwrap_or(default_high).clamp(50, 97);
             let low = num("VICTORY_SLOT_EVICT_LOW_PERCENT").unwrap_or(high.saturating_sub(8)).clamp(40, high - 1);
             (high, low, num("VICTORY_SLOT_EVICT_MB").unwrap_or(384).clamp(16, 2048) << 20)

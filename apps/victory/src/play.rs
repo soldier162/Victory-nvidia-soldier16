@@ -190,8 +190,8 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_CARD_CPU_HEAP", "1"),
     ("VICTORY_REFRESH_SPANS", "1"),
     ("VICTORY_HEAP_HOOKS", "1"),
-    // DLSS 4.5 per-mode transformer preset (M for Performance, L for UltraPerf, K otherwise) + Reflex Boost
-    ("VICTORY_DLSS_PRESET", "auto"),
+    // DLSS 2nd-Gen Transformer Preset K (full-res DLAA / Quality / Balanced) + Reflex Boost
+    ("VICTORY_DLSS_PRESET", "k"),
     ("VICTORY_REFLEX", "boost"),
 ];
 
@@ -799,6 +799,26 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
         if !s.contains_key("VICTORY_TEXTURE_ROOM_PERCENT") {
             s.insert("VICTORY_TEXTURE_ROOM_PERCENT".to_owned(), if framegen { "80" } else { "86" }.to_owned());
             s.insert("VICTORY_FRAMEGEN_ROOM_RESERVE".to_owned(), "1".to_owned());
+        }
+    }
+    // Full-size scenes wider than 2560x1440 (`dlaa` or `off` on 21:9 `ultrawide`,
+    // 32:9 `wide`, or `4k`) exceed the Series X stock 2,199 MB render-target heap
+    // and 710 MB scene pool (`heap_budget.rs`), which are sized for a 2560x1440
+    // scene and otherwise hit the title's out-of-memory break (+0x2219650 /
+    // +0x2473e88). Set proportional defaults before `--set` and menu overrides so
+    // explicit user values still win.
+    if !series_s && (dlss == "dlaa" || dlss == "off") {
+        let wide_custom = s.contains_key("VICTORY_DISPLAY_WIDE") && res != "wide" && res != "ultrawide";
+        let heaps = if res == "wide" || res == "4k" {
+            Some(("8000", "1600"))
+        } else if res == "ultrawide" || wide_custom {
+            Some(("3328", "1088"))
+        } else {
+            None
+        };
+        if let Some((rt_mb, pool_mb)) = heaps {
+            s.entry("VICTORY_RT_HEAP_MB".to_owned()).or_insert_with(|| rt_mb.to_owned());
+            s.entry("VICTORY_SCENE_POOL_MB".to_owned()).or_insert_with(|| pool_mb.to_owned());
         }
     }
     let mut set = |k: &str, v: &str| drop(s.insert(k.to_owned(), v.to_owned()));
@@ -2061,7 +2081,7 @@ mod tests {
         assert!(!s.contains_key("VICTORY_FRAMEGEN") && !s.contains_key("VICTORY_FRAMEGEN_X"));
         assert!(!s.contains_key("VICTORY_FSR_FRAMEGEN") && !s.contains_key("VICTORY_TEXTURE_ROOM_PERCENT"));
         assert!(!s.contains_key("VICTORY_FRAMEGEN_ROOM_RESERVE"));
-        assert_eq!((get("VICTORY_DLSS_PRESET"), get("VICTORY_REFLEX")), (Some("auto"), Some("boost")));
+        assert_eq!((get("VICTORY_DLSS_PRESET"), get("VICTORY_REFLEX")), (Some("k"), Some("boost")));
         assert_eq!(get("VICTORY_FRAME_INTERVAL_US"), Some("1000"));
         assert_eq!((get("VICTORY_MENU_DLSS"), get("VICTORY_MENU_FRAMEGEN")), (Some("quality"), Some("0")));
         assert_eq!((get("VICTORY_MENU_CONSOLE"), get("VICTORY_MENU_FPS")), (Some("series-x"), Some("1000")));
