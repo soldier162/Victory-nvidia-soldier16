@@ -4968,7 +4968,13 @@ mod relay_tests {
 fn late_most() -> usize {
     static MOST: OnceLock<usize> = OnceLock::new();
     *MOST.get_or_init(|| {
-        std::env::var("VICTORY_LATE_WAIT_LISTS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(256).max(1)
+        // On 1,000,000-view NVIDIA heaps (`262,144` dynamic descriptor slots),
+        // `320` in-flight lists exhausted the dynamic ring at `633.17` dropped
+        // binds/frame and stalled blocking fences (`160.6 ms`, run
+        // 20261201-220509), flickering lighting and shadows; `160` kept
+        // `0.00/frame` dropped binds in run 20261201-205512.
+        let default = if crate::pc_pipeline::on() { 160 } else { 256 };
+        std::env::var("VICTORY_LATE_WAIT_LISTS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(default).max(1)
     })
 }
 
