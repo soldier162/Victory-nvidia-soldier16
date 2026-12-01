@@ -8427,20 +8427,12 @@ fn shared_tables() -> bool {
 
 /// Whether a shared table whose last list has run is kept for the frame's
 /// later lists (parked) instead of going back at once
-/// (`VICTORY_PARK_TABLES=1`, with [`shared_tables`]). In one run lists asked
-/// again for 516 million slots' worth of tables another list had made that
-/// frame with no constant views, of 656 million made, and found none of
-/// them shared: the first list had run and given them back before the next
-/// one asked.
+/// (`VICTORY_PARK_TABLES=1`, with [`shared_tables`]; off by default on
+/// 262,144-slot NVIDIA rings because parked runs fragment contiguous free
+/// spans needed by large unshared constant-bearing tables, run 20261201-184621).
 fn park_tables() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        if crate::pc_pipeline::on() {
-            crate::toggled!("VICTORY_PARK_TABLES")
-        } else {
-            crate::switch::on("VICTORY_PARK_TABLES")
-        }
-    })
+    *ON.get_or_init(|| crate::switch::on("VICTORY_PARK_TABLES"))
 }
 
 /// Whether a table that finds no dynamic slots reads a run another list
