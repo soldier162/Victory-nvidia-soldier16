@@ -599,6 +599,13 @@ pub(crate) fn queued() -> u64 {
     behind::queued()
 }
 
+/// Whether `victory-submit` is actively sending or has an already-translated
+/// submission ready to send ([`behind`]).
+#[cfg(windows)]
+pub(crate) fn behind_sending() -> bool {
+    behind::sending()
+}
+
 /// For the frame-rate line.
 #[cfg(windows)]
 pub(crate) fn behind_line(frames: f64) {

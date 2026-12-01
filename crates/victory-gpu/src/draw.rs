@@ -8494,26 +8494,44 @@ fn unparked_room(heap: usize, host: &crate::descriptor::host::HostHeap, n: u32) 
     SharedTables::unpark(heap, host).then(|| host.dynamic(n)).flatten()
 }
 
-/// Reclaims dynamic descriptor slots from settled flights: tries lock-free
-/// `reclaim_finished_nonblocking` + `unparked_room` first so `VICTORY_THIN=1`
-/// workers avoid unnecessary fence waits, and falls back to unlocked
-/// `settle_for_fence` (`VICTORY_SETTLE_UNLOCKED=1`) only while GPU flights
-/// remain in the air so recording threads never spin when open lists hold the ring.
+/// Reclaims dynamic descriptor slots from settled flights: under
+/// `VICTORY_PC_PIPELINE=1`, drains lock-free `reclaim_finished_nonblocking` and
+/// `unparked_room` first, then sleeps on `host.wait_dynamic` (woken by
+/// `dynamic_freed` as `victory-relay` lands individual flights every ~2 ms)
+/// while flights are in the air or `victory-submit` is actively sending
+/// (`behind_sending`). Avoids calling `settle_for_fence()` in a loop, which
+/// drained all in-flight lists to zero 6x/frame (192 ms blocking-fence stalls
+/// and 33 ms GPU idle bubbles in run 20261201-222022) and still exited early
+/// dropping 445-1,036 draws/frame whenever `victory-submit` was mid-send.
 fn reclaim_dynamic_room(heap: usize, host: &crate::descriptor::host::HostHeap, n: u32) -> Option<u32> {
     if crate::pc_pipeline::on() {
         crate::host::reclaim_finished_nonblocking();
         if let Some(got) = host.dynamic(n).or_else(|| unparked_room(heap, host, n)) {
             return Some(got);
         }
+        for _ in 0..16 {
+            if !crate::host::flights_in_air() && !crate::queue::behind_sending() {
+                break;
+            }
+            if let Some(got) = host.wait_dynamic(n, std::time::Duration::from_millis(2)) {
+                return Some(got);
+            }
+            crate::host::reclaim_finished_nonblocking();
+            if let Some(got) = unparked_room(heap, host, n) {
+                return Some(got);
+            }
+        }
+        if crate::host::flights_in_air() {
+            crate::host::settle_for_fence();
+            crate::host::reclaim_finished_nonblocking();
+            if let Some(got) = host.dynamic(n).or_else(|| unparked_room(heap, host, n)) {
+                return Some(got);
+            }
+        }
+        return None;
     }
     for _ in 0..8 {
-        if crate::pc_pipeline::on() && !crate::host::flights_in_air() {
-            break;
-        }
         crate::host::settle_for_fence();
-        if crate::pc_pipeline::on() {
-            crate::host::reclaim_finished_nonblocking();
-        }
         if let Some(got) = host.dynamic(n).or_else(|| unparked_room(heap, host, n)) {
             return Some(got);
         }
@@ -8676,15 +8694,52 @@ impl SharedTables {
         }
     }
 
-    /// The runs parked in the title heap at `heap` go back to `host`, its
-    /// host heap; whether there were any.
+    /// The runs parked in the title heap at `heap` (or across every title heap
+    /// sharing `host.id()` under `VICTORY_PC_PIPELINE=1`, plus any prior-frame
+    /// `gone` backlog) go back to `host`; whether any slots were returned.
     fn unpark(heap: usize, host: &crate::descriptor::host::HostHeap) -> bool {
         let mut guard = SHARED_TABLES.lock().unwrap_or_else(|e| e.into_inner());
         let Some(shared) = guard.as_mut() else {
             return false;
         };
+        let host_id = host.id();
+        if crate::pc_pipeline::on() {
+            if shared.parked > 0 {
+                let (made, same, gone) = (&mut shared.made, &mut shared.same, &mut shared.gone);
+                let before = gone.len();
+                shared.held.retain(|&(at, id, first), &mut (n, users, key)| {
+                    if users > 0 || id != host_id {
+                        return true;
+                    }
+                    if made.get(&((at, key), id)) == Some(&first) {
+                        made.remove(&((at, key), id));
+                    }
+                    if same.get(&(at, id, key.1, key.2)) == Some(&first) {
+                        same.remove(&(at, id, key.1, key.2));
+                    }
+                    gone.push((at, id, first, n));
+                    false
+                });
+                shared.parked -= (gone.len() - before) as u32;
+            }
+            if shared.gone.is_empty() {
+                return false;
+            }
+            let gone = std::mem::take(&mut shared.gone);
+            drop(guard);
+            let mut any_for_host = false;
+            for (at, id, first, n) in gone {
+                if id == host_id {
+                    host.release(id, first, n, true);
+                    any_for_host = true;
+                } else {
+                    crate::descriptor::release_dynamic(at, id, first, n, true);
+                }
+            }
+            return any_for_host;
+        }
         let before = shared.gone.len();
-        if !shared.unparked(Some((heap, host.id()))) {
+        if !shared.unparked(Some((heap, host_id))) {
             return false;
         }
         let ours = shared.gone.split_off(before);

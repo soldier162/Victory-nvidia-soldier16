@@ -216,6 +216,7 @@ fn lacks(code: &[&[u8]]) -> Vec<&'static str> {
 /// Refused pipelines by key, and the count by reason.
 struct Seen {
     keys: HashSet<String>,
+    oom_deferred: HashSet<String>,
     reasons: BTreeMap<String, u64>,
     untranslated: HashSet<String>,
     retried: u64,
@@ -229,6 +230,7 @@ fn seen<T>(f: impl FnOnce(&mut Seen) -> T) -> T {
     let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
     f(seen.get_or_insert_with(|| Seen {
         keys: HashSet::new(),
+        oom_deferred: HashSet::new(),
         reasons: BTreeMap::new(),
         untranslated: HashSet::new(),
         retried: 0,
@@ -254,6 +256,33 @@ fn key(shaders: &[std::sync::Arc<Shader>]) -> String {
 /// them apart.
 fn put_off(error: &windows::core::Error, deferred: bool) -> bool {
     deferred && error.code() == windows::Win32::Foundation::E_OUTOFMEMORY
+}
+
+/// Defers a driver `E_OUTOFMEMORY` (`0x8007000e`) pipeline creation failure
+/// once per shader key so a transient memory spike while loading thousands of
+/// early pipelines retries 1 s later (`Pending::defer`) instead of permanently
+/// sealing `made = Some(None)` for the session (run 20261201-222022: compute
+/// `7f61193d2c0e5f22` failed `0x8007000e` at main-menu warmup with `retried=0`).
+pub(crate) fn defer_driver_oom_once(
+    stage: &'static str,
+    shaders: &[std::sync::Arc<Shader>],
+    error: &windows::core::Error,
+) -> bool {
+    if error.code() != windows::Win32::Foundation::E_OUTOFMEMORY || crate::memguard::deferred() {
+        return false;
+    }
+    let k = key(shaders);
+    let first = seen(|s| s.oom_deferred.insert(k.clone()));
+    if !first {
+        return false;
+    }
+    tracing::warn!(
+        key = k,
+        stage,
+        "driver answered 0x8007000e making a host pipeline: put off once to retry after warmup"
+    );
+    crate::memguard::refuse_compile("driver E_OUTOFMEMORY", crate::memguard::Verdict::Commit, None);
+    true
 }
 
 /// Logs a pipeline the host refused, once per key, and counts it by reason.
@@ -383,5 +412,36 @@ mod tests {
         assert!(!put_off(&crate::memguard::refusal(), false), "the driver's own answer is a failure");
         let other = windows::core::Error::from(windows::Win32::Foundation::E_INVALIDARG);
         assert!(!put_off(&other, true));
+    }
+
+    #[test]
+    fn driver_oom_is_deferred_at_most_once_per_key() {
+        use std::sync::OnceLock;
+        let _clear = crate::memguard::take_deferred();
+        let shader = std::sync::Arc::new(super::Shader {
+            stage: "compute",
+            hash: "0123456789abcdef".into(),
+            key: 1,
+            program: None,
+            stock: OnceLock::new(),
+            container: Vec::new(),
+            ambient: None,
+            mirror: None,
+            ours: None,
+            ours_pieces: OnceLock::new(),
+            ours_slots: OnceLock::new(),
+            translated: OnceLock::from(Err(String::new())),
+            masked: false,
+            masked_twin: OnceLock::new(),
+        });
+        let shaders = [shader];
+        let oom = crate::memguard::refusal();
+        let invalid = windows::core::Error::from(windows::Win32::Foundation::E_INVALIDARG);
+        assert!(!super::defer_driver_oom_once("compute", &shaders, &invalid));
+        assert!(!crate::memguard::take_deferred());
+        assert!(super::defer_driver_oom_once("compute", &shaders, &oom));
+        assert!(crate::memguard::take_deferred());
+        assert!(!super::defer_driver_oom_once("compute", &shaders, &oom));
+        assert!(!crate::memguard::take_deferred());
     }
 }

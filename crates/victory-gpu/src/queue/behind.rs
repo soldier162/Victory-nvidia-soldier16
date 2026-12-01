@@ -63,6 +63,11 @@ pub(super) trait Work: Send {
     fn shows(&self) -> bool;
     /// Whether it is a submission.
     fn runs(&self) -> bool;
+    /// How many command lists this entry holds in the line (`0` for waits,
+    /// signals, and presents).
+    fn lists(&self) -> usize {
+        0
+    }
     /// Whether it stands for other work, which takes its place in the line
     /// once it is free to go ([`Work::unfold`]).
     fn folded(&self) -> bool {
@@ -130,9 +135,13 @@ struct State<W> {
     /// whole look has followed.
     asked: u64,
     served: u64,
-    /// Presents and submissions in the line or being done.
+    /// Presents, submissions, and command lists in the line or being done.
     presents: usize,
     runs: usize,
+    lists: usize,
+    /// Whether a queue head in `items` currently waits on [`Work::folded`]
+    /// list translation (`VICTORY_THIN=1` worker threads).
+    folded_head: bool,
     /// Per queue, the highest [`Work::mark_later`] of the waits it went past:
     /// what is behind a wait may have been written only before the wait was
     /// met, not before it was put in the line.
@@ -189,6 +198,8 @@ impl<W: Work> Lane<W> {
                 served: 0,
                 presents: 0,
                 runs: 0,
+                lists: 0,
+                folded_head: false,
                 floors: Vec::new(),
                 stuck: None,
             }),
@@ -205,23 +216,26 @@ impl<W: Work> Lane<W> {
     fn put(state: &mut State<W>, queue: usize, what: W, mark: u64) {
         state.presents += usize::from(what.shows());
         state.runs += usize::from(what.runs());
+        state.lists += what.lists();
         let number = state.next;
         state.next += 1;
         state.items.push_back(Entry { number, queue, what, mark });
     }
 
     /// Adds to the end of the line, and has it looked at.
-    pub(super) fn push(&self, queue: usize, what: impl IntoIterator<Item = W>) {
+    pub(super) fn push(&self, queue: usize, what: impl IntoIterator<Item = W>) -> (usize, usize) {
         let what: Vec<W> = what.into_iter().collect();
         let mark = if what.iter().any(W::runs) { W::mark_now() } else { 0 };
         let mut state = self.lock();
         for what in what {
             Self::put(&mut state, queue, what, mark);
         }
+        let counts = (state.runs, state.lists);
         state.asked += 1;
         gaps::change(Change::Notify);
         drop(state);
         self.work.notify_one();
+        counts
     }
 
     /// Adds `what` if `queue` has anything in the line or being done (or
@@ -281,11 +295,66 @@ impl<W: Work> Lane<W> {
 
     /// Waits until at most `most` submissions are in the line, or what is
     /// left of it stands at something.
+    #[cfg(test)]
     pub(super) fn wait_runs(&self, most: usize) {
+        self.wait_runs_and_lists(most, usize::MAX);
+    }
+
+    /// Waits until at most `most` submissions and `most_lists` command lists
+    /// are in the line, or what is left of it stands at a fence/value wait
+    /// that may need the caller's thread. While our own threads are actively
+    /// translating (`folded_head`) or sending (`running`), waits up to a short
+    /// bounded window so `VICTORY_THIN=1` does not pile 45+ unsent submissions
+    /// into the dynamic descriptor ring once `served` catches up to `asked`
+    /// (run 20261201-222022: `at most 46` in the line with `VICTORY_SUBMIT_DEPTH=16`,
+    /// dropping 445-1,036 descriptor binds/frame).
+    pub(super) fn wait_runs_and_lists(&self, most: usize, most_lists: usize) {
+        let deadline = Instant::now() + Duration::from_millis(8);
         let mut state = self.lock();
-        while state.runs > most && state.served < state.asked {
-            state = self.moved.wait(state).unwrap_or_else(|e| e.into_inner());
+        while state.runs > most || state.lists > most_lists {
+            if state.served < state.asked {
+                state = self.moved.wait(state).unwrap_or_else(|e| e.into_inner());
+                continue;
+            }
+            if !state.folded_head && state.running.is_none() {
+                break;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let (back, out) = self
+                .moved
+                .wait_timeout(state, deadline - now)
+                .unwrap_or_else(|e| e.into_inner());
+            state = back;
+            if out.timed_out() {
+                break;
+            }
         }
+    }
+
+    /// Whether `victory-submit` is currently sending an entry or has a queue
+    /// head ready to run without waiting on list worker threads.
+    pub(super) fn sending(&self) -> bool {
+        let state = self.lock();
+        if state.running.is_some() {
+            return true;
+        }
+        let mut seen_queues: Vec<usize> = Vec::new();
+        for e in &state.items {
+            if seen_queues.contains(&e.queue) {
+                continue;
+            }
+            seen_queues.push(e.queue);
+            if e.what.runs()
+                && !e.what.folded()
+                && e.what.ask().as_ref().is_none_or(W::met)
+            {
+                return true;
+            }
+        }
+        false
     }
 
     /// Looks at the line for as long as the process runs.
@@ -335,11 +404,19 @@ impl<W: Work> Lane<W> {
     /// The parts of `entry`, which stands for them, in place `at`.
     fn unfold(state: &mut State<W>, at: usize, entry: Entry<W>) {
         let began = Instant::now();
-        let (number, queue, runs, mark) = (entry.number, entry.queue, usize::from(entry.what.runs()), entry.mark);
+        let (number, queue, runs, lists, mark) = (
+            entry.number,
+            entry.queue,
+            usize::from(entry.what.runs()),
+            entry.what.lists(),
+            entry.mark,
+        );
         let parts = entry.what.unfold();
         STATS[UNFOLDING].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
         state.runs -= runs;
         state.runs += parts.iter().filter(|p| p.runs()).count();
+        state.lists -= lists;
+        state.lists += parts.iter().map(W::lists).sum::<usize>();
         for (i, what) in parts.into_iter().enumerate() {
             state.items.insert(at + i, Entry { number, queue, what, mark });
         }
@@ -370,13 +447,14 @@ impl<W: Work> Lane<W> {
         // Whether one of them stands for others not known yet.
         let mut folded = false;
         {
-            let state = self.lock();
+            let mut state = self.lock();
             for e in state.items.iter().take_while(|e| e.number < limit) {
                 if !heads.iter().any(|h| h.1 == e.queue) {
                     heads.push((e.number, e.queue, e.what.ask(), e.what.shows()));
                     folded |= e.what.folded();
                 }
             }
+            state.folded_head = folded;
         }
         let Some(&(first, ..)) = heads.first() else {
             return Err(Reason::Unknown);
@@ -427,10 +505,15 @@ impl<W: Work> Lane<W> {
                 return Err(Reason::Unknown);
             };
             state.stuck = None;
+            state.folded_head = false;
             state.running = Some(entry.queue);
             entry
         };
-        let (shows, mut runs) = (entry.what.shows(), usize::from(entry.what.runs()));
+        let (shows, mut runs, mut lists) = (
+            entry.what.shows(),
+            usize::from(entry.what.runs()),
+            entry.what.lists(),
+        );
         // The highest mark of what it is made of (`crate::heap_marks`).
         let mut mark = entry.mark;
         if entry.what.ask().is_some() && !entry.what.folded() && entry.what.raises() {
@@ -475,9 +558,11 @@ impl<W: Work> Lane<W> {
             }
             let Entry { number, queue, what, mark: theirs } = next;
             let waits = what.ask().is_some() && what.raises();
+            let more_lists = what.lists();
             match entry.what.take_along(what) {
                 Ok(run) => {
                     runs += usize::from(run);
+                    lists += more_lists;
                     mark = mark.max(theirs);
                     if waits {
                         let later = W::mark_later();
@@ -500,6 +585,7 @@ impl<W: Work> Lane<W> {
             state.running = None;
             state.presents -= usize::from(shows);
             state.runs -= runs;
+            state.lists -= lists;
         }
         self.moved.notify_all();
         Ok(())
@@ -639,6 +725,14 @@ impl Work for Job {
 
     fn runs(&self) -> bool {
         matches!(self, Job::Run(..) | Job::Joined(..) | Job::Lists(..))
+    }
+
+    fn lists(&self) -> usize {
+        match self {
+            Job::Lists(_, recordings) => recordings.len(),
+            Job::Run(_, _, order) | Job::Joined(_, _, order, ..) => order.len(),
+            _ => 0,
+        }
     }
 
     fn take_along(&mut self, next: Job) -> Result<bool, Job> {
@@ -850,15 +944,28 @@ const MOST_LISTS: usize = 3;
 const NOT_JOINABLE: usize = 4;
 
 /// How many submissions may be in the line when a submit call returns
-/// (`VICTORY_SUBMIT_DEPTH`; 64: about two frames of the title's, or 16 under
-/// `VICTORY_PC_PIPELINE=1` so 45 unsent `VICTORY_THIN=1` submissions do not
-/// hoard all 262,144 NVIDIA dynamic descriptor slots ahead of `victory-submit`,
-/// run 20261201-204047: 2,631.1/frame with too few slots free, 2.7 fragmented).
+/// (`VICTORY_SUBMIT_DEPTH`; 64: about two frames of the title's, or 12 under
+/// `VICTORY_PC_PIPELINE=1` alongside [`lists_most`] so unsent `VICTORY_THIN=1`
+/// submissions do not hoard all 262,144 NVIDIA dynamic descriptor slots ahead
+/// of `victory-submit`, run 20261201-222022: 46 queued submissions dropped
+/// 445-1,036 descriptor binds/frame).
 fn runs_most() -> usize {
     static MOST: OnceLock<usize> = OnceLock::new();
     *MOST.get_or_init(|| {
-        let default = if crate::pc_pipeline::on() { 16 } else { 64 };
+        let default = if crate::pc_pipeline::on() { 12 } else { 64 };
         number("VICTORY_SUBMIT_DEPTH").unwrap_or(default).max(1)
+    })
+}
+
+/// How many command lists may sit unsent in the line when a submit call returns
+/// (`VICTORY_SUBMIT_LISTS`; 64 under `VICTORY_PC_PIPELINE=1`, ~58,000 dynamic
+/// descriptor slots = 5-6 joined flights of lookahead for `victory-submit`;
+/// unbounded when unset outside `VICTORY_PC_PIPELINE=1`).
+fn lists_most() -> usize {
+    static MOST: OnceLock<usize> = OnceLock::new();
+    *MOST.get_or_init(|| {
+        let default = if crate::pc_pipeline::on() { 64 } else { usize::MAX };
+        number("VICTORY_SUBMIT_LISTS").unwrap_or(default).max(1)
     })
 }
 
@@ -946,6 +1053,12 @@ pub(super) fn queued() -> u64 {
     QUEUED.load(Relaxed)
 }
 
+/// Whether `victory-submit` is actively sending an entry or has an unfolded
+/// submission ready to send without waiting on list translation workers.
+pub(super) fn sending() -> bool {
+    on() && LANE.sending()
+}
+
 /// Something a queue may stand at moved.
 pub(super) fn wake() {
     LANE.wake();
@@ -980,8 +1093,8 @@ pub(super) fn submit(this: This, lists: &[This]) {
         let before = QUEUED.fetch_add(1, Relaxed);
         STATS[DEPTH].fetch_add(before, Relaxed);
         STATS[DEEPEST].fetch_max(before + 1, Relaxed);
-        LANE.push(queue, [Job::Lists(queue, recordings)]);
-        room(before + 1);
+        let (in_line, lists_in_line) = LANE.push(queue, [Job::Lists(queue, recordings)]);
+        room((before + 1).max(in_line as u64), lists_in_line);
         return;
     }
     let jobs = jobs_of(this, lists);
@@ -990,16 +1103,19 @@ pub(super) fn submit(this: This, lists: &[This]) {
     STATS[RUNS].fetch_add(runs, Relaxed);
     STATS[DEPTH].fetch_add(before, Relaxed);
     STATS[DEEPEST].fetch_max(before + runs, Relaxed);
-    LANE.push(queue, jobs);
-    room(before + runs);
+    let (in_line, lists_in_line) = LANE.push(queue, jobs);
+    room((before + runs).max(in_line as u64), lists_in_line);
 }
 
-/// Waits for room in the line, with `queued` submissions in it.
-fn room(queued: u64) {
-    if queued > runs_most() as u64 {
+/// Waits for room in the line, with `queued` submissions and `lists` command
+/// lists in it.
+fn room(queued: u64, lists: usize) {
+    let most = runs_most();
+    let most_lists = lists_most();
+    if queued > most as u64 || lists > most_lists {
         let began = Instant::now();
         let _waiting = crate::timeline::span("a submission waits for room in the line");
-        LANE.wait_runs(runs_most());
+        LANE.wait_runs_and_lists(most, most_lists);
         STATS[ROOM].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
     }
 }
@@ -1153,6 +1269,14 @@ mod tests {
         }
         fn runs(&self) -> bool {
             matches!(self, T::Run(..) | T::Slow(..) | T::Group(..) | T::Folded(..))
+        }
+        fn lists(&self) -> usize {
+            match self {
+                T::Run(..) | T::Slow(..) => 1,
+                T::Group(names, ..) => names.len(),
+                T::Folded(_, _, parts) => parts.iter().map(Work::lists).sum(),
+                _ => 0,
+            }
         }
         fn folded(&self) -> bool {
             matches!(self, T::Folded(..))
@@ -1460,5 +1584,49 @@ mod tests {
         while log.lock().unwrap().len() < 6 {
             std::thread::yield_now();
         }
+    }
+
+    #[test]
+    fn wait_runs_and_lists_paces_folded_head_and_keeps_list_count_exact() {
+        let lane: &'static Lane<T> = Box::leak(Box::new(Lane::new()));
+        std::thread::spawn(|| lane.serve());
+        let log: Log = Default::default();
+        let f = fence();
+        let (_, lists) = lane.push(
+            1,
+            [
+                T::Folded(
+                    f,
+                    1,
+                    vec![
+                        T::Group(vec!["a", "b"], log.clone(), Vec::new()),
+                        T::Group(vec!["c"], log.clone(), Vec::new()),
+                    ],
+                ),
+                T::Run("d", log.clone()),
+            ],
+        );
+        assert_eq!(lists, 4);
+        // Let `serve()` observe the folded head so `served == asked` while
+        // `folded_head` is true.
+        while {
+            let s = lane.lock();
+            s.served < s.asked || !s.folded_head
+        } {
+            std::thread::yield_now();
+        }
+        assert!(!lane.sending(), "only unfolded/running work counts as sending");
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(3));
+            crate::fence::set(f as This, 1);
+        });
+        let began = Instant::now();
+        lane.wait_runs_and_lists(0, 0);
+        let waited = began.elapsed();
+        releaser.join().unwrap();
+        lane.drain();
+        assert!(waited >= Duration::from_millis(2), "paced until folded head finished: {waited:?}");
+        assert_eq!(lane.lock().lists, 0, "list count returns to zero after unfold, join, and run");
+        assert_eq!(*log.lock().unwrap(), ["a+b+c", "d"]);
     }
 }

@@ -215,6 +215,10 @@ pub(crate) struct HostHeap {
     /// Two-level 64-bit bitmap allocator for dynamic slots (taken by lists
     /// not yet reset), with its next-fit cursor and `too_long` watermark.
     next: Mutex<DynamicSlots>,
+    /// Notified whenever dynamic slots are returned to [`Self::next`], so
+    /// list workers waiting on a full ring wake as soon as the oldest flight
+    /// lands instead of draining all flights in the air via `settle_for_fence`.
+    dynamic_freed: std::sync::Condvar,
     /// How many dynamic slots are free (mirrored from `next` under its lock
     /// so lock-free readers and tests can observe it without locking).
     free: std::sync::atomic::AtomicU32,
@@ -3345,6 +3349,7 @@ impl HostHeap {
             gone_slots: Mutex::default(),
             kept: (0..count + extra).map(|_| Mutex::new(None)).collect(),
             next: Mutex::new(DynamicSlots::new(extra).with_segregated(crate::pc_pipeline::on())),
+            dynamic_freed: std::sync::Condvar::new(),
             free: std::sync::atomic::AtomicU32::new(extra),
             strides,
             addressed: Slots::new(if sampler { 0 } else { count as usize }),
@@ -3567,6 +3572,38 @@ impl HostHeap {
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::DynamicNs, started.elapsed().as_nanos() as u64);
         Some(self.count + first)
+    }
+
+    /// Waits up to `wait` on [`Self::dynamic_freed`] for `n` consecutive free
+    /// dynamic slots without counting intermediate wakeups as fresh refusals.
+    pub(crate) fn wait_dynamic(&self, n: u32, wait: std::time::Duration) -> Option<u32> {
+        if self.sampler || n == 0 || n > self.dynamic {
+            return None;
+        }
+        let deadline = std::time::Instant::now() + wait;
+        let mut slots = self.next.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if let Some(first) = slots.alloc(n) {
+                self.free.store(slots.free(), std::sync::atomic::Ordering::Relaxed);
+                return Some(self.count + first);
+            }
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                return None;
+            }
+            let (back, out) = self
+                .dynamic_freed
+                .wait_timeout(slots, deadline - now)
+                .unwrap_or_else(|e| e.into_inner());
+            slots = back;
+            if out.timed_out() {
+                if let Some(first) = slots.alloc(n) {
+                    self.free.store(slots.free(), std::sync::atomic::Ordering::Relaxed);
+                    return Some(self.count + first);
+                }
+                return None;
+            }
+        }
     }
 
     /// The title slots this heap has host slots for; fewer than the title's
@@ -5071,13 +5108,17 @@ impl HostHeap {
             return;
         };
         let mut retired = Vec::new();
-        {
+        let freed = {
             let mut slots = self.next.lock().unwrap_or_else(|e| e.into_inner());
             if retire_resources {
                 self.take_kept(&slots, at, n, &mut retired);
             }
-            slots.release(at, n);
+            let freed = slots.release(at, n);
             self.free.store(slots.free(), std::sync::atomic::Ordering::Relaxed);
+            freed
+        };
+        if freed > 0 {
+            self.dynamic_freed.notify_all();
         }
         // Use the normal submission retirement path with the slot locks
         // and allocator lock released.
@@ -5109,18 +5150,22 @@ impl HostHeap {
         let base = self.count;
         let ranges = ranges.into_iter().filter_map(|(first, n)| Some((first.checked_sub(base)?, n)));
         let mut retired = Vec::new();
-        {
+        let freed = {
             let mut slots = self.next.lock().unwrap_or_else(|e| e.into_inner());
-            if retire_resources {
+            let freed = if retire_resources {
                 let ranges: Vec<(u32, u32)> = ranges.collect();
                 for &(at, n) in &ranges {
                     self.take_kept(&slots, at, n, &mut retired);
                 }
-                slots.release_batch(ranges);
+                slots.release_batch(ranges)
             } else {
-                slots.release_batch(ranges);
-            }
+                slots.release_batch(ranges)
+            };
             self.free.store(slots.free(), std::sync::atomic::Ordering::Relaxed);
+            freed
+        };
+        if freed > 0 {
+            self.dynamic_freed.notify_all();
         }
         for resource in retired {
             crate::host::retire_resource(resource);
@@ -9869,6 +9914,28 @@ void main() {
         heap.release(heap.id(), a, 50, true);
         assert_eq!(heap.dynamic(50), Some(4));
         assert_eq!(heap.dynamic(40), Some(4 + heap.dynamic - 40));
+    }
+
+    #[test]
+    fn wait_dynamic_wakes_as_soon_as_slots_are_released() {
+        let Some(heap) = HostHeap::new(false, 4).map(std::sync::Arc::new) else {
+            return; // no host GPU
+        };
+        let all = heap.dynamic(heap.dynamic).unwrap();
+        assert_eq!(heap.wait_dynamic(64, std::time::Duration::from_millis(2)), None);
+        let releaser = {
+            let heap = heap.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                heap.release(heap.id(), all, 128, true);
+            })
+        };
+        let began = std::time::Instant::now();
+        let got = heap.wait_dynamic(64, std::time::Duration::from_millis(200));
+        let took = began.elapsed();
+        releaser.join().unwrap();
+        assert!(got.is_some(), "woke with freed 64-slot run");
+        assert!(took < std::time::Duration::from_millis(100), "woke on release without waiting out timeout: {took:?}");
     }
 
     #[test]

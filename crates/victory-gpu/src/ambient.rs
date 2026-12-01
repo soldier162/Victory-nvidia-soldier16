@@ -718,14 +718,15 @@ void raise(uint3 at : SV_DispatchThreadID) {
     float top = max(ref_luma * most, 1e-6);
     float has = dot(was, LUMA);
     if ((chroma_scrub & 2u) != 0) {
-        // Single-pixel neutral white probe/window spikes (> 1.5x `top` and
-        // > 0.25 luminance) in dark indoor rooms otherwise survive clamped at
-        // `top` as bright white sparkles across dark walls and ceilings.
-        if (has > max(top * 1.5, 0.25)) {
+        // Scrub extreme single-pixel white probe/window garbage spikes (> 6x
+        // `top` and > 1.0 luminance, e.g. 15.0 in a dark indoor room) down to
+        // the smooth estimate without creating a step discontinuity across
+        // sunlit outdoor walls (~0.3-2.5 luminance).
+        if (has > max(top * 6.0, 1.0)) {
             was = 0.0;
             has = 0.0;
         }
-        top = max(ref_luma * min(most, 2.0), 1e-6);
+        top = max(ref_luma * min(most, 2.5), 1e-6);
     }
     was *= min(1.0, top / max(has, 1e-6)) * lerp(0.55, 1.0, open);
     // Never under `least` times the estimate (1 without rays; the band's with them).

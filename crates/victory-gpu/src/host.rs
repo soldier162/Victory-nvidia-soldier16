@@ -4969,11 +4969,12 @@ fn late_most() -> usize {
     static MOST: OnceLock<usize> = OnceLock::new();
     *MOST.get_or_init(|| {
         // On 1,000,000-view NVIDIA heaps (`262,144` dynamic descriptor slots),
-        // `320` in-flight lists exhausted the dynamic ring at `633.17` dropped
-        // binds/frame and stalled blocking fences (`160.6 ms`, run
-        // 20261201-220509), flickering lighting and shadows; `160` kept
-        // `0.00/frame` dropped binds in run 20261201-205512.
-        let default = if crate::pc_pipeline::on() { 160 } else { 256 };
+        // `128` in-flight GPU lists (~115k slots, ~28 ms of continuous GPU work)
+        // paired with `behind` capping unsent lists at `64` (~58k slots) keeps
+        // ~90k dynamic slots free so open `VICTORY_THIN=1` recordings never
+        // exhaust the ring (run 20261201-222022: 160 + 46 unsent submissions
+        // dropped 445-1,036 descriptor binds/frame).
+        let default = if crate::pc_pipeline::on() { 128 } else { 256 };
         std::env::var("VICTORY_LATE_WAIT_LISTS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(default).max(1)
     })
 }

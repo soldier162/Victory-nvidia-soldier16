@@ -1124,6 +1124,9 @@ impl HostPipeline {
             let pso = match made {
                 Ok(pso) => pso,
                 Err(e) => {
+                    if super::refused::defer_driver_oom_once("compute", shaders, &e) {
+                        return None;
+                    }
                     let dxils: Vec<&[u8]> = stages.iter().filter_map(|(s, _)| s.translated()).map(|t| t.host.dxil.as_slice()).collect();
                     super::refused::failed("compute", shaders, &e, &dxils);
                     // SAFETY: as above.
@@ -1213,6 +1216,9 @@ impl HostPipeline {
             let pso = match mesh_pipeline(&host.device, &root, ms, ps, g, depth_bounds, &name) {
                 Ok(pso) => pso,
                 Err(e) => {
+                    if super::refused::defer_driver_oom_once("mesh", shaders, &e) {
+                        return None;
+                    }
                     let dxils: Vec<&[u8]> = stages.iter().filter_map(|(s, _)| s.translated()).map(|t| t.host.dxil.as_slice()).collect();
                     super::refused::failed("mesh", shaders, &e, &dxils);
                     return None;
@@ -1321,6 +1327,9 @@ impl HostPipeline {
         let pso = match made {
             Ok(pso) => pso,
             Err(e) => {
+                if super::refused::defer_driver_oom_once("graphics", shaders, &e) {
+                    return None;
+                }
                 let dxils: Vec<&[u8]> = stages.iter().filter_map(|(s, _)| s.translated()).map(|t| t.host.dxil.as_slice()).collect();
                 super::refused::failed("graphics", shaders, &e, &dxils);
                 if depth_bounds {
