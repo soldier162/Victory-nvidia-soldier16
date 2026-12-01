@@ -438,6 +438,23 @@ void mean() {
     float3 now = sum / max(wsum, 1e-6);
     cells[CELLS] = float4(was.a > 0.0 ? lerp(was.rgb, now, follow) : now, 1.0);
 }
+// Bounds extreme window/glint spikes in the half-resolution screen-space trace
+// cache (`CS_CacheScreenSpaceRadiance`) relative to the room mean so 1-spp GGX
+// rays in `CS_ResolveScreenSpace` on rough dark walls do not produce pure-white
+// single-pixel specular sparkles or blown-out floor patches indoors.
+[RootSignature(RS)]
+[numthreads(8, 8, 1)]
+void clamp_radiance(uint3 at : SV_DispatchThreadID) {
+    if ((chroma_scrub & 2u) == 0) return;
+    uint w, h;
+    radiance.GetDimensions(w, h);
+    if (at.x >= w || at.y >= h) return;
+    float3 c = radiance[at.xy];
+    c = any(isnan(c)) || any(isinf(c)) ? 0.0 : max(c, 0.0);
+    float cap = max(dot(cells[CELLS].rgb, LUMA) * 10.0, 0.5);
+    float has = dot(c, LUMA);
+    if (has > cap) radiance[at.xy] = c * (cap / has);
+}
 #endif
 
 #ifdef PLACE
@@ -749,6 +766,7 @@ struct Pass {
     root: ID3D12RootSignature,
     keep: ID3D12PipelineState,
     mean: ID3D12PipelineState,
+    clamp_rad: ID3D12PipelineState,
     place: ID3D12PipelineState,
     gather: ID3D12PipelineState,
     raise: ID3D12PipelineState,
@@ -783,6 +801,7 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
     };
     let keep = pipeline("KEEP", s!("keep"))?;
     let mean = pipeline("KEEP", s!("mean"))?;
+    let clamp_rad = pipeline("KEEP", s!("clamp_radiance"))?;
     let place = pipeline("PLACE", s!("place"))?;
     let gather = pipeline("GATHER", s!("gather"))?;
     let raise = pipeline("RAISE", s!("raise"))?;
@@ -796,6 +815,7 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
         root: root.ok_or_else(windows::core::Error::empty)?,
         keep,
         mean,
+        clamp_rad,
         place,
         gather,
         raise,
@@ -1248,6 +1268,9 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
             Role::Radiance => {
                 run(&pass.keep, 8, 9, 1);
                 run(&pass.mean, 1, 1, 1);
+                if indoor_guard() {
+                    run(&pass.clamp_rad, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
+                }
                 KEPT.store(true, Ordering::Relaxed);
             }
             Role::Air => run(&pass.air, views.size[0].div_ceil(8), views.size[1].div_ceil(8), views.slices.div_ceil(2)),
@@ -1301,6 +1324,7 @@ mod tests {
         let passes = [
             ("KEEP", s!("keep")),
             ("KEEP", s!("mean")),
+            ("KEEP", s!("clamp_radiance")),
             ("PLACE", s!("place")),
             ("GATHER", s!("gather")),
             ("RAISE", s!("raise")),

@@ -124,20 +124,18 @@ impl VramPlan {
             //   and 20261201-205512 measured 1,240-1,262 MiB total >= 64 KiB title
             //   buffers (`card_buffers_max_mb=1,312` holds all of them in GDDR VRAM
             //   with 0.0 ms CPU snapshots).
-            // - run 20261201-205512 hit 10,674 / 10,623 MiB DXGI `used` (+51 MiB over
-            //   live budget) while 377 MiB sat free inside already-committed texture
-            //   blocks (`3,504 MiB` filled + `377 MiB` free = `3,881 MiB`). Capping
-            //   `window_card_mb=512` (active world windows used ~462 MiB) trims 256 MiB
-            //   of non-texture VRAM so `used` stays under the live DXGI budget,
-            //   `whole_card_margin_bytes=768 MiB` stops new 64 MiB texture heap blocks
-            //   well below budget, and `max_texture_bytes=4,096 MiB` lets first uploads
-            //   use 100% of already-allocated free texture blocks for indoor + outdoor
-            //   scenes instead of stranding foliage and interior materials.
+            // - run 20261201-212538 showed `VICTORY_POOL_SMALL=0` padded 28,057 low-mip
+            //   textures to 64 KiB (`3,957 + 602 = 4,559 MiB` in texture heaps, pushing
+            //   DXGI `used` to `10,984 / 10,516 MiB`). With `VICTORY_POOL_SMALL=1`
+            //   (`SMALL` 4 KiB pool apart from 64 KiB textures), those 32k textures fit
+            //   around ~2,400-2,600 MiB; `soft_texture_bytes=2,688 MiB` +
+            //   `max_texture_bytes=3,328 MiB` + `window_card_mb=512` keeps local VRAM
+            //   well below the live DXGI budget with zero WDDM paging.
             VramTier::Mid12Gb => Self {
                 tier,
                 whole_card_margin_bytes: 768 * MIB,
-                soft_texture_bytes: if rt_native { 1_792 * MIB } else { 3_136 * MIB },
-                max_texture_bytes: if rt_native { 3_200 * MIB } else { 4_096 * MIB },
+                soft_texture_bytes: if rt_native { 1_792 * MIB } else { 2_688 * MIB },
+                max_texture_bytes: if rt_native { 3_200 * MIB } else { 3_328 * MIB },
                 soft_idle_ms: 3_000,
                 card_buffers_min_kb: 64,
                 card_buffers_max_mb: if rt_native { 768 } else { 1_312 },
@@ -355,8 +353,8 @@ mod tests {
         assert_eq!(p12_no_rt.tier, VramTier::Mid12Gb);
         assert_eq!(p12_no_rt.rt_arena_reserve_bytes, 0);
         assert_eq!(p12_no_rt.whole_card_margin_bytes, 768 * MIB);
-        assert_eq!(p12_no_rt.soft_texture_bytes, 3_136 * MIB);
-        assert_eq!(p12_no_rt.max_texture_bytes, 4_096 * MIB);
+        assert_eq!(p12_no_rt.soft_texture_bytes, 2_688 * MIB);
+        assert_eq!(p12_no_rt.max_texture_bytes, 3_328 * MIB);
         assert_eq!(p12_no_rt.soft_idle_ms, 3_000);
         assert_eq!(p12_no_rt.card_buffers_min_kb, 64);
         assert_eq!(p12_no_rt.card_buffers_max_mb, 1_312);

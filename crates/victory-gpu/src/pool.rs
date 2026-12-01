@@ -713,12 +713,19 @@ pub(crate) fn texture_room() -> u64 {
     lock(&TEXTURES).free_bytes + lock(&SMALL).free_bytes
 }
 
-/// The widest free range of the texture blocks now (both pools): a texture no
-/// wider is placed without a new block. Unlike [`texture_room`], pieces that
-/// rest are not in it, nor is free space split into ranges too small to use.
-pub(crate) fn texture_widest_free() -> u64 {
+/// The widest free range of the texture blocks now that a texture of `reserve`
+/// bytes may actually land in. With [`small_apart`] on, textures over 64 KiB
+/// (and some <= 64 KiB mipchains) must go to `TEXTURES`, so a wide free range
+/// in `SMALL` alone cannot keep `TEXTURES` from asking for a new 64 MiB block.
+pub(crate) fn texture_widest_free_for(reserve: u64) -> u64 {
     let widest = |p: &Pool<_>| p.blocks.iter().flatten().flat_map(|b| b.free.0.values()).copied().max().unwrap_or(0);
-    widest(&lock(&TEXTURES)).max(widest(&lock(&SMALL)))
+    if small_placement() && small_apart() && reserve <= 64 << 10 {
+        widest(&lock(&SMALL)).min(widest(&lock(&TEXTURES)))
+    } else if small_placement() && !small_apart() {
+        widest(&lock(&TEXTURES)).max(widest(&lock(&SMALL)))
+    } else {
+        widest(&lock(&TEXTURES))
+    }
 }
 
 /// For the memory line: blocks of textures and of staging buffers, in MiB.

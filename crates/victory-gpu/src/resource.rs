@@ -2239,7 +2239,7 @@ pub(crate) fn room_for_first_upload(memory: Option<[u64; 4]>, reserve: u64) -> b
         // ranges under the pool's lock otherwise.
         // ponytail: a scan per over-budget decision; keep a running widest in
         // pool.rs if it shows in a profile.
-        if eff.is_some_and(|[budget, used, ..]| used >= budget) { crate::pool::texture_widest_free() } else { 0 },
+        if eff.is_some_and(|[budget, used, ..]| used >= budget) { crate::pool::texture_widest_free_for(reserve) } else { 0 },
     );
     FIRST_UPLOAD_REASONS[why as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     why == FirstUpload::Allow

@@ -110,7 +110,11 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_LEVELS_ON_DEMAND", "0"),
     ("VICTORY_PRELUDE_UPLOADS", "1"),
     ("VICTORY_SHOW_NEW_LATER", "1"),
-    ("VICTORY_POOL_SMALL", "0"),
+    // `VICTORY_POOL_SMALL_APART=1` (pool.rs default) keeps 4 KiB-aligned small
+    // textures in their own `SMALL` 64 MiB heap pool apart from 64 KiB textures;
+    // with `=0` on Series X, 28,000+ low-mip textures padded to 64 KiB each
+    // pushed a 12 GB card to 10,984 / 10,516 MB (run 20261201-212538).
+    ("VICTORY_POOL_SMALL", "1"),
     ("VICTORY_TABLED_REREAD", "1"),
     ("VICTORY_QUEUE_HOST_TEXTURES", "0"),
     // Descriptor heaps' records
