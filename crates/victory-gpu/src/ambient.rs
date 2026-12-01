@@ -288,7 +288,45 @@ fn specular() -> Option<Specular> {
 /// it: shortcut, no albedo to tell the two apart.
 fn once() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_AMBIENT_ONCE").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| {
+        if crate::pc_pipeline::on() {
+            std::env::var_os("VICTORY_AMBIENT_ONCE").is_none_or(|v| v != "0")
+        } else {
+            std::env::var_os("VICTORY_AMBIENT_ONCE").is_some_and(|v| v == "1")
+        }
+    })
+}
+
+/// Bounds blown-out sunlit windows and single-pixel screen-probe outliers in
+/// dark indoor rooms (`VICTORY_AMBIENT_INDOOR_GUARD=1`, on by default under
+/// `VICTORY_PC_PIPELINE=1` unless set to `0`; off otherwise).
+///
+/// Where the bytes are, and who moves them: all state (`cells`, `points`, and
+/// the title's `radiance` / `light` / `reflected` UAVs) stays in `DEFAULT`
+/// card memory on the GPU; no CPU copies are added.
+///
+/// Why (run 20261201-205512): in a dark room (`~0.04` luminance) with sunlit
+/// windows (`20+` luminance) covering ~15-25% of the view, the arithmetic cell
+/// mean `cells[CELLS]` and `gather` harmonics rose to `2..4` sky-white, making
+/// `reflect_light` paint eyes and wooden floors bright silvery-white while
+/// `raise` (`top = 4 * ref_light`) let single-pixel neutral probe hits on the
+/// window survive as white salt-and-pepper sparkles across dark walls.
+fn indoor_guard() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        indoor_guard_for(
+            crate::pc_pipeline::on(),
+            std::env::var_os("VICTORY_AMBIENT_INDOOR_GUARD").as_deref(),
+        )
+    })
+}
+
+fn indoor_guard_for(pc_pipeline: bool, env: Option<&std::ffi::OsStr>) -> bool {
+    if pc_pipeline {
+        env.is_none_or(|v| v != "0")
+    } else {
+        env.is_some_and(|v| v == "1")
+    }
 }
 
 /// The most the air scatters, as a multiple of the light around
@@ -374,8 +412,11 @@ void keep(uint3 at : SV_DispatchThreadID) {
         uint2 p = uint2((float2(at.xy) + (float2(x, y) + 0.5) / 5.0) * float2(w, h) / float2(CX, CY));
         float3 c = max(radiance[p], 0.0);
         c = any(isnan(c)) || any(isinf(c)) ? 0.0 : c;
-        // Lamps and glints count, but not for everything.
-        c /= max(1.0, dot(c, LUMA) / 20.0);
+        // Lamps and glints count, but not for everything; under `indoor_guard`
+        // (bit 1 of `chroma_scrub`), soft-shoulder blown-out sunlit windows so
+        // a 20-luminance opening does not flood a 0.04-luminance room.
+        float luma = dot(c, LUMA);
+        c /= (chroma_scrub & 2u) != 0 ? (1.0 + luma / 2.5) : max(1.0, luma / 20.0);
         // Not the stand-in's own light, reflected (`once`).
         float4 share = cells[SHARES + (at.y * CX + at.x) * 25 + y * 5 + x];
         sum += once > 0.0 && share.y > 0.0 ? c * saturate(share.x) : c;
@@ -386,9 +427,15 @@ void keep(uint3 at : SV_DispatchThreadID) {
 [numthreads(1, 1, 1)]
 void mean() {
     float3 sum = 0;
-    for (uint i = 0; i < CELLS; i++) sum += cells[i].rgb;
+    float wsum = 0;
+    for (uint i = 0; i < CELLS; i++) {
+        float3 ci = cells[i].rgb;
+        float w = (chroma_scrub & 2u) != 0 ? rcp(0.08 + dot(ci, LUMA)) : 1.0;
+        sum += ci * w;
+        wsum += w;
+    }
     float4 was = cells[CELLS];
-    float3 now = sum / CELLS;
+    float3 now = sum / max(wsum, 1e-6);
     cells[CELLS] = float4(was.a > 0.0 ? lerp(was.rgb, now, follow) : now, 1.0);
 }
 #endif
@@ -410,11 +457,16 @@ void gather(uint3 at : SV_DispatchThreadID) {
     float2 size = float2(width, height);
     float3 p = seen(int2((float2(at.xy) + 0.5) * size / float2(PX, PY)), size);
     float r2 = 0.25 + 0.0025 * p.z * p.z;
+    float room_cap = max(dot(cells[CELLS].rgb, LUMA) * 6.0, 0.12);
     float whole = 0;
     float3 toward = 0, light = 0, red = 0, green = 0, blue = 0;
     for (uint i = 0; i < CELLS; i++) {
         float4 c = cells[CELLS + 1 + i];
         float3 L = cells[i].rgb;
+        if ((chroma_scrub & 2u) != 0) {
+            float lL = dot(L, LUMA);
+            L *= min(1.0, room_cap / max(lL, 1e-6));
+        }
         float3 d = c.xyz - p;
         float dd = dot(d, d);
         float w = c.w / (dd + r2);
@@ -629,7 +681,7 @@ void raise(uint3 at : SV_DispatchThreadID) {
     // a faint violet by the line above. The sky's light keeps green above
     // 0.4x blue, sunsets keep blue low, so neither is touched.
     if (was.b > 2.5 * was.g && was.b > was.r && was.b > 0.02) was = 0.0;
-    if (chroma_scrub != 0) {
+    if ((chroma_scrub & 1u) != 0) {
         // Opt-in chromatic probe-garbage scrub (`VICTORY_AMBIENT_CHROMA_SCRUB=1`):
         // acid-green (> 2.5x max(r, b)) and electric-cyan (r < 0.35 * min(g, b))
         // spikes left by unbuilt/stale screen probes on thin foliage edges.
@@ -644,8 +696,19 @@ void raise(uint3 at : SV_DispatchThreadID) {
     // facing away from the sun keep their outdoor sky hemisphere light instead
     // of collapsing to black through wood-siding crease AO (`open`).
     float3 ref_light = max(all, whole) * level;
-    float top = max(dot(ref_light, LUMA) * most, 1e-6);
+    float ref_luma = dot(ref_light, LUMA);
+    float top = max(ref_luma * most, 1e-6);
     float has = dot(was, LUMA);
+    if ((chroma_scrub & 2u) != 0) {
+        // Single-pixel neutral white probe/window spikes (> 1.5x `top` and
+        // > 0.25 luminance) in dark indoor rooms otherwise survive clamped at
+        // `top` as bright white sparkles across dark walls and ceilings.
+        if (has > max(top * 1.5, 0.25)) {
+            was = 0.0;
+            has = 0.0;
+        }
+        top = max(ref_luma * min(most, 2.0), 1e-6);
+    }
     was *= min(1.0, top / max(has, 1e-6)) * lerp(0.55, 1.0, open);
     // Never under `least` times the estimate (1 without rays; the band's with them).
     float3 now = max(was, found * least);
@@ -1162,7 +1225,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     words[MOST] = most.to_bits();
     words[10] = air().to_bits();
     words[11] = if once() { 1.0f32 } else { 0.0 }.to_bits();
-    words[12] = u32::from(chroma_scrub());
+    words[12] = u32::from(chroma_scrub()) | (u32::from(indoor_guard()) << 1);
     words[LEAST] = least.to_bits();
     let l = &list.list;
     // SAFETY: an open list with the heap of the views set; the title's
@@ -1569,6 +1632,246 @@ mod tests {
         assert!(!chroma_scrub_for(Some(s("0"))));
         assert!(!chroma_scrub_for(Some(s("off"))));
         assert!(chroma_scrub_for(Some(s("1"))));
+
+        // `indoor_guard` stays off when `VICTORY_PC_PIPELINE` is unset unless
+        // explicitly requested, and is on under `VICTORY_PC_PIPELINE=1` unless `0`.
+        assert!(!indoor_guard_for(false, None));
+        assert!(!indoor_guard_for(false, Some(s("0"))));
+        assert!(indoor_guard_for(false, Some(s("1"))));
+        assert!(indoor_guard_for(true, None));
+        assert!(indoor_guard_for(true, Some(s("1"))));
+        assert!(!indoor_guard_for(true, Some(s("0"))));
+    }
+
+    #[test]
+    fn indoor_guard_bounds_window_mean_and_scrubs_white_probe_sparkles_on_gpu() {
+        use crate::host::transition;
+        use crate::indirect::tests::WarpHarness;
+        use windows::Win32::Graphics::Dxgi::Common::{
+            DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32_UINT, DXGI_SAMPLE_DESC,
+        };
+
+        let mut ran = 0;
+        for software in [false, true] {
+            let Some(mut harness) = WarpHarness::on(software) else {
+                continue;
+            };
+            let pass = make(&harness.device, |bytes| Some(harness.default_uav(bytes)))
+                .expect("ambient passes build");
+
+            // SAFETY: synthetic D3D12 buffers/textures owned by this test and
+            // synchronized via `submit_and_wait` before CPU readback.
+            unsafe {
+                let make_buf = |heap_type, width, state| -> ID3D12Resource {
+                    let mut res: Option<ID3D12Resource> = None;
+                    harness
+                        .device
+                        .CreateCommittedResource(
+                            &D3D12_HEAP_PROPERTIES { Type: heap_type, ..Default::default() },
+                            D3D12_HEAP_FLAG_NONE,
+                            &D3D12_RESOURCE_DESC {
+                                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                                Width: width,
+                                Height: 1,
+                                DepthOrArraySize: 1,
+                                MipLevels: 1,
+                                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                                ..Default::default()
+                            },
+                            state,
+                            None,
+                            &mut res,
+                        )
+                        .unwrap();
+                    res.unwrap()
+                };
+                let make_tex = |format, flags| -> ID3D12Resource {
+                    let mut res: Option<ID3D12Resource> = None;
+                    harness
+                        .device
+                        .CreateCommittedResource(
+                            &D3D12_HEAP_PROPERTIES {
+                                Type: D3D12_HEAP_TYPE_DEFAULT,
+                                ..Default::default()
+                            },
+                            D3D12_HEAP_FLAG_NONE,
+                            &D3D12_RESOURCE_DESC {
+                                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                                Width: 4,
+                                Height: 1,
+                                DepthOrArraySize: 1,
+                                MipLevels: 1,
+                                Format: format,
+                                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                                Flags: flags,
+                                ..Default::default()
+                            },
+                            D3D12_RESOURCE_STATE_COPY_DEST,
+                            None,
+                            &mut res,
+                        )
+                        .unwrap();
+                    res.unwrap()
+                };
+
+                let light = make_tex(DXGI_FORMAT_R32_UINT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+                let depth = make_tex(DXGI_FORMAT_R32_FLOAT, D3D12_RESOURCE_FLAG_NONE);
+                let up_light = make_buf(D3D12_HEAP_TYPE_UPLOAD, 256, D3D12_RESOURCE_STATE_GENERIC_READ);
+                let up_depth = make_buf(D3D12_HEAP_TYPE_UPLOAD, 256, D3D12_RESOURCE_STATE_GENERIC_READ);
+                let up_cells = make_buf(D3D12_HEAP_TYPE_UPLOAD, CELL_BYTES, D3D12_RESOURCE_STATE_GENERIC_READ);
+                let up_points = make_buf(D3D12_HEAP_TYPE_UPLOAD, POINT_BYTES, D3D12_RESOURCE_STATE_GENERIC_READ);
+                let rb_cells = make_buf(D3D12_HEAP_TYPE_READBACK, 64, D3D12_RESOURCE_STATE_COPY_DEST);
+                let rb_light = make_buf(D3D12_HEAP_TYPE_READBACK, 256, D3D12_RESOURCE_STATE_COPY_DEST);
+
+                // 80% dark indoor wall cells (0.04) + 20% sunlit window cells (2.38).
+                let mut ptr = std::ptr::null_mut();
+                up_cells.Map(0, None, Some(&mut ptr)).unwrap();
+                std::ptr::write_bytes(ptr.cast::<u8>(), 0, CELL_BYTES as usize);
+                let cell_f = ptr.cast::<f32>();
+                let window_start = (CELLS as usize) * 4 / 5;
+                for i in 0..CELLS as usize {
+                    let v = if i < window_start { 0.04f32 } else { 2.38f32 };
+                    std::ptr::copy_nonoverlapping([v, v, v, 1.0].as_ptr(), cell_f.add(i * 4), 4);
+                }
+                up_cells.Unmap(0, None);
+
+                up_points.Map(0, None, Some(&mut ptr)).unwrap();
+                let pt_f = ptr.cast::<f32>();
+                for i in 0..(POINT_BYTES / 16) as usize {
+                    std::ptr::copy_nonoverlapping([0.0f32, 0.0, 0.0, 0.05].as_ptr(), pt_f.add(i * 4), 4);
+                }
+                up_points.Unmap(0, None);
+
+                // Pixel 0: 15.0 neutral-white window probe spike on dark wall.
+                // Pixel 1: 0.06 gentle room shading.
+                up_light.Map(0, None, Some(&mut ptr)).unwrap();
+                let u = ptr.cast::<u32>();
+                u.write(pack_rgb9e5([15.0, 15.0, 15.0]));
+                u.add(1).write(pack_rgb9e5([0.06, 0.06, 0.06]));
+                u.add(2).write(pack_rgb9e5([0.0, 0.0, 0.0]));
+                u.add(3).write(pack_rgb9e5([0.09, 0.08, 0.07]));
+                up_light.Unmap(0, None);
+
+                up_depth.Map(0, None, Some(&mut ptr)).unwrap();
+                for i in 0..4usize {
+                    ptr.cast::<f32>().add(i).write(0.05);
+                }
+                up_depth.Unmap(0, None);
+
+                let heap: ID3D12DescriptorHeap = harness
+                    .device
+                    .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                        Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                        NumDescriptors: 2,
+                        Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                        ..Default::default()
+                    })
+                    .unwrap();
+                let step = harness
+                    .device
+                    .GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
+                    as usize;
+                let cpu0 = heap.GetCPUDescriptorHandleForHeapStart();
+                let cpu1 = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu0.ptr + step };
+                harness.device.CreateShaderResourceView(&depth, None, cpu0);
+                harness.device.CreateUnorderedAccessView(&light, None::<&ID3D12Resource>, None, cpu1);
+                let gpu0 = heap.GetGPUDescriptorHandleForHeapStart();
+                let gpu1 = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: gpu0.ptr + step as u64 };
+
+                let placed = |resource: &ID3D12Resource, format| D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(resource),
+                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                        PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                            Offset: 0,
+                            Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                                Format: format,
+                                Width: 4,
+                                Height: 1,
+                                Depth: 1,
+                                RowPitch: 256,
+                            },
+                        },
+                    },
+                };
+                let sub = |resource: &ID3D12Resource| D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(resource),
+                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+                };
+
+                let list = &harness.list;
+                list.CopyTextureRegion(&sub(&depth), 0, 0, 0, &placed(&up_depth, DXGI_FORMAT_R32_FLOAT), None);
+                list.CopyTextureRegion(&sub(&light), 0, 0, 0, &placed(&up_light, DXGI_FORMAT_R32_UINT), None);
+                list.CopyBufferRegion(&pass.cells, 0, &up_cells, 0, CELL_BYTES);
+                list.CopyBufferRegion(&pass.points, 0, &up_points, 0, POINT_BYTES);
+                crate::barstat::rb(list, &[
+                    transition(&depth, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+                    transition(&light, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+                    transition(&pass.cells, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+                    transition(&pass.points, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+                ]);
+
+                let mut words = [0u32; WORDS];
+                words[0] = 0.8f32.to_bits(); // level
+                words[4] = 0.1f32.to_bits(); // near
+                words[5] = 0.45f32.to_bits(); // tan_y
+                words[6] = 4; // width
+                words[7] = 1; // height
+                words[8] = 1.0f32.to_bits(); // follow
+                words[9] = 4.0f32.to_bits(); // most
+                words[12] = 2; // indoor_guard bit on, chroma_scrub off
+                words[LEAST] = 1.0f32.to_bits();
+
+                list.SetDescriptorHeaps(&[Some(heap.clone())]);
+                list.SetComputeRootSignature(&pass.root);
+                list.SetComputeRoot32BitConstants(0, WORDS as u32, words.as_ptr().cast(), 0);
+                list.SetComputeRootDescriptorTable(1, gpu0);
+                list.SetComputeRootDescriptorTable(2, gpu1);
+                list.SetComputeRootUnorderedAccessView(3, pass.cells.GetGPUVirtualAddress());
+                list.SetComputeRootUnorderedAccessView(4, pass.points.GetGPUVirtualAddress());
+
+                list.SetPipelineState(&pass.mean);
+                list.Dispatch(1, 1, 1);
+                uav_barrier(list);
+
+                list.SetPipelineState(&pass.raise);
+                list.Dispatch(1, 1, 1);
+                crate::barstat::rb(list, &[
+                    transition(&pass.cells, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                    transition(&light, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                ]);
+                list.CopyBufferRegion(&rb_cells, 0, &pass.cells, CELLS * 16, 16);
+                list.CopyTextureRegion(&placed(&rb_light, DXGI_FORMAT_R32_UINT), 0, 0, 0, &sub(&light), None);
+                harness.submit_and_wait();
+
+                rb_cells.Map(0, None, Some(&mut ptr)).unwrap();
+                let room_mean = *ptr.cast::<f32>();
+                rb_cells.Unmap(0, None);
+                // Plain arithmetic mean would be 0.508; harmonic weighting keeps
+                // the dark room's mean near ~0.068.
+                assert!(
+                    (0.04..0.10).contains(&room_mean),
+                    "expected bounded indoor room mean, got {room_mean}"
+                );
+
+                rb_light.Map(0, None, Some(&mut ptr)).unwrap();
+                let out = std::slice::from_raw_parts(ptr.cast::<u32>(), 4);
+                let spike_out = unpack_rgb9e5(out[0])[0];
+                let smooth_out = unpack_rgb9e5(out[1])[0];
+                rb_light.Unmap(0, None);
+                // The 15.0 white window spike is scrubbed down to the ~0.044
+                // indoor estimate instead of surviving as a bright white dot.
+                assert!(
+                    spike_out < 0.08,
+                    "expected 15.0 white probe spike scrubbed to indoor estimate, got {spike_out}"
+                );
+                assert!((0.05..0.10).contains(&smooth_out), "got {smooth_out}");
+            }
+            ran += 1;
+        }
+        assert!(ran > 0, "no D3D12 device available");
     }
 
     /// Runs the compiled `RAISE` compute shader on D3D12 hardware and WARP in

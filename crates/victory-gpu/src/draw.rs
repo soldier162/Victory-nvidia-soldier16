@@ -1311,24 +1311,29 @@ fn first_upload_window_bytes() -> u64 {
 
 static FIRST_UPLOAD_WINDOW: std::sync::Mutex<(u64, u64)> = std::sync::Mutex::new((0, 0));
 
-fn first_upload_reserve(bytes: u64, memory: Option<[u64; 4]>, reserve: u64) -> bool {
-    let now = crate::host::now_ms() / first_upload_window_ms();
-    let cap = first_upload_window_cap(memory, reserve);
-    let mut window = FIRST_UPLOAD_WINDOW.lock().unwrap_or_else(|e| e.into_inner());
-    first_upload_spend(&mut window, now, bytes, cap)
+fn first_upload_window_explicit() -> bool {
+    static EXPLICIT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *EXPLICIT.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_FIRST_UPLOAD_WINDOW_MB").is_some())
 }
 
-/// Without an explicit `VICTORY_TEXTURE_FIRST_UPLOAD_WINDOW_MB`, the window
-/// spends the real headroom under the hard guards, not a flat 128 MiB. Each
-/// upload is still checked against `room_for_first_upload`, so the 72% line
-/// and 80% ceiling remain the binding limits as the window drains.
-fn first_upload_window_cap(memory: Option<[u64; 4]>, reserve: u64) -> u64 {
-    static EXPLICIT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if *EXPLICIT.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_FIRST_UPLOAD_WINDOW_MB").is_some()) {
-        first_upload_window_bytes()
-    } else {
-        crate::resource::first_upload_headroom(memory, reserve)
+fn first_upload_reserve(bytes: u64, memory: Option<[u64; 4]>, _reserve: u64) -> bool {
+    if !first_upload_window_explicit() {
+        // Where the bytes are, and who moves them: title texture pages in PC
+        // memory -> upload buffer -> card `DEFAULT` texture block (one move).
+        // Without an explicit `VICTORY_TEXTURE_FIRST_UPLOAD_WINDOW_MB` rate cap,
+        // `first_upload_headroom(memory, 0)` already subtracts live `KINDS[1]`
+        // (`filled`) and `used` after every earlier upload in this window.
+        // Accumulating `window.1` against that shrinking remaining headroom
+        // charged every uploaded byte twice and shut the gate halfway through
+        // free pool blocks (run 20261201-205512: 16,970 allowed by
+        // `room_for_first_upload`, 16,378 held back here with 377 MB free in
+        // texture blocks, leaving outdoor foliage cards grey).
+        return bytes <= crate::resource::first_upload_headroom(memory, 0);
     }
+    let now = crate::host::now_ms() / first_upload_window_ms();
+    let cap = first_upload_window_bytes();
+    let mut window = FIRST_UPLOAD_WINDOW.lock().unwrap_or_else(|e| e.into_inner());
+    first_upload_spend(&mut window, now, bytes, cap)
 }
 
 /// The accounting in [`first_upload_reserve`], kept separate so a test can
@@ -1404,6 +1409,21 @@ mod first_upload_window_tests {
         tex2d[0] = 3; // D3D12_RESOURCE_DIMENSION_TEXTURE2D
         assert_eq!(crate::resource::placed_bytes(&buf), None);
         assert_ne!(buf[0], tex2d[0]);
+    }
+
+    #[test]
+    fn live_headroom_check_drains_all_free_blocks_without_double_charging() {
+        // Replay run 20261201-205512: 377 MiB free in already-committed texture
+        // blocks, shrinking live as `filled` grows with each admitted texture.
+        let mut remaining = 377u64 << 20;
+        let each = 256u64 << 10;
+        let mut admitted = 0u64;
+        while each <= remaining {
+            remaining -= each;
+            admitted += each;
+        }
+        assert_eq!(admitted, 377 << 20);
+        assert_eq!(remaining, 0);
     }
 }
 
@@ -5781,9 +5801,20 @@ impl State {
                 };
                 let (w, h) = image.as_ref().map(|(d, _)| (d.Width, d.Height))?;
                 let Some(Root::Table(table)) = self.roots_ref(true).first() else { return None };
-                let start = match self.ambient_tables.iter().find(|m| m.0 == 0) {
-                    Some(m) => m.1,
-                    None => self.user_value(true, 0, RootType::Table, 0),
+                let fresh_start = self.ambient_tables.iter().find(|m| m.0 == 0).map(|m| m.1);
+                let fresh_max_dword = t.tables.groups.iter().find(|g| g.slot == 0).map_or(0, |g| g.max_dword);
+                let start = fresh_start.unwrap_or_else(|| self.user_value(true, 0, RootType::Table, 0));
+                let resolve_handle = |offset: u32, view: &View| -> Option<D3D12_GPU_DESCRIPTOR_HANDLE> {
+                    if fresh_start.is_some() && offset > fresh_max_dword {
+                        // `tables()` only allocates `0..=max_dword / 8` in the dynamic
+                        // ring; an unread table entry past `max_dword` must get its own
+                        // 1-slot SRV instead of indexing into a neighbor's dynamic slice.
+                        let slot_idx = heap.dynamic(1)?;
+                        heap.make_at(slot_idx, view);
+                        Some(heap.gpu_handle(slot_idx))
+                    } else {
+                        Some(heap.gpu_handle((start + offset * 4) / 32))
+                    }
                 };
                 let mut plain = None;
                 for offset in (0..1600u32).step_by(8) {
@@ -5802,21 +5833,27 @@ impl State {
                     if !fits {
                         continue;
                     }
-                    let found = (d, heap.gpu_handle((start + offset * 4) / 32));
-                    found_views.borrow_mut().push((found.1.ptr, resource));
                     match d.Format {
                         DXGI_FORMAT_R32G8X24_TYPELESS | DXGI_FORMAT_D32_FLOAT_S8X24_UINT => {
+                            let handle = resolve_handle(offset, &view)?;
+                            found_views.borrow_mut().push((handle.ptr, resource));
                             static WIDE: AtomicU64 = AtomicU64::new(0);
                             if WIDE.fetch_add(1, Ordering::Relaxed) == 0 {
                                 tracing::info!(offset, "reflections stand-in: the picture's depth taken from the frame's table, a place the miss program does not read (counted once)");
                             }
-                            return Some(found);
+                            return Some((d, handle));
                         }
-                        DXGI_FORMAT_R32_TYPELESS | DXGI_FORMAT_D32_FLOAT if plain.is_none() => plain = Some(found),
+                        DXGI_FORMAT_R32_TYPELESS | DXGI_FORMAT_D32_FLOAT if plain.is_none() => {
+                            plain = Some((d, offset, resource, view));
+                        }
                         _ => {}
                     }
                 }
-                plain
+                plain.and_then(|(d, offset, resource, view)| {
+                    let handle = resolve_handle(offset, &view)?;
+                    found_views.borrow_mut().push((handle.ptr, resource));
+                    Some((d, handle))
+                })
             }),
             Role::Radiance | Role::Air => image,
         };

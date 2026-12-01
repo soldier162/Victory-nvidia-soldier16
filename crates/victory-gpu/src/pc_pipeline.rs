@@ -120,26 +120,29 @@ impl VramPlan {
             },
             // 10-12 GB cards (DXGI budget ~9,500-11,175 MiB):
             // - run 20261201-190622 vs 20261201-184621 proved `card_buffers_min_kb=64`
-            //   saves ~35 ms on the GPU and ~25 ms on the CPU, and run 20261201-193505
-            //   measured 1,262 MiB total >= 64 KiB title buffers (`1,152 MiB` turned
-            //   down 416 buffers / 110 MiB, leaving 76.9 MB/frame of CPU snapshots and
-            //   17.7 ms/frame of PCIe compute reads); `card_buffers_max_mb=1,408` holds
-            //   every >= 64 KiB buffer in GDDR VRAM.
-            // - `soft_texture_bytes=2,880 MiB` + `max_texture_bytes=3,552 MiB` keeps
-            //   headroom above the 3,517 MiB needed for all visible world, dock, and
-            //   shoreline textures while preventing the 16 MiB late-session budget dip
-            //   of run 20261201-204047 (`10,694 / 10,678 MiB`) from triggering Streamline
-            //   VRAM warnings.
+            //   saves ~35 ms on the GPU and ~25 ms on the CPU, and runs 20261201-193505
+            //   and 20261201-205512 measured 1,240-1,262 MiB total >= 64 KiB title
+            //   buffers (`card_buffers_max_mb=1,312` holds all of them in GDDR VRAM
+            //   with 0.0 ms CPU snapshots).
+            // - run 20261201-205512 hit 10,674 / 10,623 MiB DXGI `used` (+51 MiB over
+            //   live budget) while 377 MiB sat free inside already-committed texture
+            //   blocks (`3,504 MiB` filled + `377 MiB` free = `3,881 MiB`). Capping
+            //   `window_card_mb=512` (active world windows used ~462 MiB) trims 256 MiB
+            //   of non-texture VRAM so `used` stays under the live DXGI budget,
+            //   `whole_card_margin_bytes=768 MiB` stops new 64 MiB texture heap blocks
+            //   well below budget, and `max_texture_bytes=4,096 MiB` lets first uploads
+            //   use 100% of already-allocated free texture blocks for indoor + outdoor
+            //   scenes instead of stranding foliage and interior materials.
             VramTier::Mid12Gb => Self {
                 tier,
-                whole_card_margin_bytes: if rt_native { 768 * MIB } else { 640 * MIB },
-                soft_texture_bytes: if rt_native { 1_792 * MIB } else { 2_880 * MIB },
-                max_texture_bytes: if rt_native { 3_200 * MIB } else { 3_552 * MIB },
+                whole_card_margin_bytes: 768 * MIB,
+                soft_texture_bytes: if rt_native { 1_792 * MIB } else { 3_136 * MIB },
+                max_texture_bytes: if rt_native { 3_200 * MIB } else { 4_096 * MIB },
                 soft_idle_ms: 3_000,
                 card_buffers_min_kb: 64,
-                card_buffers_max_mb: if rt_native { 768 } else { 1_408 },
-                window_card_mb: if rt_native { 384 } else { 768 },
-                window_card_percent: if rt_native { 84 } else { 90 },
+                card_buffers_max_mb: if rt_native { 768 } else { 1_312 },
+                window_card_mb: if rt_native { 384 } else { 512 },
+                window_card_percent: if rt_native { 84 } else { 88 },
                 window_idle_ms: if rt_native { 5_000 } else { 3_000 },
                 rt_arena_reserve_bytes: if rt_native { 1_280 * MIB } else { 0 },
             },
@@ -351,14 +354,14 @@ mod tests {
         let p12_no_rt = VramPlan::for_budget(10_183 * MIB, false);
         assert_eq!(p12_no_rt.tier, VramTier::Mid12Gb);
         assert_eq!(p12_no_rt.rt_arena_reserve_bytes, 0);
-        assert_eq!(p12_no_rt.whole_card_margin_bytes, 640 * MIB);
-        assert_eq!(p12_no_rt.soft_texture_bytes, 2_880 * MIB);
-        assert_eq!(p12_no_rt.max_texture_bytes, 3_552 * MIB);
+        assert_eq!(p12_no_rt.whole_card_margin_bytes, 768 * MIB);
+        assert_eq!(p12_no_rt.soft_texture_bytes, 3_136 * MIB);
+        assert_eq!(p12_no_rt.max_texture_bytes, 4_096 * MIB);
         assert_eq!(p12_no_rt.soft_idle_ms, 3_000);
         assert_eq!(p12_no_rt.card_buffers_min_kb, 64);
-        assert_eq!(p12_no_rt.card_buffers_max_mb, 1_408);
-        assert_eq!(p12_no_rt.window_card_mb, 768);
-        assert_eq!(p12_no_rt.window_card_percent, 90);
+        assert_eq!(p12_no_rt.card_buffers_max_mb, 1_312);
+        assert_eq!(p12_no_rt.window_card_mb, 512);
+        assert_eq!(p12_no_rt.window_card_percent, 88);
         assert_eq!(p12_no_rt.window_idle_ms, 3_000);
 
         let p16_rt = VramPlan::for_budget(15_200 * MIB, true);
