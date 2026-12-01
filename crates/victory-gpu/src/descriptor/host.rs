@@ -2950,11 +2950,14 @@ const PORTABLE_DYNAMIC_CAP: u32 = DYNAMIC << 1;
 
 fn dynamic_slots_override() -> Option<u32> {
     static OVERRIDE: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    // Only honor an explicit `VICTORY_DYNAMIC_SLOTS` override: on 1,000,000-view
+    // NVIDIA heaps (`null == 999,999`), raising dynamic slots to 524,288 shrank
+    // `HostHeap::count` to 475,711 while the title indexes bindless foliage and
+    // world textures past slot 727,330 (run 20261201-165134), clamping them to null.
     *OVERRIDE.get_or_init(|| {
         std::env::var("VICTORY_DYNAMIC_SLOTS")
             .ok()
             .and_then(|v| v.trim().parse().ok())
-            .or_else(|| crate::pc_pipeline::on().then_some(PORTABLE_DYNAMIC_CAP))
     })
 }
 

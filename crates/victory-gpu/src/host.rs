@@ -4968,7 +4968,7 @@ mod relay_tests {
 fn late_most() -> usize {
     static MOST: OnceLock<usize> = OnceLock::new();
     *MOST.get_or_init(|| {
-        let default = if crate::pc_pipeline::on() { 512 } else { 256 };
+        let default = if crate::pc_pipeline::on() { 384 } else { 256 };
         std::env::var("VICTORY_LATE_WAIT_LISTS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(default).max(1)
     })
 }
@@ -5822,7 +5822,10 @@ pub(crate) fn joins() -> (usize, usize) {
 fn joins_asked() -> (usize, usize) {
     static MOST: OnceLock<(usize, usize)> = OnceLock::new();
     let of = |name: &str| std::env::var(name).ok().and_then(|v| v.trim().parse::<usize>().ok());
-    let (parts, lists) = *MOST.get_or_init(|| (of("VICTORY_JOIN_PARTS").unwrap_or(1).max(1), of("VICTORY_JOIN_LISTS").unwrap_or(48).max(1)));
+    let (parts, lists) = *MOST.get_or_init(|| {
+        let (def_parts, def_lists) = if crate::pc_pipeline::on() { (16, 96) } else { (1, 48) };
+        (of("VICTORY_JOIN_PARTS").unwrap_or(def_parts).max(1), of("VICTORY_JOIN_LISTS").unwrap_or(def_lists).max(1))
+    });
     #[cfg(any(feature = "diagnostics", feature = "ab"))]
     if let Some(on) = crate::ab::pick("VICTORY_JOIN_PARTS") {
         return (if on { 8 } else { 1 }, lists);
@@ -14079,10 +14082,15 @@ impl Batch {
         let started = std::time::Instant::now();
         let before = [0, 2].map(|i| PREPARING[i].load(Ordering::Relaxed));
         // Those known to copy nothing are said so here, unless they are very
-        // many: then beside the others.
-        const FEW: usize = 256;
+        // many: then beside the others. Under `VICTORY_PC_PIPELINE=1` (with
+        // untimed lock-free `nothing_new`), flushes average ~325 spans and 81%
+        // copy nothing (5,247 of 6,482 in run 20261201-165134), so filtering up
+        // to 2,048 spans upfront keeps unchanged ranges out of `watch::ask_ahead`,
+        // `longest_first`, and `wide_each`.
+        let pc = crate::pc_pipeline::on();
+        let few = if pc { 2048 } else { 256 };
         let mut spans = spans;
-        let many = spans.len() > FEW;
+        let many = spans.len() > few;
         if !many {
             let all = spans.len();
             spans.retain(|(shadow, from, to)| !lean::polled(lean::Poll::Front, shadow, *from, *to - *from));
@@ -14091,32 +14099,37 @@ impl Batch {
         let ahead = spans.len() > 1;
         if ahead {
             let ranges: Vec<(usize, usize)> = spans.iter().filter(|r| r.0.asked_ahead()).map(|r| (r.1, r.2)).collect();
-            crate::watch::ask_ahead(&ranges);
+            if !ranges.is_empty() {
+                crate::watch::ask_ahead(&ranges);
+            }
         }
         FLUSHES[3].fetch_add(spans.len() as u64, Ordering::Relaxed);
         // A few copies, and no texture or only small ones (the latter with
         // VICTORY_REFRESH_PROBE_TEXTURES): tried here first ([`lean::spread`]).
         // taken before the closure moves `due`.
-        let small = !many && (due.is_empty() || lean::textures_small(&due, spans.len()));
+        let small = !many && (!pc || spans.len() <= 16) && (due.is_empty() || lean::textures_small(&due, spans.len()));
         // What goes straight to the threads goes longest first. Not the
         // flushes tried here first: there the short ones first let this thread
         // finish more of them within the probe.
         if !small && big_first() {
             longest_first(&mut spans);
         }
-        lean::spread(spans.len() + due.len(), small, move |i| {
-            // The textures first: they are the longer pieces.
-            let Some(i) = i.checked_sub(due.len()) else {
-                due[i].refresh();
-                return;
-            };
-            let (shadow, from, to) = &spans[i];
-            if many && lean::polled(lean::Poll::Front, shadow, *from, *to - *from) {
-                FLUSHES[2].fetch_add(1, Ordering::Relaxed);
-                return;
-            }
-            Self::update(shadow, *from, *to);
-        });
+        let total_work = spans.len() + due.len();
+        if total_work > 0 || crate::shadow::refresh_split() {
+            lean::spread(total_work, small, move |i| {
+                // The textures first: they are the longer pieces.
+                let Some(i) = i.checked_sub(due.len()) else {
+                    due[i].refresh();
+                    return;
+                };
+                let (shadow, from, to) = &spans[i];
+                if many && lean::polled(lean::Poll::Front, shadow, *from, *to - *from) {
+                    FLUSHES[2].fetch_add(1, Ordering::Relaxed);
+                    return;
+                }
+                Self::update(shadow, *from, *to);
+            });
+        }
         if ahead {
             crate::watch::ask_ahead_done();
         }

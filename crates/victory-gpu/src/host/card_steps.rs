@@ -311,7 +311,16 @@ fn too_many(taken: usize, copies: usize, most: usize) -> bool {
 /// refresh of the host copy already covers those gaps.
 fn join_gap() -> usize {
     static GAP: OnceLock<usize> = OnceLock::new();
-    *GAP.get_or_init(|| std::env::var("VICTORY_CARD_STEPS_JOIN").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0))
+    // Under `VICTORY_PC_PIPELINE=1`, coalesce ring-buffer constant reads within
+    // 4 KiB into one `CopyBufferRegion` (run 20261201-165134 recorded 3,342
+    // copies/frame totaling 1,493 KB — 446 B average — with `join_gap = 0`).
+    *GAP.get_or_init(|| {
+        let default = if crate::pc_pipeline::on() { 4096 } else { 0 };
+        std::env::var("VICTORY_CARD_STEPS_JOIN")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(default)
+    })
 }
 
 /// A range of a host copy that steps read, and where it goes in the buffer

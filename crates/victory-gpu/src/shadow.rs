@@ -851,6 +851,20 @@ fn card_room_for(size: u64) -> Option<ID3D12Resource> {
         return None;
     }
     if !reserve_card_copy_bytes(&CARD_BYTES[0], size, most) {
+        static CAP_REFUSED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+        let n = CAP_REFUSED[0].fetch_add(1, Ordering::Relaxed) + 1;
+        let bytes = CAP_REFUSED[1].fetch_add(size, Ordering::Relaxed) + size;
+        if n <= 16 || n.is_multiple_of(64) {
+            tracing::info!(
+                size_kb = size >> 10,
+                held_mb = CARD_BYTES[0].load(Ordering::Relaxed) >> 20,
+                most_mb = most >> 20,
+                refused = n,
+                refused_mb = bytes >> 20,
+                frame = crate::frame::current(),
+                "no card copy for a title buffer: card buffer ceiling reached"
+            );
+        }
         return None;
     }
     // (one made ahead, if it is of that size and one is in store: `crate::ahead`)
