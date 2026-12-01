@@ -15,7 +15,9 @@
 pub(crate) struct DynamicSlots {
     /// Total number of allocatable slots (`0..len`).
     len: u32,
-    /// Next-fit search cursor for small requests (`0..len`, or `0` when `len == 0`).
+    /// Next-fit search cursor for 1-slot root-view requests in `[0, len / 8)`.
+    one_cursor: u32,
+    /// Next-fit search cursor for small requests (`0..len`, or `[len / 8, len / 2)` when segregated).
     cursor: u32,
     /// Top-down search cursor for large contiguous tables (`0..=len`).
     hi_cursor: u32,
@@ -27,10 +29,12 @@ pub(crate) struct DynamicSlots {
     /// Shortest top-down request length that found no contiguous free run since
     /// slots were last given back (`u32::MAX`: none).
     too_long_hi: u32,
-    /// When true (`VICTORY_PC_PIPELINE=1`), requests of `> 8` slots allocate
-    /// top-down from `len` while `<= 8` allocate bottom-up from `0`, preventing
-    /// 1-slot root-view pins across concurrent lists from fragmenting 258-slot
-    /// descriptor tables.
+    /// When true (`VICTORY_PC_PIPELINE=1`), partitions the ring into three zones
+    /// (`0..len/8` for `n == 1` root views, `len/8..len/2` for `2 <= n < 64` small
+    /// and shared tables, and top-down from `len` for `n >= 64` large tables) with
+    /// full-ring spill fallback, so `1..63`-slot pins never march into the upper
+    /// half and fragment 258-slot tables (run 20261201-200308: 799.9 tables/frame
+    /// failed contiguous 258-slot allocation with `0` too-few-free).
     segregated: bool,
     /// Level 0 bitmap: bit `i` is `1` iff slot `i` is taken (or `i >= len`).
     bits: Vec<u64>,
@@ -45,6 +49,7 @@ impl DynamicSlots {
         if len == 0 {
             return Self {
                 len: 0,
+                one_cursor: 0,
                 cursor: 0,
                 hi_cursor: 0,
                 free: 0,
@@ -69,6 +74,7 @@ impl DynamicSlots {
         }
         Self {
             len,
+            one_cursor: 0,
             cursor: 0,
             hi_cursor: len,
             free: len,
@@ -80,10 +86,13 @@ impl DynamicSlots {
         }
     }
 
-    /// Enables bi-directional size segregation (`<= 8` bottom-up, `> 8` top-down).
+    /// Enables three-zone size segregation (`1`, `2..63`, and `>= 64` top-down).
     #[cfg_attr(not(any(windows, test)), allow(dead_code))]
     pub(crate) fn with_segregated(mut self, segregated: bool) -> Self {
         self.segregated = segregated;
+        if segregated && self.len >= 512 {
+            self.cursor = self.len / 8;
+        }
         self
     }
 
@@ -116,6 +125,9 @@ impl DynamicSlots {
         if self.free < n || n >= self.too_long {
             return None;
         }
+        if self.segregated && self.len >= 512 {
+            return self.alloc_segregated_small(n);
+        }
         let len = self.len as usize;
         let cursor = self.cursor as usize;
         let count = n as usize;
@@ -147,29 +159,111 @@ impl DynamicSlots {
         Some(first)
     }
 
-    /// Top-down allocation for contiguous multi-slot descriptor tables (`n > 8`).
+    /// Segregated allocation for `1 <= n < 64` when `self.len >= 512`:
+    /// - `n == 1` wraps inside `[0, len / 8)` before spilling higher.
+    /// - `2 <= n < 64` wraps inside `[len / 8, len / 2)` before spilling to
+    ///   `[0, len / 8)` and finally `[len / 2, len)`.
+    ///
+    /// Keeps the upper half (`len / 2 .. len`) clear for `>= 64`-slot tables.
+    fn alloc_segregated_small(&mut self, n: u32) -> Option<u32> {
+        let len = self.len as usize;
+        let one_end = len / 8;
+        let mid_end = len / 2;
+        let count = n as usize;
+        if count == 1 {
+            let c = (self.one_cursor as usize).min(one_end);
+            let found = self
+                .find_one(c, one_end)
+                .or_else(|| (c > 0).then(|| self.find_one(0, c)).flatten())
+                .or_else(|| self.find_one(one_end, mid_end))
+                .or_else(|| self.find_one(mid_end, len));
+            let Some(first) = found else {
+                self.too_long = 1;
+                return None;
+            };
+            self.set_one(first as usize);
+            self.free -= 1;
+            if (first as usize) < one_end {
+                let next = first + 1;
+                self.one_cursor = if next as usize >= one_end { 0 } else { next };
+            }
+            return Some(first);
+        }
+
+        let c = (self.cursor as usize).clamp(one_end, mid_end);
+        let found = self
+            .find_run(c, mid_end, count)
+            .or_else(|| {
+                (c > one_end).then(|| {
+                    let second_end = c.saturating_add(count - 1).min(mid_end);
+                    self.find_run(one_end, second_end, count)
+                })
+                .flatten()
+            })
+            .or_else(|| {
+                let low_end = one_end.saturating_add(count - 1).min(mid_end);
+                self.find_run(0, low_end, count)
+            })
+            .or_else(|| {
+                let hi_start = mid_end.saturating_sub(count - 1);
+                self.find_run(hi_start, len, count)
+            });
+        let Some(first) = found else {
+            self.too_long = self.too_long.min(n);
+            return None;
+        };
+        self.set_range(first as usize, count);
+        self.free -= n;
+        let next = first + n;
+        self.cursor = if (next as usize) > one_end && (next as usize) < mid_end {
+            next
+        } else {
+            one_end as u32
+        };
+        Some(first)
+    }
+
+    /// Top-down allocation for contiguous large descriptor tables (`n >= 64`):
+    /// wraps within `[len / 2, len)` first so `hi_cursor` does not march down
+    /// into the small-slot lower half while the upper half is free, spilling
+    /// into `[0, len / 2)` only when the upper half has no `n`-slot run.
     fn alloc_top_down(&mut self, n: u32) -> Option<u32> {
         if self.free < n || n >= self.too_long_hi {
             return None;
         }
         let len = self.len as usize;
-        let hi = self.hi_cursor as usize;
+        let mid_start = if self.len >= 512 { len / 2 } else { 0 };
+        let hi = (self.hi_cursor as usize).clamp(mid_start, len);
         let count = n as usize;
-        let found = self.find_run_rev(0, hi, count).or_else(|| {
-            if hi < len {
-                let second_lo = hi.saturating_sub(count - 1);
-                self.find_run_rev(second_lo, len, count)
-            } else {
-                None
-            }
-        });
+        let found = self
+            .find_run_rev(mid_start, hi, count)
+            .or_else(|| {
+                (hi < len)
+                    .then(|| {
+                        let second_lo = hi.saturating_sub(count - 1).max(mid_start);
+                        self.find_run_rev(second_lo, len, count)
+                    })
+                    .flatten()
+            })
+            .or_else(|| {
+                (mid_start > 0)
+                    .then(|| {
+                        let low_hi = mid_start.saturating_add(count - 1).min(len);
+                        self.find_run_rev(0, low_hi, count)
+                    })
+                    .flatten()
+            });
         let Some(first) = found else {
             self.too_long_hi = self.too_long_hi.min(n);
             return None;
         };
         self.set_range(first as usize, count);
         self.free -= n;
-        self.hi_cursor = if first == 0 { self.len } else { first };
+        self.hi_cursor = if (first as usize) > mid_start {
+            first
+        } else {
+            self.len
+        };
         Some(first)
     }
 
@@ -1257,6 +1351,35 @@ mod tests {
         for &(_, _, s1, _) in &temp {
             assert_eq!(seg.release(s1, 1), 1);
         }
+        assert_eq!(seg.free(), CAP);
+
+        // Multi-frame churn with 2..63-slot shared tables + 1-slot root views
+        // (run 20261201-200308: 14,733 draws/frame): small cursors must wrap
+        // inside the lower half and never march into `CAP / 2 .. CAP`.
+        let mut pinned = Vec::new();
+        for frame in 0..40u32 {
+            let mut flight = Vec::new();
+            for i in 0..600u32 {
+                let s1 = seg.alloc(1).expect("1-slot root view");
+                let sm = seg.alloc(24).expect("24-slot shared table");
+                assert!(s1 < CAP / 8, "frame {frame}: 1-slot {s1} left zone 0");
+                assert!((CAP / 8..CAP / 2).contains(&sm), "frame {frame}: 24-slot {sm} left zone 1");
+                if i % 60 == 0 && pinned.len() < 800 {
+                    pinned.push((s1, 1));
+                    pinned.push((sm, 24));
+                } else {
+                    flight.push((s1, 1));
+                    flight.push((sm, 24));
+                }
+            }
+            for _ in 0..200 {
+                let big = seg.alloc(258).expect("258-slot table must never fragment");
+                assert!(big >= CAP / 2, "frame {frame}: 258-slot {big} entered lower half");
+                flight.push((big, 258));
+            }
+            seg.release_batch(flight);
+        }
+        seg.release_batch(pinned);
         assert_eq!(seg.free(), CAP);
     }
 }

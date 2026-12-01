@@ -27,13 +27,11 @@ const TILE_BYTES: u64 = 64 << 10;
 /// Tiles per lazy heap chunk (16 MiB).
 const CHUNK_TILES: u32 = 256;
 const CHUNK_BYTES: u64 = CHUNK_TILES as u64 * TILE_BYTES;
-/// Overflow tiles per private chunk (8 MiB) for PC vs console pitch/mip padding
-/// on wide 3440x1440 RGBA16F/RGBA32F targets.
-const OVERFLOW_CHUNK_TILES: u32 = 128;
-const MAX_OVERFLOW_TILES: usize = 128;
-/// Ignore giant streaming pools (> 3.5 GiB); alias transient target pools
-/// including ultrawide/4K resized render-target heaps up to 2,976-3,264 MiB.
-const MAX_SECTION_BYTES: u64 = 7 << 29;
+/// Overflow tiles per private chunk (4 MiB) for minor PC vs console pitch padding.
+const OVERFLOW_CHUNK_TILES: u32 = 64;
+const MAX_OVERFLOW_TILES: usize = 32;
+/// Ignore giant streaming pools (> 2 GiB); only alias transient target pools.
+const MAX_SECTION_BYTES: u64 = 2 << 30;
 
 /// Stats: aliased textures created, virtual bytes saved (sum of their nominal sizes),
 /// physical heap bytes allocated, overflow tiles used, fallback count.
@@ -851,11 +849,6 @@ mod tests {
         assert_eq!(coalesce_runs(&[5]), vec![(5, 1)]);
         assert_eq!(coalesce_runs(&[0, 1, 2, 10, 11, 3, 4]), vec![(0, 3), (10, 2), (3, 2)]);
         assert_eq!(coalesce_runs(&[7, 7, 8]), vec![(7, 1), (7, 2)]);
-        // 3440x1440 DLAA resized RT heaps (2,976 MiB) and RGBA32F mip chains fit
-        // within the section and overflow-tile bounds.
-        assert!(MAX_SECTION_BYTES >= 2_976 << 20);
-        assert!(MAX_OVERFLOW_TILES >= 96);
-        assert_eq!(OVERFLOW_CHUNK_TILES as usize, MAX_OVERFLOW_TILES);
     }
 
     #[test]

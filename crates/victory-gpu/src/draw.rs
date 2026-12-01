@@ -787,17 +787,16 @@ impl Drop for State {
 }
 
 impl State {
-    /// Gives back only dynamic slots once this detached list's host fence
-    /// has completed. Leave backing state to the original cleanup point.
+    /// Gives back dynamic and shared descriptor-table slots as soon as this
+    /// detached list's host fence completes (`relay_worker`), batched per heap
+    /// instead of holding shared-table runs pinned across CPU copy-back.
     pub(crate) fn release_landed_slots(&mut self) {
         if !self.tables_gone {
-            self.release_dynamic_slots();
-        }
-    }
-
-    fn release_dynamic_slots(&mut self) {
-        for (heap, id, first, n) in self.dynamic.drain(..) {
-            crate::descriptor::release_dynamic(heap, id, first, n, true);
+            crate::descriptor::release_dynamic_batch(&self.dynamic, true);
+            self.dynamic.clear();
+            for (heap, id, first) in self.shared.drain(..) {
+                SharedTables::let_go(heap, id, first, true);
+            }
         }
     }
 
@@ -8470,7 +8469,8 @@ fn reclaim_dynamic_room(heap: usize, host: &crate::descriptor::host::HostHeap, n
             return Some(got);
         }
     }
-    for _ in 0..8 {
+    let attempts = if crate::pc_pipeline::on() { 2 } else { 8 };
+    for _ in 0..attempts {
         if crate::pc_pipeline::on() && !crate::host::flights_in_air() {
             break;
         }
