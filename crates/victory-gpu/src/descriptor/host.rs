@@ -1384,7 +1384,11 @@ fn host_texture_left_out() {
 /// 77.8/108.9/268.7 ms (0 spikes >= 300 ms vs 2).
 pub(crate) fn due_index() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| crate::switch::on("VICTORY_DUE_INDEX"))
+    *ON.get_or_init(|| match std::env::var("VICTORY_DUE_INDEX").ok().as_deref().map(str::trim) {
+        Some("1") => true,
+        Some("0") => false,
+        _ => crate::pc_pipeline::on(),
+    })
 }
 
 /// Which global census bucket (`c[2]`, `c[3]`, `c[5]`) an [`Entry`] contributes

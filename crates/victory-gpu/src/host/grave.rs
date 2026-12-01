@@ -59,57 +59,106 @@ impl Counts {
     }
 }
 
-/// The dropping thread and the way to it. Dropped (in tests), it drops all
-/// it was handed and its thread ends.
+/// The dropping thread(s) and the way to them. Dropped (in tests), they drop
+/// all they were handed and their threads end.
 pub(crate) struct Grave<T: Send + 'static> {
     send: Option<mpsc::Sender<Vec<T>>>,
-    thread: Option<JoinHandle<()>>,
+    threads: Vec<JoinHandle<()>>,
     counts: std::sync::Arc<Counts>,
     most: usize,
 }
 
 impl<T: Send + 'static> Grave<T> {
-    /// The thread, below normal priority: what it drops waits for nothing.
-    /// None when no thread can be made.
+    /// One background thread, below normal priority: what it drops waits for
+    /// nothing. None when no thread can be made.
     pub(crate) fn new(name: &str, most: usize) -> Option<Self> {
+        Self::new_workers(name, most, 1)
+    }
+
+    /// `workers` background threads sharing one queue (`workers >= 1`).
+    /// Run 20261201-005119 retired 58,746 D3D12 objects/frame (111 ms of drop
+    /// work), overflowing one `BELOW_NORMAL` worker past 131,072 (`136,203`)
+    /// and stalling `victory-relay` 23.96 ms/frame dropping COM objects inline.
+    pub(crate) fn new_workers(name: &str, most: usize, workers: usize) -> Option<Self> {
         let (send, receive) = mpsc::channel::<Vec<T>>();
+        let receive = std::sync::Arc::new(Mutex::new(receive));
         let counts = std::sync::Arc::new(Counts::default());
-        let theirs = counts.clone();
-        let label = name.to_owned();
-        let thread = std::thread::Builder::new()
-            .name(name.into())
-            .spawn(move || {
-                #[cfg(windows)]
-                {
-                    use windows_sys::Win32::System::Threading::{
-                        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
-                    };
-                    // SAFETY: this thread's own priority.
-                    unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
-                    // Its frees stay off the cores the frames run on.
-                    crate::cores::keep_off_the_frames_cores(&label);
-                }
-                // Until every sender is gone and all that was sent is dropped.
-                while let Ok(batch) = receive.recv() {
-                    let n = batch.len();
-                    let began = std::time::Instant::now();
-                    drop(batch);
-                    theirs
-                        .dropping_us
-                        .fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
-                    theirs.dropped.fetch_add(n as u64, Ordering::Relaxed);
-                    theirs.batches.fetch_add(1, Ordering::Relaxed);
-                    let mut p = theirs.pending.lock().unwrap_or_else(|e| e.into_inner());
-                    p.0 -= n;
-                    if p.0 == 0 {
-                        theirs.drained.notify_all();
+        let workers = workers.max(1);
+        let mut threads = Vec::with_capacity(workers);
+        for idx in 0..workers {
+            let theirs = counts.clone();
+            let rx = receive.clone();
+            let thread_name = if workers == 1 {
+                name.to_owned()
+            } else {
+                format!("{name}-{idx}")
+            };
+            let label = thread_name.clone();
+            let spawned = std::thread::Builder::new()
+                .name(thread_name)
+                .spawn(move || {
+                    #[cfg(windows)]
+                    let mut boosted = false;
+                    #[cfg(windows)]
+                    {
+                        use windows_sys::Win32::System::Threading::{
+                            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+                        };
+                        // SAFETY: this thread's own priority.
+                        unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
+                        // Its frees stay off the cores the frames run on.
+                        crate::cores::keep_off_the_frames_cores(&label);
                     }
-                }
-            })
-            .ok()?;
+                    // Until every sender is gone and all that was sent is dropped.
+                    loop {
+                        let next = {
+                            let guard = rx.lock().unwrap_or_else(|e| e.into_inner());
+                            guard.recv()
+                        };
+                        let Ok(batch) = next else { break };
+                        #[cfg(windows)]
+                        {
+                            use windows_sys::Win32::System::Threading::{
+                                GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+                                THREAD_PRIORITY_NORMAL,
+                            };
+                            let backlog = theirs.pending.lock().unwrap_or_else(|e| e.into_inner()).0;
+                            if !boosted && backlog > 32_768 {
+                                // SAFETY: this thread's own priority.
+                                unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL) };
+                                boosted = true;
+                            } else if boosted && backlog <= 16_384 {
+                                // SAFETY: this thread's own priority.
+                                unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
+                                boosted = false;
+                            }
+                        }
+                        let n = batch.len();
+                        let began = std::time::Instant::now();
+                        drop(batch);
+                        theirs
+                            .dropping_us
+                            .fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
+                        theirs.dropped.fetch_add(n as u64, Ordering::Relaxed);
+                        theirs.batches.fetch_add(1, Ordering::Relaxed);
+                        let mut p = theirs.pending.lock().unwrap_or_else(|e| e.into_inner());
+                        p.0 -= n;
+                        if p.0 == 0 {
+                            theirs.drained.notify_all();
+                        }
+                    }
+                })
+                .ok();
+            if let Some(handle) = spawned {
+                threads.push(handle);
+            }
+        }
+        if threads.is_empty() {
+            return None;
+        }
         Some(Grave {
             send: Some(send),
-            thread: Some(thread),
+            threads,
             counts,
             most,
         })
@@ -117,6 +166,10 @@ impl<T: Send + 'static> Grave<T> {
 
     pub(crate) fn counts(&self) -> &Counts {
         &self.counts
+    }
+
+    pub(crate) fn most(&self) -> usize {
+        self.most
     }
 
     /// Gives `batch` to the thread to drop; whether it took it. Not when it
@@ -183,9 +236,9 @@ impl<T: Send + 'static> Grave<T> {
 
 impl<T: Send + 'static> Drop for Grave<T> {
     fn drop(&mut self) {
-        // The thread drops what is still on its way, then ends.
+        // The threads drop what is still on its way, then end.
         self.send = None;
-        if let Some(thread) = self.thread.take() {
+        for thread in self.threads.drain(..) {
             let _ = thread.join();
         }
     }

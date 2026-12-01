@@ -4823,6 +4823,92 @@ unsafe fn word_runs_avx2(title: &[u8], held: &[u8]) -> Vec<(usize, usize)> {
     runs
 }
 
+/// Whether GPU-read-only card copies (`!Shadow::written`) coalesce nearby
+/// changed runs into 256-byte blocks bridged across <= 512-byte gaps
+/// (`VICTORY_CARD_COALESCE_RUNS`: on under `VICTORY_PC_PIPELINE=1` unless `0`,
+/// else only with `1`).
+///
+/// Where the bytes are: `title` is the 64 KiB thread-local snapshot read once
+/// from title memory; `held` is the copy's CPU side (`CardCpu::Private` or
+/// `Shared`), read by `host::send` into the submission's upload buffer and
+/// copied to `DEFAULT` VRAM on the GPU. When no GPU shader or GPU copy writes
+/// to the buffer (`!written`), bridging <= 512-byte gaps moves no stale GPU
+/// bytes, turns 30,444 fragmented 4-byte runs / 130,904 scatter pairs per frame
+/// (run 20261201-005119) into contiguous DMA copies, and halves PCIe bytes for
+/// runs <= 256 B that previously went as `[offset, word]` pairs.
+fn coalesce_card_runs() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("VICTORY_CARD_COALESCE_RUNS").ok().as_deref().map(str::trim) {
+        Some("1") => true,
+        Some("0") => false,
+        _ => crate::pc_pipeline::on(),
+    })
+}
+
+/// [`word_runs_and_update`] for GPU-read-only card copies (`!written`): updates
+/// `held` in place and emits 256-byte blocks bridged across <= 512-byte gaps.
+fn word_runs_and_update_coalesced(at: usize, title: &[u8], held: &mut [u8]) -> Vec<(usize, usize)> {
+    const GAP: usize = 512;
+    #[cfg(target_arch = "x86_64")]
+    if at.is_multiple_of(4) && title.len().is_multiple_of(4) && title.len() == held.len() && std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: the processor has AVX2, and the lengths are the same.
+        return unsafe { word_runs_and_update_coalesced_avx2(title, held, GAP) };
+    }
+    let runs = dword_runs(at, title, held, GAP);
+    for &(a, len) in &runs {
+        held[a..a + len].copy_from_slice(&title[a..a + len]);
+    }
+    runs
+}
+
+/// # Safety
+/// AVX2, and two slices of one length, whole words.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn word_runs_and_update_coalesced_avx2(title: &[u8], held: &mut [u8], gap: usize) -> Vec<(usize, usize)> {
+    use std::arch::x86_64::*;
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    let mut push = |from: usize, len: usize| match runs.last_mut() {
+        Some((a, n)) if *a + *n + gap >= from => *n = (from + len) - *a,
+        _ => {
+            if runs.is_empty() {
+                runs.reserve(32);
+            }
+            runs.push((from, len));
+        }
+    };
+    let n = title.len();
+    let mut i = 0;
+    while i + 256 <= n {
+        let mut any = false;
+        for k in 0..8 {
+            // SAFETY: inside both slices (`i + 256 <= n`).
+            unsafe {
+                let tv = _mm256_loadu_si256(title.as_ptr().add(i + 32 * k).cast());
+                let hp = held.as_mut_ptr().add(i + 32 * k).cast();
+                let hv = _mm256_loadu_si256(hp);
+                let same = _mm256_cmpeq_epi32(tv, hv);
+                if _mm256_movemask_ps(_mm256_castsi256_ps(same)) != 0xff {
+                    _mm256_storeu_si256(hp, tv);
+                    any = true;
+                }
+            }
+        }
+        if any {
+            push(i, 256);
+        }
+        i += 256;
+    }
+    while i + 4 <= n {
+        if title[i..i + 4] != held[i..i + 4] {
+            held[i..i + 4].copy_from_slice(&title[i..i + 4]);
+            push(i, 4);
+        }
+        i += 4;
+    }
+    runs
+}
+
 /// Fused single-pass [`word_runs`] + in-place update of `held` from `title`:
 /// writes each differing 32-byte AVX2 chunk into `held` during the compare
 /// pass itself, avoiding a second pass and tens of thousands of tiny
@@ -5228,6 +5314,27 @@ mod merge_tests {
             check(0x1000, &all_diff, &was, &format!("all-differ n={n}"));
             check(0x1000, &was, &was, &format!("none-differ n={n}"));
         }
+    }
+
+    #[test]
+    fn coalesced_card_runs_cover_every_changed_byte_and_merge_gaps() {
+        let was: Vec<u8> = (0..4096).map(|i| (i * 17 + 11) as u8).collect();
+        let mut title = was.clone();
+        // Scattered field writes at +12, +300, and +3200: +12 and +300 lie in
+        // adjacent/nearby 256 B blocks (<= 512 B gap) and coalesce into one DMA
+        // run, while +3200 stays separate and untouched middle pages are skipped.
+        title[12] ^= 0xaa;
+        title[300] ^= 0x55;
+        title[3200] ^= 0x33;
+        let mut held = was.clone();
+        let runs = super::word_runs_and_update_coalesced(0x2000, &title, &mut held);
+        assert_eq!(held, title);
+        assert_eq!(runs.len(), 2, "nearby blocks should coalesce while far blocks stay apart: {runs:?}");
+        let mut rebuilt = was.clone();
+        for &(a, len) in &runs {
+            rebuilt[a..a + len].copy_from_slice(&held[a..a + len]);
+        }
+        assert_eq!(rebuilt, title);
     }
 
     #[test]
@@ -7871,7 +7978,11 @@ impl Shadow {
                     self.changed(at - start, at - start + n);
                     vec![(0, n)]
                 } else {
-                    let runs = word_runs_and_update(at, title, held);
+                    let runs = if !self.written.load(Ordering::Relaxed) && coalesce_card_runs() {
+                        word_runs_and_update_coalesced(at, title, held)
+                    } else {
+                        word_runs_and_update(at, title, held)
+                    };
                     for &(a, len) in &runs {
                         self.changed(at - start + a, at - start + a + len);
                     }

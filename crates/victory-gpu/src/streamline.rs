@@ -1657,8 +1657,32 @@ pub(crate) fn device_made(device: &ID3D12Device) -> Option<ID3D12CommandQueue> {
             log_version(sl, abi::FEATURE_REFLEX, "Reflex");
         }
         // The sleep and the markers are both needed: one without the other
-        // is no Reflex (its guide asks for both, always).
+        // is no Reflex (its guide asks for both, always). Under
+        // `VICTORY_PC_PIPELINE=1` without frame generation, `slReflexSetOptions`
+        // keeps GPU boost clocks high (`REFLEX_LOW_LATENCY_WITH_BOOST`) while
+        // `VICTORY_REFLEX_NO_SLEEP` (on unless `0`) skips `slReflexSleep` and
+        // per-frame token serialization, which slept title threads 20.3-37.2 ms
+        // and waited up to 57.7 ms on `TOKENS` in run 20261201-005119.
+        let no_sleep = !plan.framegen
+            && match std::env::var("VICTORY_REFLEX_NO_SLEEP").ok().as_deref().map(str::trim) {
+                Some("1") => true,
+                Some("0") => false,
+                _ => crate::pc_pipeline::on(),
+            };
         match (functions.reflex_set_options, functions.reflex_sleep, functions.pcl_set_marker) {
+            (Some(set_options), _, _) if no_sleep => {
+                if !reflex_set {
+                    let options = reflex_options(mode.sl_mode());
+                    // SAFETY: filled options; nothing else calls the library yet.
+                    let code = unsafe { set_options(&options) };
+                    tracing::info!(
+                        code,
+                        result = abi::result_name(code),
+                        mode = mode.name(),
+                        "Streamline: Reflex boost options set without CPU sleep or token waits (VICTORY_REFLEX_NO_SLEEP)"
+                    );
+                }
+            }
             (Some(set_options), Some(_), Some(_)) => {
                 // The guide: the options are set at least once.
                 if !reflex_set {

@@ -32,7 +32,8 @@ const SHORT: usize = 256;
 
 /// Whether a run of `len` bytes at offset `at` of a copy goes as pairs.
 fn short(at: usize, len: usize) -> bool {
-    len <= SHORT && at.is_multiple_of(4) && len.is_multiple_of(4)
+    let limit = if crate::pc_pipeline::on() { 64 } else { SHORT };
+    len <= limit && at.is_multiple_of(4) && len.is_multiple_of(4)
 }
 
 /// Whether a run of `len` bytes at offset `at` of a copy in the card's memory
@@ -303,7 +304,11 @@ pub(super) struct Own {
 /// recorded).
 fn beside() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| crate::switch::on("VICTORY_SEND_BESIDE"))
+    *ON.get_or_init(|| match std::env::var("VICTORY_SEND_BESIDE").ok().as_deref().map(str::trim) {
+        Some("1") => true,
+        Some("0") => false,
+        _ => crate::pc_pipeline::on(),
+    })
 }
 
 /// Runs whose pairs are one piece of work.

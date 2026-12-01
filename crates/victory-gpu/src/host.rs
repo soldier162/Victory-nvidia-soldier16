@@ -728,6 +728,21 @@ pub(crate) fn ram_idle_ms(avail_phys: Option<u64>) -> u64 {
         (Some(a), Some(b)) => Some(a.min(b)),
         (a, b) => a.or(b),
     };
+    if crate::pc_pipeline::on()
+        && let Some(avail) = effective
+    {
+        // Run 20261201-005119: 691 L0 windows (4,280 MB) + 2,273 MB of private
+        // CPU mirrors drove a 32 GB PC down to 44 MB of free physical RAM while
+        // `ram_idle_for` still held idle windows for 2 to 10 s. Reclaim unreferenced
+        // L0 windows faster under 8 GiB free so the OS never pages upload rings.
+        const GIB: u64 = 1024 * 1024 * 1024;
+        if avail < 3 * GIB {
+            return 1_000;
+        }
+        if avail < 8 * GIB {
+            return 3_000;
+        }
+    }
     ram_idle_for(effective, keep_freed() && !crate::residency::limited_host_ram())
 }
 
@@ -1096,7 +1111,11 @@ fn grave() -> Option<&'static grave::Grave<Retired>> {
     static GRAVE: OnceLock<Option<grave::Grave<Retired>>> = OnceLock::new();
     GRAVE
         .get_or_init(|| {
-            let made = grave::Grave::new("victory-bury", grave::MOST);
+            let made = if crate::pc_pipeline::on() {
+                grave::Grave::new_workers("victory-bury", 1 << 19, 2)
+            } else {
+                grave::Grave::new("victory-bury", grave::MOST)
+            };
             if made.is_none() {
                 tracing::warn!("no thread to drop retired objects: the thread that buries them drops them");
             }
@@ -1123,7 +1142,7 @@ fn graveyard(frames: f64) -> String {
         "what landed submissions let go (VICTORY_BURY_ASIDE={}): {dropped:.0} objects dropped by the thread of its own in {batches:.1} \n         batches, {:.2} ms, {now} waiting for it now and at most {most} (it is behind past {}: the thread that buries then drops \n         them, {behind:.0} objects)",
         u8::from(aside),
         us / 1000.0,
-        grave::MOST,
+        grave.most(),
     )
 }
 

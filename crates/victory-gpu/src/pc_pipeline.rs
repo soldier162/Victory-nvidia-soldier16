@@ -114,22 +114,23 @@ impl VramPlan {
                 rt_arena_reserve_bytes: if rt_native { 1_024 * MIB } else { 0 },
             },
             // 10-12 GB cards (DXGI budget ~9,977-11,175 MiB):
-            // without RT, keeping 384 MiB below DXGI budget and capping streamed
-            // textures at 2,944 MiB prevents WDDM PCIe paging (measured in run
-            // 20261130-224617 where 4,667 MB of textures pushed card usage to
-            // 10,037 MB over a 9,977 MB budget), while a 256 KiB buffer floor
-            // skips ~2,900 tiny CPU-streamed constant buffers from `CARDED` and
-            // leaves 2,304 MiB in `DEFAULT` VRAM for active 4 MiB world windows.
+            // without RT, keeping 768 MiB below DXGI budget and capping streamed
+            // textures at 2,304 MiB prevents WDDM PCIe paging and upload-ring
+            // stalls (run 20261201-005119 hit 9,693 of 10,059 MB at a 384 MiB
+            // margin, stalling `card_before` 22.2 ms and texture sweeps 130.9 ms),
+            // while a 256 KiB buffer floor skips ~2,900 tiny CPU-streamed constant
+            // buffers from `CARDED` and leaves 2,048 MiB in `DEFAULT` VRAM for
+            // active 4 MiB world windows.
             VramTier::Mid12Gb => Self {
                 tier,
-                whole_card_margin_bytes: if rt_native { 640 * MIB } else { 384 * MIB },
-                soft_texture_bytes: if rt_native { 2_240 * MIB } else { 2_944 * MIB },
-                soft_idle_ms: if rt_native { 3_000 } else { 5_000 },
+                whole_card_margin_bytes: 768 * MIB,
+                soft_texture_bytes: if rt_native { 2_048 * MIB } else { 2_304 * MIB },
+                soft_idle_ms: if rt_native { 3_000 } else { 4_000 },
                 card_buffers_min_kb: if rt_native { 64 } else { 256 },
                 card_buffers_max_mb: if rt_native { 1_280 } else { 1_408 },
-                window_card_mb: if rt_native { 512 } else { 2_304 },
-                window_card_percent: if rt_native { 85 } else { 93 },
-                window_idle_ms: 12_000,
+                window_card_mb: if rt_native { 512 } else { 2_048 },
+                window_card_percent: if rt_native { 85 } else { 90 },
+                window_idle_ms: 8_000,
                 rt_arena_reserve_bytes: if rt_native { 1_280 * MIB } else { 0 },
             },
             VramTier::High16Gb => Self {
@@ -324,27 +325,27 @@ mod tests {
         // RTX 5070 / 4070 SUPER class (~10,180-11,200 MiB DXGI budget).
         let p12_rt = VramPlan::for_budget(10_437 * MIB, true);
         assert_eq!(p12_rt.tier, VramTier::Mid12Gb);
-        assert_eq!(p12_rt.whole_card_margin_bytes, 640 * MIB);
-        assert_eq!(p12_rt.soft_texture_bytes, 2_240 * MIB);
+        assert_eq!(p12_rt.whole_card_margin_bytes, 768 * MIB);
+        assert_eq!(p12_rt.soft_texture_bytes, 2_048 * MIB);
         assert_eq!(p12_rt.soft_idle_ms, 3_000);
         assert_eq!(p12_rt.card_buffers_min_kb, 64);
         assert_eq!(p12_rt.card_buffers_max_mb, 1_280);
         assert_eq!(p12_rt.window_card_mb, 512);
         assert_eq!(p12_rt.window_card_percent, 85);
-        assert_eq!(p12_rt.window_idle_ms, 12_000);
+        assert_eq!(p12_rt.window_idle_ms, 8_000);
         assert_eq!(p12_rt.rt_arena_reserve_bytes, 1_280 * MIB);
 
         let p12_no_rt = VramPlan::for_budget(10_183 * MIB, false);
         assert_eq!(p12_no_rt.tier, VramTier::Mid12Gb);
         assert_eq!(p12_no_rt.rt_arena_reserve_bytes, 0);
-        assert_eq!(p12_no_rt.whole_card_margin_bytes, 384 * MIB);
-        assert_eq!(p12_no_rt.soft_texture_bytes, 2_944 * MIB);
-        assert_eq!(p12_no_rt.soft_idle_ms, 5_000);
+        assert_eq!(p12_no_rt.whole_card_margin_bytes, 768 * MIB);
+        assert_eq!(p12_no_rt.soft_texture_bytes, 2_304 * MIB);
+        assert_eq!(p12_no_rt.soft_idle_ms, 4_000);
         assert_eq!(p12_no_rt.card_buffers_min_kb, 256);
         assert_eq!(p12_no_rt.card_buffers_max_mb, 1_408);
-        assert_eq!(p12_no_rt.window_card_mb, 2_304);
-        assert_eq!(p12_no_rt.window_card_percent, 93);
-        assert_eq!(p12_no_rt.window_idle_ms, 12_000);
+        assert_eq!(p12_no_rt.window_card_mb, 2_048);
+        assert_eq!(p12_no_rt.window_card_percent, 90);
+        assert_eq!(p12_no_rt.window_idle_ms, 8_000);
 
         let p16_rt = VramPlan::for_budget(15_200 * MIB, true);
         assert_eq!(p16_rt.tier, VramTier::High16Gb);

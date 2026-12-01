@@ -2057,6 +2057,21 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
     if let Some(limit) = limit {
         return filled < limit;
     }
+    if let Some([budget, used, ..]) = memory
+        && let Some(plan) = crate::pc_pipeline::vram_plan(Some(budget), crate::shadow::rt_arenas_on())
+    {
+        // Under `VICTORY_PC_PIPELINE=1`, active world windows (`WINDOW_CARD_BYTES`)
+        // intentionally occupy `DEFAULT` VRAM past legacy `room_line` (80-86%),
+        // while `texture_floor_bytes` (3 GiB) previously bypassed `used < budget`
+        // and pushed total card usage to 9,693 of 10,059 MB (run 20261201-005119).
+        // Admit new streamed textures up to `soft_texture_bytes + 384 MiB` so long
+        // as whole-card usage stays `whole_card_margin_bytes` below live `budget`.
+        let hard_cap = plan.soft_texture_bytes.saturating_add(384 << 20);
+        let effective_used = used.saturating_sub(crate::pool::texture_room().min(256 << 20));
+        return filled < hard_cap
+            && effective_used < budget.saturating_sub(plan.whole_card_margin_bytes)
+            && !real_budget_blocks(true, budget, used);
+    }
     let mut floor = texture_floor_bytes(memory.map(|[budget, ..]| budget));
     if crate::shadow::arena_room_kept() > 0
         && let Some([budget, ..]) = memory
@@ -2990,11 +3005,23 @@ pub(crate) fn let_go_idle() {
         // A flush takes every copy idle that long, whatever the line says.
         _ if flush != 0 => (flush_idle_ms(flush).0, u64::MAX),
         Some([budget, used, ..]) if keep => {
-            let used = used.saturating_sub(crate::pool::texture_room())
-                + crate::shadow::card_room_kept()
-                + targets_room_kept(memory);
-            let line = room_line(budget).saturating_sub(face_headroom_bytes());
-            crate::host::vram_keep_below(budget, used, line)
+            if let Some(plan) = crate::pc_pipeline::vram_plan(Some(budget), crate::shadow::rt_arenas_on()) {
+                // Under `VICTORY_PC_PIPELINE=1`, `soft_rule` below trims streamed
+                // textures above `soft_texture_bytes`, while active 4 MiB world
+                // windows intentionally occupy `DEFAULT` VRAM past legacy `room_line`
+                // (80%). Comparing whole-card `used` against `budget - margin` avoids
+                // 100,000-entry sort sweeps (65 sweeps at 130.9 ms avg / 1,056 ms max
+                // in run 20261201-005119) when textures are already under budget.
+                let used = used.saturating_sub(crate::pool::texture_room());
+                let line = budget.saturating_sub(plan.whole_card_margin_bytes);
+                crate::host::vram_keep_below(budget, used, line)
+            } else {
+                let used = used.saturating_sub(crate::pool::texture_room())
+                    + crate::shadow::card_room_kept()
+                    + targets_room_kept(memory);
+                let line = room_line(budget).saturating_sub(face_headroom_bytes());
+                crate::host::vram_keep_below(budget, used, line)
+            }
         }
         _ => (crate::host::vram_idle_ms(memory), u64::MAX),
     };
@@ -3691,12 +3718,22 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
         return (0, 0);
     }
     static EVICTING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    static LAST_DRY_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    if !forced {
+        let last_dry = LAST_DRY_MS.load(Relaxed);
+        if last_dry != 0 && now_ms < last_dry.saturating_add(3_000) {
+            return (0, 0);
+        }
+    }
     let need = match settings {
         _ if forced => u64::MAX,
         Some(((high, low, cap), [budget, used, ..])) => {
-            let room_eff = room_line(budget).saturating_sub(face_headroom_bytes());
+            let room_eff = match crate::pc_pipeline::vram_plan(Some(budget), crate::shadow::rt_arenas_on()) {
+                Some(plan) => budget.saturating_sub(plan.whole_card_margin_bytes),
+                None => room_line(budget).saturating_sub(face_headroom_bytes()),
+            };
             let line_pct = (room_eff * 100 / budget.max(1)).clamp(50, 97);
-            let high = high.min(line_pct);
+            let high = if crate::pc_pipeline::on() { line_pct } else { high.min(line_pct) };
             let low = low.min(high.saturating_sub(6).max(40));
             let used = used.saturating_sub(crate::pool::texture_room());
             let cap = if over_budget { cap.max(768 << 20) } else { cap };
@@ -3714,36 +3751,49 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
     let Some(cutoff) = cutoff else {
         return (0, 0);
     };
-    // Held to the end: a texture leaves the table before it is freed, under
-    // this lock (`Drop for Resource`).
-    let all = textures();
+    // Chunked walk under `sweep_async` so the global `TEXTURES` mutex is not
+    // held across 38,000+ inner `made` locks (run 20261201-005119: 38,637 idle
+    // textures scanned, 31,540 pinned by bindless index, 0 MB freed).
+    let chunk = if crate::host::sweep_async() { SWEEP_SCAN_CHUNK } else { usize::MAX };
     let mut copies = Vec::new();
     let mut raws = std::collections::HashMap::new();
     let protect_ms = if over_budget { 10_000 } else { PROTECT_MS };
-    for &at in all.iter() {
-        // SAFETY: as in `let_go_idle`.
-        let r = unsafe { &*(at as *const Resource) };
-        if !fills(&r.desc) || crate::texture::host_wrote(at) {
-            continue;
-        }
-        let back = r.host.slot_returned.load(Relaxed);
-        if flush != FLUSH_HARD && back != 0 && !crate::host::long_ago(back, protect_ms, 0) {
-            continue;
-        }
-        let stamp = r.host.used.load(Relaxed);
-        if stamp == 0 || !crate::host::long_ago(stamp, evict_idle_ms, frames) {
-            continue;
-        }
-        let made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((host, _)) = made.as_ref()
-            && std::sync::Arc::strong_count(host) == 1
-        {
-            copies.push((at, stamp & 0xffff_ffff, host.bytes));
-            raws.insert(windows::core::Interface::as_raw(&host.texture) as usize, at);
-        }
-    }
-    drop(all);
+    walk_table(
+        &TEXTURES,
+        0,
+        usize::MAX,
+        chunk,
+        |at| {
+            // SAFETY: `at` is inside `TEXTURES` under the chunk lock held by `walk_table`.
+            let r = unsafe { &*(at as *const Resource) };
+            if !fills(&r.desc) || crate::texture::host_wrote(at) {
+                return None::<()>;
+            }
+            let back = r.host.slot_returned.load(Relaxed);
+            if flush != FLUSH_HARD && back != 0 && !crate::host::long_ago(back, protect_ms, 0) {
+                return None;
+            }
+            let stamp = r.host.used.load(Relaxed);
+            if stamp == 0 || !crate::host::long_ago(stamp, evict_idle_ms, frames) {
+                return None;
+            }
+            let Ok(made) = r.host.made.try_lock() else {
+                return None;
+            };
+            if let Some((host, _)) = made.as_ref()
+                && std::sync::Arc::strong_count(host) == 1
+            {
+                copies.push((at, stamp & 0xffff_ffff, host.bytes));
+                raws.insert(windows::core::Interface::as_raw(&host.texture) as usize, at);
+            }
+            None
+        },
+        drop,
+    );
     if copies.is_empty() {
+        if !forced {
+            LAST_DRY_MS.store(now_ms.max(1), Relaxed);
+        }
         return (0, 0);
     }
     let (slots, kept, blocked, cold) = crate::descriptor::evictable_slots(&raws, frame, cutoff);
@@ -3818,6 +3868,9 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
             }
             None => {}
         }
+    }
+    if !forced && bytes < (4 << 20) {
+        LAST_DRY_MS.store(now_ms.max(1), Relaxed);
     }
     if n > 0 {
         crate::host::trail(|| format!("sweep: {n} host copies let go with their slots under pressure ({} KiB)", bytes >> 10));
