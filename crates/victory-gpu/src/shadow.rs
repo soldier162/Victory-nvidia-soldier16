@@ -93,6 +93,11 @@ pub(crate) struct Shadow {
     unsized_asks: AtomicU64,
     /// Whether shaders were ever declared to write it.
     written: std::sync::atomic::AtomicBool,
+    /// Per-64-KiB-block bitmask of GPU writes (`0..63` for `[0..4 MiB)`, bit 63
+    /// covering `>= 63 * 64 KiB`), so a single small UAV write inside a 4 MiB
+    /// window does not disable 4 KiB page diffing or 256 B DMA coalescing on
+    /// the remaining 63 untouched blocks.
+    written_blocks: AtomicU64,
     /// A number no other copy has had. Its address is no name for a copy:
     /// one let go and another made may share it.
     id: u64,
@@ -625,7 +630,7 @@ pub(crate) fn window_room_kept() -> u64 {
     // At most 1.5 GiB is kept: on a 12 GB card the render targets, the copies of title buffers
     // and the rest held 4.8 GB in run 20261130-235705, which leaves about 4.6 GB under the
     // plan's margin for textures and windows together (2.9 GB of textures by the plan).
-    window_card_most().min(768 << 20).saturating_sub(WINDOW_CARD_BYTES.load(Ordering::Relaxed))
+    window_card_most().min(1536 << 20).saturating_sub(WINDOW_CARD_BYTES.load(Ordering::Relaxed))
 }
 
 /// The copies in the card's memory, and with [`find_copied`] the same
@@ -1173,10 +1178,9 @@ fn card_late() -> u32 {
     static FRAMES: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *FRAMES.get_or_init(|| {
         match std::env::var("VICTORY_CARD_WINDOWS_LATE").ok().as_deref().map(str::trim) {
-            Some("0") => 0,
+            Some("0") | None => 0,
             Some("1") => 2,
             Some(s) => s.parse::<u32>().unwrap_or(0),
-            None => if crate::pc_pipeline::on() { 3 } else { 0 },
         }
     })
 }
@@ -5345,6 +5349,17 @@ mod merge_tests {
     }
 
     #[test]
+    fn blocks_mask_marks_only_touched_64k_blocks_and_clamps_tail() {
+        let p = super::PAGE as u64;
+        assert_eq!(super::Shadow::blocks_mask(0, 0), 0);
+        assert_eq!(super::Shadow::blocks_mask(0x100, 64), 1);
+        assert_eq!(super::Shadow::blocks_mask(p - 4, 8), 0b11);
+        assert_eq!(super::Shadow::blocks_mask(5 * p, 2 * p), 0b11 << 5);
+        assert_eq!(super::Shadow::blocks_mask(63 * p, 16 * p), 1u64 << 63);
+        assert_eq!(super::Shadow::blocks_mask(0, 64 * p), u64::MAX);
+    }
+
+    #[test]
     fn changed_runs_are_exactly_the_bytes_that_differ() {
         let was: Vec<u8> = (0..300u32).map(|i| (i * 13 + 5) as u8).collect();
         for changes in [vec![], vec![0], vec![299], vec![7, 8, 9], vec![7, 9], vec![15, 16, 17, 23, 24, 64, 65, 66, 67, 68, 69, 70, 71, 72, 298, 299]] {
@@ -6566,6 +6581,7 @@ impl Shadow {
             asked: [AtomicU64::new(u64::MAX), AtomicU64::new(0)],
             unsized_asks: AtomicU64::new(0),
             written: Default::default(),
+            written_blocks: Default::default(),
             id: {
                 static NEXT: AtomicU64 = AtomicU64::new(1);
                 NEXT.fetch_add(1, Ordering::Relaxed)
@@ -6631,12 +6647,13 @@ impl Shadow {
         if (self.card.is_some() && wc_no_back_cutoff().is_some_and(|min| self.len >= min) || self.mapped && !self.window)
             && self.write_combined()
         {
-            self.written.store(true, Ordering::Relaxed);
-            WC_LEFT.fetch_add(len.min(self.left(address)), Ordering::Relaxed);
+            let clipped = len.min(self.left(address));
+            self.mark_written_range(address, clipped);
+            WC_LEFT.fetch_add(clipped, Ordering::Relaxed);
             return;
         }
-        self.written.store(true, Ordering::Relaxed);
         let len = len.min(self.left(address));
+        self.mark_written_range(address, len);
         // sizes written early on the cpu stay: a late submission's copy-back would put an older
         // structure's size over a newer one's (VICTORY_BVH_SIZE_EARLY, `crate::memory::structure_size_early`).
         if crate::memory::structure_sizes_early()
@@ -6648,6 +6665,39 @@ impl Shadow {
             return;
         }
         list.defer_gpu_write(self, address as usize, len as usize);
+    }
+
+    /// Bitmask of 64 KiB [`PAGE`] blocks touched by `[offset, offset + len)`
+    /// inside a shadow (bit 63 covering all offsets `>= 63 * 64 KiB`).
+    #[inline]
+    fn blocks_mask(offset: u64, len: u64) -> u64 {
+        if len == 0 {
+            return 0;
+        }
+        let first = (offset / PAGE as u64).min(63) as u32;
+        let last = ((offset.saturating_add(len) - 1) / PAGE as u64).min(63) as u32;
+        let count = last - first + 1;
+        if count >= 64 { u64::MAX } else { ((1u64 << count) - 1) << first }
+    }
+
+    #[inline]
+    fn mark_written_range(&self, address: u64, len: u64) {
+        self.written.store(true, Ordering::Relaxed);
+        let mask = Self::blocks_mask(address.saturating_sub(self.start), len);
+        if mask != 0 {
+            self.written_blocks.fetch_or(mask, Ordering::Relaxed);
+        }
+    }
+
+    /// Whether no GPU write was ever declared inside title range `[from, to)`.
+    #[inline]
+    fn range_unwritten(&self, from: usize, to: usize) -> bool {
+        if !self.written.load(Ordering::Relaxed) || to <= from {
+            return true;
+        }
+        let off = from.saturating_sub(self.start as usize) as u64;
+        let mask = Self::blocks_mask(off, (to - from) as u64);
+        (self.written_blocks.load(Ordering::Relaxed) & mask) == 0
     }
 
     /// Shaders of `list` may write `[address, address + len)` through an
@@ -6663,8 +6713,9 @@ impl Shadow {
         if (self.card.is_some() && wc_no_back() && self.len >= wc_no_back_min() || self.mapped && !self.window)
             && self.write_combined()
         {
-            self.written.store(true, Ordering::Relaxed);
-            WC_LEFT.fetch_add(len.min(self.left(address)), Ordering::Relaxed);
+            let clipped = len.min(self.left(address));
+            self.mark_written_range(address, clipped);
+            WC_LEFT.fetch_add(clipped, Ordering::Relaxed);
             return;
         }
         let len = len.min(self.left(address));
@@ -6692,8 +6743,8 @@ impl Shadow {
                 }
             }
             if !ranges.is_empty() {
-                self.written.store(true, Ordering::Relaxed);
                 for (a, b) in ranges {
+                    self.mark_written_range(a, b - a);
                     #[cfg(feature = "diagnostics")]
                     crate::host::wide_write(a, b - a, pipeline);
                     list.defer_gpu_write(self, a as usize, (b - a) as usize);
@@ -6701,7 +6752,7 @@ impl Shadow {
             }
             return;
         }
-        self.written.store(true, Ordering::Relaxed);
+        self.mark_written_range(address, len);
         #[cfg(feature = "diagnostics")]
         crate::host::wide_write(address, len, pipeline);
         list.defer_gpu_write(self, address as usize, len as usize);
@@ -8025,7 +8076,7 @@ impl Shadow {
                     self.changed(at - start, at - start + n);
                     vec![(0, n)]
                 } else {
-                    let runs = if !self.written.load(Ordering::Relaxed) && coalesce_card_runs() {
+                    let runs = if self.range_unwritten(at, at + n) && coalesce_card_runs() {
                         word_runs_and_update_coalesced(at, title, held)
                     } else {
                         word_runs_and_update(at, title, held)
@@ -8054,16 +8105,9 @@ impl Shadow {
     /// Whether a refresh of pages the copy held before compares them a 4 KiB
     /// page at a time and puts in only those that differ
     /// ([`Shadow::copy_changed_pages`]): `VICTORY_REFRESH_COMPARE` (on under
-    /// `VICTORY_PC_PIPELINE=1` unless `0`, else only with `1`), for a copy
-    /// whose CPU side holds what the title last had there: shaders never
-    /// declared a write to it, it is not the title's own memory, and its CPU
-    /// side is cached memory (not a card buffer the CPU maps, whose reads are
-    /// uncached).
-    ///
-    /// Why: the guards tell writes by 64 KiB block. In run 20261130-224617 a
-    /// refresh copied 65 to 100 MB a frame in 1,200 to 1,500 runs, and of the
-    /// rewritten pages sampled 75 to 87 % held what the copy held already;
-    /// each of those bytes was written again and sent up to the card again.
+    /// `VICTORY_PC_PIPELINE=1` unless `0`, else only with `1`), for any 64 KiB
+    /// block of the copy whose CPU side holds what the title last had there
+    /// ([`Shadow::range_unwritten`]), is not in place, and has cached CPU memory.
     fn compares_pages(&self) -> bool {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let on = *ON.get_or_init(|| match std::env::var("VICTORY_REFRESH_COMPARE").ok().as_deref().map(str::trim) {
@@ -8071,7 +8115,7 @@ impl Shadow {
             Some("0") => false,
             _ => crate::pc_pipeline::on(),
         });
-        on && !self.written.load(Ordering::Relaxed)
+        on && self.written_blocks.load(Ordering::Relaxed) != u64::MAX
             && !self.mapped
             && self.place.is_none()
             && !self.data.is_null()
@@ -8080,10 +8124,10 @@ impl Shadow {
 
     /// [`Shadow::copy`] for pages the copy held before ([`Shadow::compares_pages`]).
     /// Where the bytes are: title memory is read once, 64 KiB at a time, into a
-    /// buffer of this thread's (it stays in the cache); each 4 KiB page of it is
-    /// compared with the copy's CPU side, and only a page that differs is
-    /// written there and marked for the card. A page that is the same moves no
-    /// byte at all, to the copy or over the bus.
+    /// buffer of this thread's (it stays in the cache); each 4 KiB page of an
+    /// unwritten 64 KiB block is compared with the copy's CPU side, and only a
+    /// page that differs is written there and marked for the card. Any 64 KiB
+    /// block touched by a GPU write falls back to [`Shadow::copy`].
     fn copy_changed_pages(&self, from: usize, to: usize) -> usize {
         thread_local! {
             static TITLE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -8106,6 +8150,12 @@ impl Shadow {
             };
             while at < to {
                 let n = (PAGE - at % PAGE).min(to - at);
+                if !self.range_unwritten(at, at + n) {
+                    mark(&mut run);
+                    self.copy(at, at + n);
+                    at += n;
+                    continue;
+                }
                 let chunk = &mut title[..n];
                 // (Pages that are not there read as zeros.)
                 crate::host::copy_mapped(chunk.as_mut_ptr(), at as *const u8, n, false);

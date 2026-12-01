@@ -181,9 +181,15 @@ impl DeadRtPolicy {
     fn current() -> Self {
         static POLICY: OnceLock<DeadRtPolicy> = OnceLock::new();
         *POLICY.get_or_init(|| {
+            let skip_dead_var = std::env::var_os("VICTORY_RT_SKIP_DEAD");
+            let skip_dead_eff = match skip_dead_var.as_deref() {
+                Some(v) => Some(v),
+                None if crate::pc_pipeline::on() => Some(std::ffi::OsStr::new("1")),
+                None => None,
+            };
             let policy = Self::from_env(
                 std::env::var_os("VICTORY_BVH_BUILDER").as_deref(),
-                std::env::var_os("VICTORY_RT_SKIP_DEAD").as_deref(),
+                skip_dead_eff,
                 std::env::var_os("VICTORY_RT_SKIP_GATHER_COPY").as_deref(),
             );
             if policy.skip_dead || policy.skip_gather_copy {
@@ -264,8 +270,11 @@ const WATER_LIGHT: [&str; 2] = ["5dc3b25986622949", "6f225b641c5b0708"];
 
 fn water_light_left_out(shaders: &[Arc<Shader>]) -> bool {
     static ASKED: OnceLock<bool> = OnceLock::new();
-    *ASKED.get_or_init(|| std::env::var_os("VICTORY_WATER_LIGHT").is_some_and(|v| v == "0"))
-        && victory_shader::emit::host_settings()[0] == 32
+    *ASKED.get_or_init(|| match std::env::var("VICTORY_WATER_LIGHT").ok().as_deref().map(str::trim) {
+        Some("0") => true,
+        Some("1") => false,
+        _ => crate::pc_pipeline::on(),
+    }) && victory_shader::emit::host_settings()[0] == 32
         && shaders.iter().any(|s| WATER_LIGHT.iter().any(|h| s.is(h)))
 }
 

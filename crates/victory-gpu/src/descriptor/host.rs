@@ -2954,6 +2954,7 @@ fn dynamic_slots_override() -> Option<u32> {
         std::env::var("VICTORY_DYNAMIC_SLOTS")
             .ok()
             .and_then(|v| v.trim().parse().ok())
+            .or_else(|| crate::pc_pipeline::on().then_some(PORTABLE_DYNAMIC_CAP))
     })
 }
 
