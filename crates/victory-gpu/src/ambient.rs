@@ -288,13 +288,7 @@ fn specular() -> Option<Specular> {
 /// it: shortcut, no albedo to tell the two apart.
 fn once() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        if crate::pc_pipeline::on() {
-            std::env::var_os("VICTORY_AMBIENT_ONCE").is_none_or(|v| v != "0")
-        } else {
-            std::env::var_os("VICTORY_AMBIENT_ONCE").is_some_and(|v| v == "1")
-        }
-    })
+    *ON.get_or_init(|| std::env::var_os("VICTORY_AMBIENT_ONCE").is_some_and(|v| v == "1"))
 }
 
 /// Bounds blown-out sunlit windows and single-pixel screen-probe outliers in
@@ -413,10 +407,10 @@ void keep(uint3 at : SV_DispatchThreadID) {
         float3 c = max(radiance[p], 0.0);
         c = any(isnan(c)) || any(isinf(c)) ? 0.0 : c;
         // Lamps and glints count, but not for everything; under `indoor_guard`
-        // (bit 1 of `chroma_scrub`), soft-shoulder blown-out sunlit windows so
-        // a 20-luminance opening does not flood a 0.04-luminance room.
+        // (bit 1 of `chroma_scrub`), soft-shoulder extreme window bloom at 6.0
+        // so daytime rooms stay naturally lit without 20+ sky-laser blowout.
         float luma = dot(c, LUMA);
-        c /= (chroma_scrub & 2u) != 0 ? (1.0 + luma / 2.5) : max(1.0, luma / 20.0);
+        c /= (chroma_scrub & 2u) != 0 ? (1.0 + luma / 6.0) : max(1.0, luma / 20.0);
         // Not the stand-in's own light, reflected (`once`).
         float4 share = cells[SHARES + (at.y * CX + at.x) * 25 + y * 5 + x];
         sum += once > 0.0 && share.y > 0.0 ? c * saturate(share.x) : c;
@@ -430,7 +424,7 @@ void mean() {
     float wsum = 0;
     for (uint i = 0; i < CELLS; i++) {
         float3 ci = cells[i].rgb;
-        float w = (chroma_scrub & 2u) != 0 ? rcp(0.08 + dot(ci, LUMA)) : 1.0;
+        float w = (chroma_scrub & 2u) != 0 ? rcp(0.35 + dot(ci, LUMA)) : 1.0;
         sum += ci * w;
         wsum += w;
     }
@@ -451,7 +445,7 @@ void clamp_radiance(uint3 at : SV_DispatchThreadID) {
     if (at.x >= w || at.y >= h) return;
     float3 c = radiance[at.xy];
     c = any(isnan(c)) || any(isinf(c)) ? 0.0 : max(c, 0.0);
-    float cap = max(dot(cells[CELLS].rgb, LUMA) * 10.0, 0.5);
+    float cap = max(dot(cells[CELLS].rgb, LUMA) * 6.0, 1.0);
     float has = dot(c, LUMA);
     if (has > cap) radiance[at.xy] = c * (cap / has);
 }
@@ -474,7 +468,7 @@ void gather(uint3 at : SV_DispatchThreadID) {
     float2 size = float2(width, height);
     float3 p = seen(int2((float2(at.xy) + 0.5) * size / float2(PX, PY)), size);
     float r2 = 0.25 + 0.0025 * p.z * p.z;
-    float room_cap = max(dot(cells[CELLS].rgb, LUMA) * 6.0, 0.12);
+    float room_cap = max(dot(cells[CELLS].rgb, LUMA) * 8.0, 0.8);
     float whole = 0;
     float3 toward = 0, light = 0, red = 0, green = 0, blue = 0;
     for (uint i = 0; i < CELLS; i++) {
@@ -572,8 +566,15 @@ void reflect_light(uint3 at : SV_DispatchThreadID) {
     // Radiance from the first moments: three times the direction's share
     // for an even spread of directions, a little less for a smooth image.
     float3 found = all + 2.0 * float3(dot(sr.xyz, ray), dot(sg.xyz, ray), dot(sb.xyz, ray)) / sum;
-    found = clamp(found, 0.1 * all, 3.0 * all);
-    found = lerp(found, cells[CELLS].rgb, 0.2) * level;
+    if ((chroma_scrub & 2u) != 0) {
+        // Attenuate missed non-water reflections so eyes and wooden floors
+        // indoors get subtle glossy room sheen instead of bright sky-white glare.
+        found = clamp(found, 0.1 * all, 1.5 * all);
+        found = lerp(found, cells[CELLS].rgb, 0.2) * level * 0.35;
+    } else {
+        found = clamp(found, 0.1 * all, 3.0 * all);
+        found = lerp(found, cells[CELLS].rgb, 0.2) * level;
+    }
     found = any(isnan(found)) || any(isinf(found)) ? 0.0 : max(found, 0.0);
     float3 was = reflected[at.xy];
     was = any(isnan(was)) || any(isinf(was)) ? 0.0 : max(was, 0.0);
@@ -1873,10 +1874,10 @@ mod tests {
                 rb_cells.Map(0, None, Some(&mut ptr)).unwrap();
                 let room_mean = *ptr.cast::<f32>();
                 rb_cells.Unmap(0, None);
-                // Plain arithmetic mean would be 0.508; harmonic weighting keeps
-                // the dark room's mean near ~0.068.
+                // Plain arithmetic mean would be 0.508; `rcp(0.35 + luma)`
+                // bounds window blowout to ~0.12 without crushing room bounce.
                 assert!(
-                    (0.04..0.10).contains(&room_mean),
+                    (0.10..0.16).contains(&room_mean),
                     "expected bounded indoor room mean, got {room_mean}"
                 );
 

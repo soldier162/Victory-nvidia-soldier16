@@ -124,13 +124,12 @@ impl VramPlan {
             //   and 20261201-205512 measured 1,240-1,262 MiB total >= 64 KiB title
             //   buffers (`card_buffers_max_mb=1,312` holds all of them in GDDR VRAM
             //   with 0.0 ms CPU snapshots).
-            // - run 20261201-212538 showed `VICTORY_POOL_SMALL=0` padded 28,057 low-mip
-            //   textures to 64 KiB (`3,957 + 602 = 4,559 MiB` in texture heaps, pushing
-            //   DXGI `used` to `10,984 / 10,516 MiB`). With `VICTORY_POOL_SMALL=1`
-            //   (`SMALL` 4 KiB pool apart from 64 KiB textures), those 32k textures fit
-            //   around ~2,400-2,600 MiB; `soft_texture_bytes=2,688 MiB` +
-            //   `max_texture_bytes=3,328 MiB` + `window_card_mb=512` keeps local VRAM
-            //   well below the live DXGI budget with zero WDDM paging.
+            // - run 20261201-214221 verified `VICTORY_POOL_SMALL=1` dropped 32k textures
+            //   to `2,716 MiB` and total DXGI `used` to `9,321 / 10,276 MiB` (~955 MiB
+            //   under budget), while `window_card_mb=512` spilled active 4 MiB world
+            //   windows back onto CPU copies (`18.4 ms / 75.9 MB/frame`). Restoring
+            //   `window_card_mb=896` and `card_buffers_max_mb=1,408` keeps all active
+            //   windows and >= 64 KiB buffers in GDDR VRAM under the budget.
             VramTier::Mid12Gb => Self {
                 tier,
                 whole_card_margin_bytes: 768 * MIB,
@@ -138,10 +137,10 @@ impl VramPlan {
                 max_texture_bytes: if rt_native { 3_200 * MIB } else { 3_328 * MIB },
                 soft_idle_ms: 3_000,
                 card_buffers_min_kb: 64,
-                card_buffers_max_mb: if rt_native { 768 } else { 1_312 },
-                window_card_mb: if rt_native { 384 } else { 512 },
-                window_card_percent: if rt_native { 84 } else { 88 },
-                window_idle_ms: if rt_native { 5_000 } else { 3_000 },
+                card_buffers_max_mb: if rt_native { 768 } else { 1_408 },
+                window_card_mb: if rt_native { 384 } else { 896 },
+                window_card_percent: if rt_native { 84 } else { 90 },
+                window_idle_ms: 5_000,
                 rt_arena_reserve_bytes: if rt_native { 1_280 * MIB } else { 0 },
             },
             VramTier::High16Gb => Self {
@@ -357,10 +356,10 @@ mod tests {
         assert_eq!(p12_no_rt.max_texture_bytes, 3_328 * MIB);
         assert_eq!(p12_no_rt.soft_idle_ms, 3_000);
         assert_eq!(p12_no_rt.card_buffers_min_kb, 64);
-        assert_eq!(p12_no_rt.card_buffers_max_mb, 1_312);
-        assert_eq!(p12_no_rt.window_card_mb, 512);
-        assert_eq!(p12_no_rt.window_card_percent, 88);
-        assert_eq!(p12_no_rt.window_idle_ms, 3_000);
+        assert_eq!(p12_no_rt.card_buffers_max_mb, 1_408);
+        assert_eq!(p12_no_rt.window_card_mb, 896);
+        assert_eq!(p12_no_rt.window_card_percent, 90);
+        assert_eq!(p12_no_rt.window_idle_ms, 5_000);
 
         let p16_rt = VramPlan::for_budget(15_200 * MIB, true);
         assert_eq!(p16_rt.tier, VramTier::High16Gb);

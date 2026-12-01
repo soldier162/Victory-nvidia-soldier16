@@ -2465,7 +2465,7 @@ pub(crate) fn targets_room_kept(memory: Option<[u64; 4]>) -> u64 {
         std::env::var("VICTORY_CARD_ROOM_FOR_TARGETS_SETTLE_MS")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
-            .unwrap_or(20_000)
+            .unwrap_or(if crate::pc_pipeline::on() { 8_000 } else { 20_000 })
     });
     // Every host texture's bytes less those of the copies the title fills,
     // plus the physical heap bytes held by aliased transient targets.
@@ -2488,6 +2488,13 @@ pub(crate) fn targets_room_kept(memory: Option<[u64; 4]>) -> u64 {
     static FLAT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if *FLAT.get_or_init(|| std::env::var_os("VICTORY_CARD_ROOM_FOR_TARGETS_MB").is_some()) {
         return targets_kept(most, targets, now.saturating_sub(since), settle);
+    }
+    // Under `VICTORY_PC_PIPELINE=1` (run 20261201-214221), `targets_kept_from_peak`
+    // held +868..949 MB permanently even at 9,259 / 10,276 MB, forcing `!room`
+    // and 35.7 ms/frame emergency texture passes for the whole session. Release
+    // the peak headroom once world targets (>= 512 MiB) have settled.
+    if crate::pc_pipeline::on() && settle > 0 && peak >= (512 << 20) && now.saturating_sub(since) >= settle {
+        return 0;
     }
     targets_kept_from_peak(most, targets, peak)
 }
@@ -3774,6 +3781,16 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
     // A flush needs neither the switch nor the card's numbers.
     let settings = slot_evict_settings().zip(video);
     if settings.is_none() && !forced {
+        return (0, 0);
+    }
+    // Without `VICTORY_SAMPLED_MARKS=1`, bindless textures cannot be evicted by
+    // `slot_evict` (run 20261201-212538: 32,625 scanned, up to 95.6 ms lock/CPU
+    // spikes, 0 textures / 0 MB freed). Skip unforced walks under PC pipeline.
+    if !forced
+        && crate::pc_pipeline::on()
+        && !victory_shader::emit::sampled_marks_on()
+        && !crate::asked_for!("VICTORY_SLOT_EVICT_UNMARKED")
+    {
         return (0, 0);
     }
     static EVICTING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);

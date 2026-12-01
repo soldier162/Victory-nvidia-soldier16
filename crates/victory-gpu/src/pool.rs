@@ -710,7 +710,12 @@ static HELD: AtomicU64 = AtomicU64::new(0);
 /// Free bytes available for placement in existing texture blocks.
 /// Returned pieces begin contributing when reclaim makes their ranges reusable.
 pub(crate) fn texture_room() -> u64 {
-    lock(&TEXTURES).free_bytes + lock(&SMALL).free_bytes
+    // Drop each pool lock before taking the next so no two pool locks are ever
+    // held together (holding `SMALL` then `TEXTURES` in one expression against
+    // `TEXTURES` then `SMALL` here deadlocked run 20261201-214221 at 21:43:37).
+    let textures = lock(&TEXTURES).free_bytes;
+    let small = lock(&SMALL).free_bytes;
+    textures + small
 }
 
 /// The widest free range of the texture blocks now that a texture of `reserve`
@@ -719,12 +724,15 @@ pub(crate) fn texture_room() -> u64 {
 /// in `SMALL` alone cannot keep `TEXTURES` from asking for a new 64 MiB block.
 pub(crate) fn texture_widest_free_for(reserve: u64) -> u64 {
     let widest = |p: &Pool<_>| p.blocks.iter().flatten().flat_map(|b| b.free.0.values()).copied().max().unwrap_or(0);
+    let textures = { widest(&lock(&TEXTURES)) };
     if small_placement() && small_apart() && reserve <= 64 << 10 {
-        widest(&lock(&SMALL)).min(widest(&lock(&TEXTURES)))
+        let small = { widest(&lock(&SMALL)) };
+        textures.min(small)
     } else if small_placement() && !small_apart() {
-        widest(&lock(&TEXTURES)).max(widest(&lock(&SMALL)))
+        let small = { widest(&lock(&SMALL)) };
+        textures.max(small)
     } else {
-        widest(&lock(&TEXTURES))
+        textures
     }
 }
 
