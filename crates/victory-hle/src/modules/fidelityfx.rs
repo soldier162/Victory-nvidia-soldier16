@@ -362,10 +362,15 @@ extern "C" fn ffxQuery(context: *mut *mut c_void, desc: *mut Header) -> u32 {
     }
     // SAFETY: the title's own function, with its arguments.
     let code = unsafe { std::mem::transmute::<*const (), Call>(query)(context, desc) };
+    let clamped = !context.is_null() && {
+        // SAFETY: the title passes its context.
+        let handle = unsafe { *context as usize };
+        contexts(|c| c.get(&handle).is_some_and(|cr| cr.clamped))
+    };
     // SAFETY: the kind was read above from the same non-null description.
     if !desc.is_null() && unsafe { (*desc).kind } == QUERY_JITTER_PHASE_COUNT {
         // SAFETY: a phase count query, by its type.
-        return answer_phase_count(unsafe { desc.cast::<QueryJitterPhaseCount>().read_unaligned() }, code);
+        return answer_phase_count_for(unsafe { desc.cast::<QueryJitterPhaseCount>().read_unaligned() }, code, clamped);
     }
     code
 }
@@ -381,33 +386,38 @@ fn phase_count(render_width: u32, display_width: u32) -> i32 {
     ((8.0 * scale * scale) as i32).max(1)
 }
 
-/// Makes sure the title's phase count query leaves a count of 1 or more.
-/// The shipping FSR4 refuses sizes it has no tables for, and a context it
-/// failed to make: then it writes nothing, the title's ring stays 0 long,
-/// and the title divides by zero in its next frame (a player's crash,
-/// 2026-11-27, integer division at game+0x28f03e8). Its own answer is kept
-/// whenever it gave one.
+/// Makes sure the title's phase count query leaves a count of 1 or more, and
+/// matches the true `render_width -> display_width` scale when the shipping
+/// context was clamped to `1280x720 -> 1920x1080` (`clamped == true`, where the
+/// shipping DLL's 1.5x table returns 18 instead of 32 at 2x scale, starving
+/// DLSS of subpixel samples).
+#[cfg(test)]
 fn answer_phase_count(q: QueryJitterPhaseCount, code: u32) -> u32 {
+    answer_phase_count_for(q, code, false)
+}
+
+fn answer_phase_count_for(q: QueryJitterPhaseCount, code: u32, clamped: bool) -> u32 {
     if q.phase_count.is_null() {
         return code;
     }
     // SAFETY: the title's answer slot, which it passed for this call.
     let given = unsafe { q.phase_count.read_unaligned() };
-    if code == OK && given > 0 {
+    let ours = phase_count(q.render_width, q.display_width);
+    if code == OK && given > 0 && (!clamped || q.render_width == 0 || given == ours) {
         return code;
     }
-    let ours = phase_count(q.render_width, q.display_width);
     // SAFETY: as above.
     unsafe { q.phase_count.write_unaligned(ours) };
     static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if !SAID.swap(true, Relaxed) {
-        tracing::warn!(
+        tracing::info!(
             code,
             given,
             ours,
+            clamped,
             render_width = q.render_width,
             display_width = q.display_width,
-            "FidelityFX: the title's upscaler gave no jitter phase count; answered with FidelityFX's own formula"
+            "FidelityFX: set jitter phase count from render/display scale"
         );
     }
     OK
@@ -543,10 +553,20 @@ mod tests {
         // a refusal leaves nothing: ours goes in, and the call reads as done
         assert_eq!(answer_phase_count(q, PARAMETER), OK);
         assert_eq!(slot, 32);
-        // an answer of the title's own stays
+        // an answer of the title's own stays on an unclamped context
         slot = 5;
         assert_eq!(answer_phase_count(q, OK), OK);
         assert_eq!(slot, 5);
+        // on a clamped 1280x720->1920x1080 shipping context, 18 is replaced by the 2x scale's 32
+        slot = 18;
+        let q_wide = QueryJitterPhaseCount {
+            header: Header { kind: QUERY_JITTER_PHASE_COUNT, next: std::ptr::null_mut() },
+            render_width: 1720,
+            display_width: 3440,
+            phase_count: &raw mut slot,
+        };
+        assert_eq!(answer_phase_count_for(q_wide, OK, true), OK);
+        assert_eq!(slot, 32);
     }
 
     #[test]

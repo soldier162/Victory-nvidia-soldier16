@@ -3602,11 +3602,7 @@ impl State {
     fn refresh_tail(&mut self, list: &HostList, s: &std::sync::Arc<crate::shadow::Shadow>, address: u64) {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let left = s.left(address);
-        if !*ON.get_or_init(|| match std::env::var("VICTORY_ROOT_TAILS").ok().as_deref().map(str::trim) {
-            Some("1") => true,
-            Some("0") => false,
-            _ => crate::pc_pipeline::on(),
-        }) {
+        if !*ON.get_or_init(|| crate::switch::on("VICTORY_ROOT_TAILS")) {
             s.refresh(list, address, left);
             return;
         }
@@ -8417,11 +8413,7 @@ fn ready_once() -> bool {
 /// (`VICTORY_SHARED_TABLES=1`; off, each list makes its own, as before).
 fn shared_tables() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| match std::env::var("VICTORY_SHARED_TABLES").ok().as_deref().map(str::trim) {
-        Some("1") => true,
-        Some("0") => false,
-        _ => crate::pc_pipeline::on(),
-    })
+    *ON.get_or_init(|| crate::switch::on("VICTORY_SHARED_TABLES"))
 }
 
 /// Whether a shared table whose last list has run is kept for the frame's

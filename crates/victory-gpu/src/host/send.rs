@@ -304,10 +304,14 @@ pub(super) struct Own {
 /// recorded).
 fn beside() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| match std::env::var("VICTORY_SEND_BESIDE").ok().as_deref().map(str::trim) {
-        Some("1") => true,
-        Some("0") => false,
-        _ => crate::pc_pipeline::on(),
+    // Off unless explicitly requested (`VICTORY_SEND_BESIDE=1`) and never while
+    // `VICTORY_SUBMIT_SPLIT=1` is active: `victory-submit` starts the next
+    // submission's `refresh_front` into `shadow.card_data()` as soon as it hands
+    // `Own` to `victory-send`, racing an unfinished background `Beside` copy and
+    // flickering constants/matrices across frames (run 20261201-173956).
+    *ON.get_or_init(|| {
+        std::env::var_os("VICTORY_SEND_BESIDE").is_some_and(|v| v == "1")
+            && !std::env::var_os("VICTORY_SUBMIT_SPLIT").is_some_and(|v| v == "1")
     })
 }
 

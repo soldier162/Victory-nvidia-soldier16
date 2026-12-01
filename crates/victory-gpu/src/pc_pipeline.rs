@@ -114,21 +114,21 @@ impl VramPlan {
                 rt_arena_reserve_bytes: if rt_native { 1_024 * MIB } else { 0 },
             },
             // 10-12 GB cards (DXGI budget ~9,500-11,175 MiB):
-            // run 20261201-003328 & 20261201-171837 measured ~850-900 MiB for all
-            // >= 512 KiB shader-written/read title buffers (`0.0 MB` >= 1 MiB left
-            // on CPU) and ~3,100-3,600 MiB for active object + bindless foliage
-            // textures (`61,755` slots). Keeping 512 MiB whole-card margin below
-            // live DXGI budget, 2,816 MiB soft idle-texture sweep target, 1,280 MiB
-            // for >= 512 KiB title buffers, and 1,024 MiB for active 4 MiB world
-            // windows admits all bindless foliage textures while preventing WDDM paging.
+            // run 20261201-173956 measured 3,517 MB of active object + bindless
+            // foliage textures (`67,584` slots) and ~850-900 MiB of >= 512 KiB
+            // title buffers. Keeping 384 MiB whole-card margin, 3,072 MiB soft
+            // idle-texture sweep target (`5,000 ms` idle), 1,280 MiB for >= 512 KiB
+            // title buffers, and 512 MiB for active 4 MiB world windows leaves
+            // > 1.2 GiB local VRAM headroom for high-res mip streaming and newly
+            // spawned objects without triggering WDDM paging.
             VramTier::Mid12Gb => Self {
                 tier,
-                whole_card_margin_bytes: if rt_native { 768 * MIB } else { 512 * MIB },
-                soft_texture_bytes: if rt_native { 1_792 * MIB } else { 2_816 * MIB },
-                soft_idle_ms: if rt_native { 3_000 } else { 2_500 },
+                whole_card_margin_bytes: if rt_native { 768 * MIB } else { 384 * MIB },
+                soft_texture_bytes: if rt_native { 1_792 * MIB } else { 3_072 * MIB },
+                soft_idle_ms: if rt_native { 3_000 } else { 5_000 },
                 card_buffers_min_kb: if rt_native { 64 } else { 512 },
                 card_buffers_max_mb: if rt_native { 768 } else { 1_280 },
-                window_card_mb: if rt_native { 384 } else { 1_024 },
+                window_card_mb: if rt_native { 384 } else { 512 },
                 window_card_percent: if rt_native { 84 } else { 90 },
                 window_idle_ms: 5_000,
                 rt_arena_reserve_bytes: if rt_native { 1_280 * MIB } else { 0 },
@@ -338,12 +338,12 @@ mod tests {
         let p12_no_rt = VramPlan::for_budget(10_183 * MIB, false);
         assert_eq!(p12_no_rt.tier, VramTier::Mid12Gb);
         assert_eq!(p12_no_rt.rt_arena_reserve_bytes, 0);
-        assert_eq!(p12_no_rt.whole_card_margin_bytes, 512 * MIB);
-        assert_eq!(p12_no_rt.soft_texture_bytes, 2_816 * MIB);
-        assert_eq!(p12_no_rt.soft_idle_ms, 2_500);
+        assert_eq!(p12_no_rt.whole_card_margin_bytes, 384 * MIB);
+        assert_eq!(p12_no_rt.soft_texture_bytes, 3_072 * MIB);
+        assert_eq!(p12_no_rt.soft_idle_ms, 5_000);
         assert_eq!(p12_no_rt.card_buffers_min_kb, 512);
         assert_eq!(p12_no_rt.card_buffers_max_mb, 1_280);
-        assert_eq!(p12_no_rt.window_card_mb, 1_024);
+        assert_eq!(p12_no_rt.window_card_mb, 512);
         assert_eq!(p12_no_rt.window_card_percent, 90);
         assert_eq!(p12_no_rt.window_idle_ms, 5_000);
 

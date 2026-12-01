@@ -2060,16 +2060,19 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
     if let Some([budget, used, ..]) = memory
         && let Some(plan) = crate::pc_pipeline::vram_plan(Some(budget), crate::shadow::rt_arenas_on())
     {
-        // Under `VICTORY_PC_PIPELINE=1`, `soft_texture_bytes` is the idle-sweep
-        // target in `let_go_idle`, NOT a hard upload refusal wall: in run
-        // 20261201-171837, capping `filled` at `soft_texture_bytes + 384 MiB`
-        // (1,792 MiB) refused 21,532 bindless foliage and world textures once
-        // `filled` reached 2,036 MB even though whole-card VRAM was 8,251 MB of
-        // a 10,403 MB budget (2.15 GB free). Admit active textures whenever
-        // whole-card usage stays `whole_card_margin_bytes` below live `budget`.
+        // Subtract all free texture-pool bytes (`pool::texture_room()`) because
+        // placed uploads reuse those blocks before allocating any new D3D12 heap,
+        // and only count `targets_room_kept` before the world's render targets
+        // are created (in run 20261201-173956, 641 MB sat free in texture blocks
+        // while a 799 MB target reserve kept `room()` false in gameplay).
+        let target_reserve = if crate::world_since().is_some_and(|t| t.elapsed().as_secs() >= 5) {
+            0
+        } else {
+            targets_room_kept(memory)
+        };
         let effective_used = used
-            .saturating_sub(crate::pool::texture_room().min(256 << 20))
-            .saturating_add(targets_room_kept(memory));
+            .saturating_sub(crate::pool::texture_room())
+            .saturating_add(target_reserve);
         return effective_used < budget.saturating_sub(plan.whole_card_margin_bytes)
             && !real_budget_blocks(true, budget, used);
     }
@@ -2274,12 +2277,6 @@ fn first_upload_decision(
         return FirstUpload::AllowanceOff;
     }
     let ceiling = room_line(budget).saturating_add(allowance_mb << 20).min(budget / 100 * 80);
-    // Keep `ceiling` at 80% of `budget` (`let_go_idle` sweeps idle textures
-    // above `plan.soft_texture_bytes`), while `guard` below stops new heap
-    // blocks at `budget - plan.whole_card_margin_bytes`: clamping `ceiling` to
-    // `soft_texture_bytes + 512 MiB` refused 39,146 active bindless foliage
-    // textures in run 20261201-171837 with 2.15 GB of local VRAM still free.
-    let plan = crate::pc_pipeline::vram_plan(Some(budget), crate::shadow::rt_arenas_on());
     // The 80% ceiling is on bytes held by host copies of textures, not on
     // every byte the title has on the card. Using `used - free texture
     // blocks` here counted the title's render targets twice: at 22:41:23
@@ -2310,10 +2307,12 @@ fn first_upload_decision(
     // one that finds no usable range makes the pool ask for a new block. So
     // over budget an upload must fit in a free range that exists now
     // (`widest_free`).
+    // (`effective_first_upload_memory` already subtracted `whole_card_margin_bytes`
+    // and `arena_room_kept` from `budget`, matching the `used >= budget` check
+    // that populates `widest_free` in `room_for_first_upload`.)
     let new_card_bytes = reserve.saturating_sub(free_blocks);
     let needs_new_block = new_card_bytes > 0 || reserve > widest_free;
-    let guard = plan.map_or(budget, |plan| budget.saturating_sub(plan.whole_card_margin_bytes));
-    if needs_new_block && used.saturating_add(new_card_bytes) >= guard {
+    if needs_new_block && used.saturating_add(new_card_bytes) >= budget {
         return FirstUpload::WholeCard;
     }
     FirstUpload::Allow

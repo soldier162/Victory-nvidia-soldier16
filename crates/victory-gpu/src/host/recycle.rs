@@ -22,15 +22,10 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
-/// Whether the recycler is on (`VICTORY_BUFFER_POOL=1`, or on by default under
-/// `VICTORY_PC_PIPELINE=1` unless `VICTORY_BUFFER_POOL=0`).
+/// Whether the recycler is on (`VICTORY_BUFFER_POOL=1`).
 pub(crate) fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| match std::env::var("VICTORY_BUFFER_POOL").ok().as_deref().map(str::trim) {
-        Some("1") => true,
-        Some("0") => false,
-        _ => crate::pc_pipeline::on(),
-    })
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BUFFER_POOL").is_some_and(|v| v == "1"))
 }
 
 /// Milliseconds a buffer stays unheld before it is handed out again.

@@ -169,15 +169,11 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_TITLE_WRITE_RANGE", "1"),
     ("VICTORY_UNDER_PARTS", "1"),
     ("VICTORY_SEND_THREAD", "1"),
-    ("VICTORY_SHARED_TABLES", "1"),
     ("VICTORY_SAME_TABLES", "1"),
-    ("VICTORY_ROOT_TAILS", "1"),
     ("VICTORY_DUE_INDEX", "1"),
-    ("VICTORY_SEND_BESIDE", "1"),
     ("VICTORY_CARD_COALESCE_RUNS", "1"),
     ("VICTORY_REFRESH_COMPARE", "1"),
     ("VICTORY_REFLEX_NO_SLEEP", "1"),
-    ("VICTORY_BUFFER_POOL", "1"),
     ("VICTORY_PROCESS_MEMORY", "0"),
     ("VICTORY_PC_PIPELINE", "1"),
     ("VICTORY_SETTLE_UNLOCKED", "1"),
@@ -194,8 +190,8 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_CARD_CPU_HEAP", "1"),
     ("VICTORY_REFRESH_SPANS", "1"),
     ("VICTORY_HEAP_HOOKS", "1"),
-    // DLSS 2nd-Gen Transformer Preset L & NVIDIA Reflex Low Latency + Boost
-    ("VICTORY_DLSS_PRESET", "l"),
+    // DLSS 2nd-Gen Transformer Preset K & NVIDIA Reflex Low Latency + Boost
+    ("VICTORY_DLSS_PRESET", "k"),
     ("VICTORY_REFLEX", "boost"),
 ];
 
@@ -2065,7 +2061,7 @@ mod tests {
         assert!(!s.contains_key("VICTORY_FRAMEGEN") && !s.contains_key("VICTORY_FRAMEGEN_X"));
         assert!(!s.contains_key("VICTORY_FSR_FRAMEGEN") && !s.contains_key("VICTORY_TEXTURE_ROOM_PERCENT"));
         assert!(!s.contains_key("VICTORY_FRAMEGEN_ROOM_RESERVE"));
-        assert_eq!((get("VICTORY_DLSS_PRESET"), get("VICTORY_REFLEX")), (Some("l"), Some("boost")));
+        assert_eq!((get("VICTORY_DLSS_PRESET"), get("VICTORY_REFLEX")), (Some("k"), Some("boost")));
         assert_eq!(get("VICTORY_FRAME_INTERVAL_US"), Some("1000"));
         assert_eq!((get("VICTORY_MENU_DLSS"), get("VICTORY_MENU_FRAMEGEN")), (Some("quality"), Some("0")));
         assert_eq!((get("VICTORY_MENU_CONSOLE"), get("VICTORY_MENU_FPS")), (Some("series-x"), Some("1000")));
