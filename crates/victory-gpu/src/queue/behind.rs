@@ -850,10 +850,16 @@ const MOST_LISTS: usize = 3;
 const NOT_JOINABLE: usize = 4;
 
 /// How many submissions may be in the line when a submit call returns
-/// (`VICTORY_SUBMIT_DEPTH`; 64: about two frames of the title's).
+/// (`VICTORY_SUBMIT_DEPTH`; 64: about two frames of the title's, or 16 under
+/// `VICTORY_PC_PIPELINE=1` so 45 unsent `VICTORY_THIN=1` submissions do not
+/// hoard all 262,144 NVIDIA dynamic descriptor slots ahead of `victory-submit`,
+/// run 20261201-204047: 2,631.1/frame with too few slots free, 2.7 fragmented).
 fn runs_most() -> usize {
     static MOST: OnceLock<usize> = OnceLock::new();
-    *MOST.get_or_init(|| number("VICTORY_SUBMIT_DEPTH").unwrap_or(64).max(1))
+    *MOST.get_or_init(|| {
+        let default = if crate::pc_pipeline::on() { 16 } else { 64 };
+        number("VICTORY_SUBMIT_DEPTH").unwrap_or(default).max(1)
+    })
 }
 
 /// How many presents may be in the line when a present call returns

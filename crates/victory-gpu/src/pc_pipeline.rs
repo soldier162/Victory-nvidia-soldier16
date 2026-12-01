@@ -125,16 +125,16 @@ impl VramPlan {
             //   down 416 buffers / 110 MiB, leaving 76.9 MB/frame of CPU snapshots and
             //   17.7 ms/frame of PCIe compute reads); `card_buffers_max_mb=1,408` holds
             //   every >= 64 KiB buffer in GDDR VRAM.
-            // - `soft_texture_bytes=2,944 MiB` + `max_texture_bytes=3,648 MiB` keeps
-            //   131 MiB of headroom above the 3,517 MiB needed for all visible world,
-            //   dock, and shoreline textures while trimming ~400 MiB below the 4,011 MiB
-            //   peak of run 20261201-200308 (where 10,912 / 10,601 MiB triggered
-            //   Streamline's VRAM budget warning).
+            // - `soft_texture_bytes=2,880 MiB` + `max_texture_bytes=3,552 MiB` keeps
+            //   headroom above the 3,517 MiB needed for all visible world, dock, and
+            //   shoreline textures while preventing the 16 MiB late-session budget dip
+            //   of run 20261201-204047 (`10,694 / 10,678 MiB`) from triggering Streamline
+            //   VRAM warnings.
             VramTier::Mid12Gb => Self {
                 tier,
                 whole_card_margin_bytes: if rt_native { 768 * MIB } else { 640 * MIB },
-                soft_texture_bytes: if rt_native { 1_792 * MIB } else { 2_944 * MIB },
-                max_texture_bytes: if rt_native { 3_200 * MIB } else { 3_648 * MIB },
+                soft_texture_bytes: if rt_native { 1_792 * MIB } else { 2_880 * MIB },
+                max_texture_bytes: if rt_native { 3_200 * MIB } else { 3_552 * MIB },
                 soft_idle_ms: 3_000,
                 card_buffers_min_kb: 64,
                 card_buffers_max_mb: if rt_native { 768 } else { 1_408 },
@@ -352,8 +352,8 @@ mod tests {
         assert_eq!(p12_no_rt.tier, VramTier::Mid12Gb);
         assert_eq!(p12_no_rt.rt_arena_reserve_bytes, 0);
         assert_eq!(p12_no_rt.whole_card_margin_bytes, 640 * MIB);
-        assert_eq!(p12_no_rt.soft_texture_bytes, 2_944 * MIB);
-        assert_eq!(p12_no_rt.max_texture_bytes, 3_648 * MIB);
+        assert_eq!(p12_no_rt.soft_texture_bytes, 2_880 * MIB);
+        assert_eq!(p12_no_rt.max_texture_bytes, 3_552 * MIB);
         assert_eq!(p12_no_rt.soft_idle_ms, 3_000);
         assert_eq!(p12_no_rt.card_buffers_min_kb, 64);
         assert_eq!(p12_no_rt.card_buffers_max_mb, 1_408);
