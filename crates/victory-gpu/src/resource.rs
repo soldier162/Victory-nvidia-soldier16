@@ -2269,6 +2269,19 @@ pub(crate) enum FirstUpload {
 pub(crate) static FIRST_UPLOAD_REASONS: [std::sync::atomic::AtomicU64; 6] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 6];
 
+/// Hard byte ceiling on `DEFAULT`-heap texture copies (`KINDS[1]`) admitted
+/// just over `room_line` via [`first_upload_decision`].
+#[cfg(any(windows, test))]
+fn first_upload_ceiling(budget: u64, allowance_mb: u64, plan_max: Option<u64>) -> u64 {
+    let base = room_line(budget)
+        .saturating_add(allowance_mb << 20)
+        .min(budget / 100 * 80);
+    match plan_max {
+        Some(max) => base.min(max),
+        None => base,
+    }
+}
+
 /// The decision [`room_for_first_upload`] makes, with every input passed in
 /// so it can be replayed against a log line in a test.
 #[cfg(any(windows, test))]
@@ -2295,7 +2308,12 @@ fn first_upload_decision(
     if allowance_mb == 0 {
         return FirstUpload::AllowanceOff;
     }
-    let ceiling = room_line(budget).saturating_add(allowance_mb << 20).min(budget / 100 * 80);
+    #[cfg(windows)]
+    let plan_max = crate::pc_pipeline::vram_plan(Some(budget), crate::shadow::rt_arenas_on())
+        .map(|p| p.max_texture_bytes);
+    #[cfg(not(windows))]
+    let plan_max = None;
+    let ceiling = first_upload_ceiling(budget, allowance_mb, plan_max);
     // The 80% ceiling is on bytes held by host copies of textures, not on
     // every byte the title has on the card. Using `used - free texture
     // blocks` here counted the title's render targets twice: at 22:41:23
@@ -2367,9 +2385,12 @@ fn first_upload_headroom_from(
     free_blocks: u64,
 ) -> u64 {
     let Some([budget, used, ..]) = memory else { return 0 };
-    let ceiling = room_line(budget)
-        .saturating_add(allowance_mb << 20)
-        .min(budget / 100 * 80);
+    #[cfg(windows)]
+    let plan_max = crate::pc_pipeline::vram_plan(Some(budget), crate::shadow::rt_arenas_on())
+        .map(|p| p.max_texture_bytes);
+    #[cfg(not(windows))]
+    let plan_max = None;
+    let ceiling = first_upload_ceiling(budget, allowance_mb, plan_max);
     // The whole-card room for first uploads is what fits in the free texture
     // blocks (no new card memory) plus any headroom under the budget for bytes
     // that need a new block. `counted` already had the free blocks taken out,
@@ -3044,33 +3065,23 @@ pub(crate) fn let_go_idle() {
     };
     let (idle_ms, most, unmapped_only) = idle_sweep_policy(host_idle, card_rule);
     // Past the soft budget the copies idle for a while go down to it, as on
-    // a full card; nothing is refused for it ([`room`] stands).
+    // a full card; nothing is refused for it ([`room`] stands). When `filled`
+    // exceeds `soft`, `unmapped_only` must also clear so mapped/heap idle
+    // copies are reclaimed even while host commit (`host_idle`) is pressured
+    // (run 20261201-193505: 30,210 unreferenced idle textures stayed in VRAM up
+    // to 5,173 MiB because `host_idle.is_some()` kept `unmapped_only` semantics).
     let soft_rule = soft_budget()
         .map(|s| (s, SOFT_IDLE_MS))
         .or_else(|| {
             crate::pc_pipeline::vram_plan(memory.map(|[b, ..]| b), crate::shadow::rt_arenas_on())
                 .map(|p| (p.soft_texture_bytes, p.soft_idle_ms))
         });
-    let (idle_ms, most) = match soft_rule {
-        Some((soft, soft_idle)) => {
-            let filled = KINDS[1].load(Relaxed) + crate::tiles::given_total();
-            let kept = if filled <= soft {
-                (idle_ms, most)
-            } else {
-                let over = filled - soft;
-                if idle_ms > soft_idle {
-                    (soft_idle, over)
-                } else {
-                    (idle_ms, most.max(over))
-                }
-            };
-            if kept != (idle_ms, most) {
-                SOFT_SWEEPS.fetch_add(1, Relaxed);
-            }
-            kept
-        }
-        None => (idle_ms, most),
-    };
+    let filled_now = KINDS[1].load(Relaxed) + crate::tiles::given_total();
+    let (idle_ms, most, unmapped_only, soft_triggered) =
+        apply_soft_sweep_rule(idle_ms, most, unmapped_only, soft_rule, filled_now);
+    if soft_triggered {
+        SOFT_SWEEPS.fetch_add(1, Relaxed);
+    }
     // For the trail (`crate::host::trail`): how many went, their bytes,
     // and the first one.
     let (mut went, mut bytes, mut first) = (0u64, 0u64, None);
@@ -3233,7 +3244,7 @@ pub(crate) fn let_go_idle() {
             }
         }
         let gone = {
-            let mut made = if host_idle.is_some() {
+            let mut made = if unmapped_only {
                 let Ok(made) = r.host.made.try_lock() else {
                     return None;
                 };
@@ -3247,7 +3258,7 @@ pub(crate) fn let_go_idle() {
                     && crate::host::references(&host.texture) == 1
             });
             if idle {
-                let pressure_gone = if host_idle.is_some() {
+                let pressure_gone = if unmapped_only {
                     let Backing::Address(address) = r.backing else {
                         return None;
                     };
@@ -3534,6 +3545,37 @@ fn idle_sweep_policy(host_idle: Option<u64>, card_rule: (u64, u64)) -> (u64, u64
     } else {
         (card_idle, card_most, false)
     }
+}
+
+/// Applies `soft_rule` (`(soft_bytes, soft_idle_ms)`) on top of [`idle_sweep_policy`].
+///
+/// When `filled > soft_bytes`, `unmapped_only` clears to `false` so mapped and
+/// heap-backed idle copies are trimmed back down to `soft_bytes` even while host
+/// commit (`host_idle`) is also elevated; when the prior state came from host-only
+/// `unmapped_only` (`most == u64::MAX`), `most` is bounded to `filled - soft_bytes`
+/// at `soft_idle_ms` rather than inheriting the unbounded unmapped sweep cap.
+#[cfg(any(windows, test))]
+fn apply_soft_sweep_rule(
+    idle_ms: u64,
+    most: u64,
+    unmapped_only: bool,
+    soft_rule: Option<(u64, u64)>,
+    filled: u64,
+) -> (u64, u64, bool, bool) {
+    let Some((soft, soft_idle)) = soft_rule else {
+        return (idle_ms, most, unmapped_only, false);
+    };
+    if filled <= soft {
+        return (idle_ms, most, unmapped_only, false);
+    }
+    let over = filled - soft;
+    let (next_idle, next_most) = if unmapped_only || idle_ms > soft_idle {
+        (soft_idle, over)
+    } else {
+        (idle_ms, most.max(over))
+    };
+    let changed = (next_idle, next_most, false) != (idle_ms, most, unmapped_only);
+    (next_idle, next_most, false, changed)
 }
 
 // Slot eviction: memory stack by skornuta (skornuta/victory-memory-stack 57fb136, GPL-3.0),
@@ -7504,6 +7546,35 @@ float4 lit() : SV_Target { return 1.0; }
         // Both card (VICTORY_TEXTURE_KEEP=0/1 short idle_ms) and host pressured: card eviction wins.
         assert_eq!(idle_sweep_policy(Some(1_000), (5_000, u64::MAX)), (5_000, u64::MAX, false));
         assert_eq!(idle_sweep_policy(Some(5_000), (1_000, u64::MAX)), (1_000, u64::MAX, false));
+
+        // Soft texture budget overage clears `unmapped_only` and bounds `most` to `filled - soft`
+        // even when `host_idle` (1s or 5s) previously selected an unbounded unmapped-only sweep.
+        const MIB: u64 = 1 << 20;
+        let soft = Some((3_200 * MIB, 3_000));
+        let (i0, m0, u0) = idle_sweep_policy(Some(1_000), (600_000, u64::MAX));
+        assert_eq!(
+            super::apply_soft_sweep_rule(i0, m0, u0, soft, 4_500 * MIB),
+            (3_000, 1_300 * MIB, false, true)
+        );
+        assert_eq!(
+            super::apply_soft_sweep_rule(i0, m0, u0, soft, 3_000 * MIB),
+            (1_000, u64::MAX, true, false)
+        );
+        // Card whole-budget pressure already active: keeps shorter `idle_ms` and widens `most`.
+        assert_eq!(
+            super::apply_soft_sweep_rule(0, 256 * MIB, false, soft, 4_000 * MIB),
+            (0, 800 * MIB, false, true)
+        );
+
+        // `first_upload_ceiling` clamps 12 GB texture bursts to `plan_max` while leaving `None` at 80%.
+        assert_eq!(
+            super::first_upload_ceiling(10_041 * MIB, 128, Some(4_096 * MIB)),
+            4_096 * MIB
+        );
+        assert_eq!(
+            super::first_upload_ceiling(10_041 * MIB, 128, None),
+            super::room_line(10_041 * MIB).saturating_add(128 * MIB).min((10_041 * MIB) / 100 * 80)
+        );
     }
 
     #[test]

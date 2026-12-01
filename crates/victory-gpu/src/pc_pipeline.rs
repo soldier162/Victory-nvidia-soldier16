@@ -59,6 +59,10 @@ pub(crate) struct VramPlan {
     /// Soft byte target for title-filled host textures (`KINDS[1]`): idle copies
     /// above this target are swept first without ever refusing active draws.
     pub(crate) soft_texture_bytes: u64,
+    /// Hard byte ceiling on `DEFAULT`-heap texture copies (`KINDS[1]`) admitted
+    /// over `room_line` via `first_upload_decision`, keeping streamed mips from
+    /// pushing 8-12 GB cards past their DXGI local budget into WDDM paging.
+    pub(crate) max_texture_bytes: u64,
     /// Idle milliseconds after which texture copies above `soft_texture_bytes`
     /// become eligible for sweeping.
     pub(crate) soft_idle_ms: u64,
@@ -105,6 +109,7 @@ impl VramPlan {
                 tier,
                 whole_card_margin_bytes: 512 * MIB,
                 soft_texture_bytes: if rt_native { 1_408 * MIB } else { 1_920 * MIB },
+                max_texture_bytes: if rt_native { 2_048 * MIB } else { 2_816 * MIB },
                 soft_idle_ms: 2_500,
                 card_buffers_min_kb: 256,
                 card_buffers_max_mb: if rt_native { 768 } else { 1_152 },
@@ -114,23 +119,24 @@ impl VramPlan {
                 rt_arena_reserve_bytes: if rt_native { 1_024 * MIB } else { 0 },
             },
             // 10-12 GB cards (DXGI budget ~9,500-11,175 MiB):
-            // run 20261201-190622 vs 20261201-184621 proved `card_buffers_min_kb=64`
-            // saves ~35 ms on the GPU (63 ms -> 27 ms) and ~25 ms on the CPU (`putting
-            // under flights` 8.7 -> 1.3 ms, `after sending` 19.1 -> 0.3 ms) because
-            // 64..256 KiB UAV culling/indirect/water buffers otherwise cross PCIe.
-            // Keeping `whole_card_margin_bytes=640 MiB`, `soft_texture_bytes=2,816 MiB`
-            // on background `room()` (without an artificial `first_upload` ceiling,
-            // which refused 82,648 dock/water-shoreline uploads in 190622 while 1.35 GiB
-            // VRAM sat free), `card_buffers_min_kb=64` (`1,152 MiB` cap), and
-            // `window_card_mb=768` (`3,000 ms` idle) fits full 3440x1440 DLAA targets,
-            // all >= 64 KiB buffers, active geometry windows, and all visible textures.
+            // - run 20261201-190622 vs 20261201-184621 proved `card_buffers_min_kb=64`
+            //   saves ~35 ms on the GPU and ~25 ms on the CPU, and run 20261201-193505
+            //   measured 1,262 MiB total >= 64 KiB title buffers (`1,152 MiB` turned
+            //   down 416 buffers / 110 MiB, leaving 76.9 MB/frame of CPU snapshots and
+            //   17.7 ms/frame of PCIe compute reads); `card_buffers_max_mb=1,408` holds
+            //   every >= 64 KiB buffer in GDDR VRAM.
+            // - `soft_texture_bytes=3,200 MiB` + `max_texture_bytes=4,096 MiB` gives
+            //   579 MiB of headroom above the 3,517 MiB needed for all visible world,
+            //   dock, and shoreline textures while preventing uncapped 5,173 MiB texture
+            //   growth (run 20261201-193505) from pushing 3440x1440 DLAA into WDDM paging.
             VramTier::Mid12Gb => Self {
                 tier,
                 whole_card_margin_bytes: if rt_native { 768 * MIB } else { 640 * MIB },
-                soft_texture_bytes: if rt_native { 1_792 * MIB } else { 2_816 * MIB },
+                soft_texture_bytes: if rt_native { 1_792 * MIB } else { 3_200 * MIB },
+                max_texture_bytes: if rt_native { 3_200 * MIB } else { 4_096 * MIB },
                 soft_idle_ms: 3_000,
                 card_buffers_min_kb: 64,
-                card_buffers_max_mb: if rt_native { 768 } else { 1_152 },
+                card_buffers_max_mb: if rt_native { 768 } else { 1_408 },
                 window_card_mb: if rt_native { 384 } else { 768 },
                 window_card_percent: if rt_native { 84 } else { 90 },
                 window_idle_ms: if rt_native { 5_000 } else { 3_000 },
@@ -140,6 +146,7 @@ impl VramPlan {
                 tier,
                 whole_card_margin_bytes: 640 * MIB,
                 soft_texture_bytes: if rt_native { 3_840 * MIB } else { 4_864 * MIB },
+                max_texture_bytes: if rt_native { 5_632 * MIB } else { 7_168 * MIB },
                 soft_idle_ms: 4_000,
                 card_buffers_min_kb: 64,
                 card_buffers_max_mb: 2_048,
@@ -152,6 +159,7 @@ impl VramPlan {
                 tier,
                 whole_card_margin_bytes: 768 * MIB,
                 soft_texture_bytes: 8_192 * MIB,
+                max_texture_bytes: u64::MAX,
                 soft_idle_ms: 5_000,
                 card_buffers_min_kb: 64,
                 card_buffers_max_mb: 6_144,
@@ -200,6 +208,7 @@ pub(crate) fn vram_plan(budget_bytes: Option<u64>, rt_native: bool) -> Option<Vr
                 rt_native,
                 whole_card_margin_mb = plan.whole_card_margin_bytes >> 20,
                 soft_texture_mb = plan.soft_texture_bytes >> 20,
+                max_texture_mb = if plan.max_texture_bytes == u64::MAX { 0 } else { plan.max_texture_bytes >> 20 },
                 card_buffers_min_kb = plan.card_buffers_min_kb,
                 card_buffers_max_mb = plan.card_buffers_max_mb,
                 window_card_mb = plan.window_card_mb,
@@ -342,10 +351,11 @@ mod tests {
         assert_eq!(p12_no_rt.tier, VramTier::Mid12Gb);
         assert_eq!(p12_no_rt.rt_arena_reserve_bytes, 0);
         assert_eq!(p12_no_rt.whole_card_margin_bytes, 640 * MIB);
-        assert_eq!(p12_no_rt.soft_texture_bytes, 2_816 * MIB);
+        assert_eq!(p12_no_rt.soft_texture_bytes, 3_200 * MIB);
+        assert_eq!(p12_no_rt.max_texture_bytes, 4_096 * MIB);
         assert_eq!(p12_no_rt.soft_idle_ms, 3_000);
         assert_eq!(p12_no_rt.card_buffers_min_kb, 64);
-        assert_eq!(p12_no_rt.card_buffers_max_mb, 1_152);
+        assert_eq!(p12_no_rt.card_buffers_max_mb, 1_408);
         assert_eq!(p12_no_rt.window_card_mb, 768);
         assert_eq!(p12_no_rt.window_card_percent, 90);
         assert_eq!(p12_no_rt.window_idle_ms, 3_000);

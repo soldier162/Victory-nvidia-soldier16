@@ -627,10 +627,11 @@ pub(crate) fn window_room_kept() -> u64 {
     if !crate::pc_pipeline::on() || !cards() {
         return 0;
     }
-    // Keep at most 768 MiB ahead of active windows so background texture mip
-    // streaming leaves local VRAM for hot 4 MiB vertex/index/constant windows
-    // without crowding out first-upload bindless world or foliage textures.
-    window_card_most().min(768 << 20).saturating_sub(WINDOW_CARD_BYTES.load(Ordering::Relaxed))
+    // Keep at most 512 MiB ahead of active windows (run 20261201-193505 settled
+    // at 462 MiB of 4 MiB windows) so background texture mip streaming leaves
+    // local VRAM for hot vertex/index/constant windows without holding 306 MiB
+    // of unused reserve once the world is resident.
+    window_card_most().min(512 << 20).saturating_sub(WINDOW_CARD_BYTES.load(Ordering::Relaxed))
 }
 
 /// The copies in the card's memory, and with [`find_copied`] the same
