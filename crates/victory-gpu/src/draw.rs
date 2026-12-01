@@ -8433,11 +8433,7 @@ fn shared_tables() -> bool {
 /// one asked.
 fn park_tables() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| match std::env::var("VICTORY_PARK_TABLES").ok().as_deref().map(str::trim) {
-        Some("1") => true,
-        Some("0") => false,
-        _ => crate::pc_pipeline::on(),
-    })
+    *ON.get_or_init(|| crate::switch::on("VICTORY_PARK_TABLES"))
 }
 
 /// Whether a table that finds no dynamic slots reads a run another list

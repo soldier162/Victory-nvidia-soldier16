@@ -495,7 +495,10 @@ pub fn use_texture_cache(dir: PathBuf) {
             mb = bytes >> 20,
             "pc texture cache opened"
         );
-        if active && bytes > 0 {
+        // Only pre-warm 2 GiB of `.vtex` data into standby RAM when at least
+        // 20 GiB of physical RAM is free at launch (run 20261201-155756 started
+        // with 11.2 GiB free and dropped to 14 MB free during world load).
+        if active && bytes > 0 && crate::host::available_physical_ram().is_some_and(|free| free >= 20 << 30) {
             let warm_dir = dir;
             let _ = std::thread::Builder::new()
                 .name("victory-texstore-warm".into())

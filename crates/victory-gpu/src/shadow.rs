@@ -625,7 +625,7 @@ pub(crate) fn window_room_kept() -> u64 {
     // At most 1.5 GiB is kept: on a 12 GB card the render targets, the copies of title buffers
     // and the rest held 4.8 GB in run 20261130-235705, which leaves about 4.6 GB under the
     // plan's margin for textures and windows together (2.9 GB of textures by the plan).
-    window_card_most().min(1536 << 20).saturating_sub(WINDOW_CARD_BYTES.load(Ordering::Relaxed))
+    window_card_most().min(768 << 20).saturating_sub(WINDOW_CARD_BYTES.load(Ordering::Relaxed))
 }
 
 /// The copies in the card's memory, and with [`find_copied`] the same
@@ -1123,7 +1123,13 @@ fn window_room_for(size: u64) -> Option<ID3D12Resource> {
         // 166 MB of 5,386 MB of windows on the card at 9,110 of 9,818 MB used: every vertex,
         // index and constant the title's compute passes read crossed the bus.
         if let Some(plan) = crate::pc_pipeline::vram_plan(Some(budget), rt_arenas_on()) {
-            if used.saturating_add(size) > budget.saturating_sub(plan.whole_card_margin_bytes) {
+            // Keep `targets_room_kept` free until world render targets exist so
+            // load-time windows never push 3440x1440 render targets over live
+            // DXGI budget (run 20261201-155756: 10,123 of 9,514 MB).
+            let reserved = crate::resource::targets_room_kept(memory);
+            if used.saturating_add(reserved).saturating_add(size)
+                > budget.saturating_sub(plan.whole_card_margin_bytes)
+            {
                 WINDOW_ROOM_REFUSED[0].fetch_add(1, Ordering::Relaxed);
                 WINDOW_ROOM_REFUSED[1].fetch_add(size, Ordering::Relaxed);
                 return None;
@@ -1160,16 +1166,17 @@ pub(crate) type DirtyRanges = Arc<Vec<(usize, usize)>>;
 /// Windows get their side in the card's own memory ([`window_room_for`])
 /// only once asked for in this many frames after the one they were made in,
 /// those asked for in the most frames first (`VICTORY_CARD_WINDOWS_LATE`;
-/// "1" is 2 frames, another number that many; unset or 0, when made, as
-/// before). Made with the window, the room went to whichever came first,
-/// and many windows are read in one frame only.
+/// "1" is 2 frames, another number that many; unset under
+/// `VICTORY_PC_PIPELINE=1` is 3 frames so one-shot load windows stay out of
+/// VRAM while hot multi-frame windows promote once render targets settle).
 fn card_late() -> u32 {
     static FRAMES: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *FRAMES.get_or_init(|| {
         match std::env::var("VICTORY_CARD_WINDOWS_LATE").ok().as_deref().map(str::trim) {
-            Some("0") | None => 0,
+            Some("0") => 0,
             Some("1") => 2,
             Some(s) => s.parse::<u32>().unwrap_or(0),
+            None => if crate::pc_pipeline::on() { 3 } else { 0 },
         }
     })
 }
@@ -6149,7 +6156,7 @@ pub(crate) fn let_go_idle() {
         }
         let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
         let card_ms = card_windows_idle_ms();
-        let idle: Vec<(u64, u64)> = map
+        let mut idle: Vec<(u64, u64)> = map
             .iter()
             .filter(|(_, s)| {
                 let ms = if card_ms > 0 && s.card.is_some() { idle_ms.min(card_ms) } else { idle_ms };
@@ -6162,6 +6169,46 @@ pub(crate) fn let_go_idle() {
             })
             .map(|(key, _)| *key)
             .collect();
+        // Emergency VRAM valve (`VICTORY_PC_PIPELINE=1`): if live DXGI usage
+        // rises within 384 MiB of `budget` (e.g. after 3440x1440 render targets
+        // allocate or another app lowers DXGI's budget), shed the coldest
+        // unreferenced card windows immediately down to `budget - 640 MiB` so
+        // WDDM never pages active render targets across PCIe.
+        if crate::pc_pipeline::on()
+            && let Some([budget, used, ..]) = host().and_then(|h| h.video_memory())
+            && used > budget.saturating_sub(384 << 20)
+        {
+            let target_free = used.saturating_sub(budget.saturating_sub(640 << 20));
+            let already: u64 = idle
+                .iter()
+                .filter_map(|k| map.get(k))
+                .filter(|s| s.card.is_some())
+                .map(|s| s.len)
+                .sum();
+            if already < target_free {
+                let mut candidates: Vec<((u64, u64), u32, u64)> = map
+                    .iter()
+                    .filter(|(k, s)| {
+                        s.window
+                            && s.card.is_some()
+                            && !idle.contains(k)
+                            && Arc::strong_count(s) == 1
+                            && crate::host::references(&s.buffer) == 1
+                            && s.card.as_ref().is_none_or(|c| c.staging.shared().is_none_or(|b| crate::host::references(b) == 1))
+                    })
+                    .map(|(k, s)| (*k, s.frames.load(Ordering::Relaxed), s.len))
+                    .collect();
+                candidates.sort_unstable_by_key(|&(_, frames, _)| frames);
+                let mut shed = already;
+                for (k, _, len) in candidates {
+                    if shed >= target_free {
+                        break;
+                    }
+                    idle.push(k);
+                    shed += len;
+                }
+            }
+        }
         idle.into_iter().filter_map(|key| map.remove(&key)).collect()
     };
     card_late_windows();

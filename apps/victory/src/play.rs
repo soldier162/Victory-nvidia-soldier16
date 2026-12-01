@@ -169,7 +169,6 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_UNDER_PARTS", "1"),
     ("VICTORY_SEND_THREAD", "1"),
     ("VICTORY_SHARED_TABLES", "1"),
-    ("VICTORY_PARK_TABLES", "1"),
     ("VICTORY_SAME_TABLES", "1"),
     ("VICTORY_ROOT_TAILS", "1"),
     ("VICTORY_DUE_INDEX", "1"),
