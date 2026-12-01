@@ -6241,6 +6241,23 @@ pub(crate) fn reclaim_finished_nonblocking() {
     }
 }
 
+/// Whether any submitted flights are currently in the air or waiting to be
+/// taken by the relay (`line.taking > 0 || !line.line.is_empty()`), or under
+/// direct submission without the relay (`!late()` returns false). Used by
+/// `draw::reclaim_dynamic_room` so recording threads do not loop calling
+/// `settle_for_fence()` when unsubmitted recording lists, rather than GPU
+/// flights, hold the dynamic descriptor ring.
+pub(crate) fn flights_in_air() -> bool {
+    if !late() {
+        return false;
+    }
+    if relay() && settle_unlocked() {
+        let line = line();
+        return line.taking > 0 || !line.line.is_empty();
+    }
+    true
+}
+
 #[cfg(test)]
 #[test]
 fn host_fence_completion_rejects_removed_device() {

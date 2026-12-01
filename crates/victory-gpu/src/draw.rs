@@ -8410,10 +8410,19 @@ fn ready_once() -> bool {
 
 /// Whether a table made afresh with no constant views in it is used as it
 /// is by the frame's other lists that ask for the same one
-/// (`VICTORY_SHARED_TABLES=1`; off, each list makes its own, as before).
+/// (`VICTORY_SHARED_TABLES=1`; also on under `VICTORY_PC_PIPELINE=1` unless
+/// `=0`, since on 1,000,000-view NVIDIA heaps 737,855 title slots leave a
+/// 262,144-slot dynamic ring and unshared lists in run 20261201-180145 dropped
+/// up to 192.6 draws/frame, turning the sky black on heavy frames).
 fn shared_tables() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| crate::switch::on("VICTORY_SHARED_TABLES"))
+    *ON.get_or_init(|| {
+        if crate::pc_pipeline::on() {
+            crate::toggled!("VICTORY_SHARED_TABLES")
+        } else {
+            crate::switch::on("VICTORY_SHARED_TABLES")
+        }
+    })
 }
 
 /// Whether a shared table whose last list has run is kept for the frame's
@@ -8425,7 +8434,13 @@ fn shared_tables() -> bool {
 /// one asked.
 fn park_tables() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| crate::switch::on("VICTORY_PARK_TABLES"))
+    *ON.get_or_init(|| {
+        if crate::pc_pipeline::on() {
+            crate::toggled!("VICTORY_PARK_TABLES")
+        } else {
+            crate::switch::on("VICTORY_PARK_TABLES")
+        }
+    })
 }
 
 /// Whether a table that finds no dynamic slots reads a run another list
@@ -8436,7 +8451,13 @@ fn park_tables() -> bool {
 /// remade, and 4,531 tables were refused.
 fn same_tables() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| crate::switch::on("VICTORY_SAME_TABLES"))
+    *ON.get_or_init(|| {
+        if crate::pc_pipeline::on() {
+            crate::toggled!("VICTORY_SAME_TABLES")
+        } else {
+            crate::switch::on("VICTORY_SAME_TABLES")
+        }
+    })
 }
 
 /// `n` dynamic slots of `host` once the tables parked in the title heap at
@@ -8448,8 +8469,8 @@ fn unparked_room(heap: usize, host: &crate::descriptor::host::HostHeap, n: u32) 
 /// Reclaims dynamic descriptor slots from settled flights: tries lock-free
 /// `reclaim_finished_nonblocking` + `unparked_room` first so `VICTORY_THIN=1`
 /// workers avoid unnecessary fence waits, and falls back to unlocked
-/// `settle_for_fence` (`VICTORY_SETTLE_UNLOCKED=1`) only if still short so
-/// zero sky/water/world draws are ever dropped.
+/// `settle_for_fence` (`VICTORY_SETTLE_UNLOCKED=1`) only while GPU flights
+/// remain in the air so recording threads never spin when open lists hold the ring.
 fn reclaim_dynamic_room(heap: usize, host: &crate::descriptor::host::HostHeap, n: u32) -> Option<u32> {
     if crate::pc_pipeline::on() {
         crate::host::reclaim_finished_nonblocking();
@@ -8458,6 +8479,9 @@ fn reclaim_dynamic_room(heap: usize, host: &crate::descriptor::host::HostHeap, n
         }
     }
     for _ in 0..8 {
+        if crate::pc_pipeline::on() && !crate::host::flights_in_air() {
+            break;
+        }
         crate::host::settle_for_fence();
         if crate::pc_pipeline::on() {
             crate::host::reclaim_finished_nonblocking();

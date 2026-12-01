@@ -627,9 +627,10 @@ pub(crate) fn window_room_kept() -> u64 {
     if !crate::pc_pipeline::on() || !cards() {
         return 0;
     }
-    // Keep at most 512 MiB ahead of active windows so startup reserves never
-    // crowd out bindless world and foliage textures on 12 GB cards.
-    window_card_most().min(512 << 20).saturating_sub(WINDOW_CARD_BYTES.load(Ordering::Relaxed))
+    // Keep at most 768 MiB ahead of active windows so background texture mip
+    // streaming leaves local VRAM for hot 4 MiB vertex/index/constant windows
+    // without crowding out first-upload bindless world or foliage textures.
+    window_card_most().min(768 << 20).saturating_sub(WINDOW_CARD_BYTES.load(Ordering::Relaxed))
 }
 
 /// The copies in the card's memory, and with [`find_copied`] the same
@@ -6198,15 +6199,18 @@ pub(crate) fn let_go_idle() {
             .map(|(key, _)| *key)
             .collect();
         // Emergency VRAM valve (`VICTORY_PC_PIPELINE=1`): if live DXGI usage
-        // rises within 384 MiB of `budget` (e.g. after 3440x1440 render targets
-        // allocate or another app lowers DXGI's budget), shed the coldest
-        // unreferenced card windows immediately down to `budget - 640 MiB` so
-        // WDDM never pages active render targets across PCIe.
+        // rises within `whole_card_margin_bytes` of `budget` (e.g. after
+        // 3440x1440 render targets allocate or another app lowers DXGI's budget),
+        // shed the coldest unreferenced card windows immediately down to
+        // `budget - margin - 256 MiB` so WDDM never pages active render targets
+        // or textures across PCIe.
         if crate::pc_pipeline::on()
             && let Some([budget, used, ..]) = host().and_then(|h| h.video_memory())
-            && used > budget.saturating_sub(384 << 20)
+            && let margin = crate::pc_pipeline::vram_plan(Some(budget), rt_arenas_on())
+                .map_or(512 << 20, |p| p.whole_card_margin_bytes)
+            && used > budget.saturating_sub(margin)
         {
-            let target_free = used.saturating_sub(budget.saturating_sub(640 << 20));
+            let target_free = used.saturating_sub(budget.saturating_sub(margin.saturating_add(256 << 20)));
             let already: u64 = idle
                 .iter()
                 .filter_map(|k| map.get(k))
