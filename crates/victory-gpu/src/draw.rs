@@ -8469,8 +8469,7 @@ fn reclaim_dynamic_room(heap: usize, host: &crate::descriptor::host::HostHeap, n
             return Some(got);
         }
     }
-    let attempts = if crate::pc_pipeline::on() { 2 } else { 8 };
-    for _ in 0..attempts {
+    for _ in 0..8 {
         if crate::pc_pipeline::on() && !crate::host::flights_in_air() {
             break;
         }

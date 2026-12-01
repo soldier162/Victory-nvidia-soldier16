@@ -91,7 +91,7 @@ impl DynamicSlots {
     pub(crate) fn with_segregated(mut self, segregated: bool) -> Self {
         self.segregated = segregated;
         if segregated && self.len >= 512 {
-            self.cursor = self.len / 8;
+            self.cursor = self.len / 16;
         }
         self
     }
@@ -160,15 +160,16 @@ impl DynamicSlots {
     }
 
     /// Segregated allocation for `1 <= n < 64` when `self.len >= 512`:
-    /// - `n == 1` wraps inside `[0, len / 8)` before spilling higher.
-    /// - `2 <= n < 64` wraps inside `[len / 8, len / 2)` before spilling to
-    ///   `[0, len / 8)` and finally `[len / 2, len)`.
+    /// - `n == 1` wraps inside `[0, len / 16)` (`16,384` slots) before spilling higher.
+    /// - `2 <= n < 64` wraps inside `[len / 16, len / 4)` (`49,152` slots) before
+    ///   spilling to `[0, len / 16)` and finally higher.
     ///
-    /// Keeps the upper half (`len / 2 .. len`) clear for `>= 64`-slot tables.
+    /// Keeps three quarters of the ring (`len / 4 .. len`, `196,608` slots = `759`
+    /// `259`-slot tables) clear for large constant-bearing tables (run 20261201-202453).
     fn alloc_segregated_small(&mut self, n: u32) -> Option<u32> {
         let len = self.len as usize;
-        let one_end = len / 8;
-        let mid_end = len / 2;
+        let one_end = len / 16;
+        let mid_end = len / 4;
         let count = n as usize;
         if count == 1 {
             let c = (self.one_cursor as usize).min(one_end);
@@ -224,15 +225,15 @@ impl DynamicSlots {
     }
 
     /// Top-down allocation for contiguous large descriptor tables (`n >= 64`):
-    /// wraps within `[len / 2, len)` first so `hi_cursor` does not march down
-    /// into the small-slot lower half while the upper half is free, spilling
-    /// into `[0, len / 2)` only when the upper half has no `n`-slot run.
+    /// wraps within `[len / 4, len)` (`196,608` slots) first so `hi_cursor` does
+    /// not march down into the small-slot quarter while the upper three quarters
+    /// are free, spilling into `[0, len / 4)` only when needed.
     fn alloc_top_down(&mut self, n: u32) -> Option<u32> {
         if self.free < n || n >= self.too_long_hi {
             return None;
         }
         let len = self.len as usize;
-        let mid_start = if self.len >= 512 { len / 2 } else { 0 };
+        let mid_start = if self.len >= 512 { len / 4 } else { 0 };
         let hi = (self.hi_cursor as usize).clamp(mid_start, len);
         let count = n as usize;
         let found = self
@@ -1353,18 +1354,17 @@ mod tests {
         }
         assert_eq!(seg.free(), CAP);
 
-        // Multi-frame churn with 2..63-slot shared tables + 1-slot root views
-        // (run 20261201-200308: 14,733 draws/frame): small cursors must wrap
-        // inside the lower half and never march into `CAP / 2 .. CAP`.
+        // Multi-frame churn with 2..63-slot shared tables + 1-slot root views +
+        // 650 concurrent 259-slot tables (run 20261201-202453: 304 lists/frame).
         let mut pinned = Vec::new();
         for frame in 0..40u32 {
             let mut flight = Vec::new();
             for i in 0..600u32 {
                 let s1 = seg.alloc(1).expect("1-slot root view");
                 let sm = seg.alloc(24).expect("24-slot shared table");
-                assert!(s1 < CAP / 8, "frame {frame}: 1-slot {s1} left zone 0");
-                assert!((CAP / 8..CAP / 2).contains(&sm), "frame {frame}: 24-slot {sm} left zone 1");
-                if i % 60 == 0 && pinned.len() < 800 {
+                assert!(s1 < CAP / 16, "frame {frame}: 1-slot {s1} left zone 0");
+                assert!((CAP / 16..CAP / 4).contains(&sm), "frame {frame}: 24-slot {sm} left zone 1");
+                if i % 60 == 0 && pinned.len() < 400 {
                     pinned.push((s1, 1));
                     pinned.push((sm, 24));
                 } else {
@@ -1372,10 +1372,10 @@ mod tests {
                     flight.push((sm, 24));
                 }
             }
-            for _ in 0..200 {
-                let big = seg.alloc(258).expect("258-slot table must never fragment");
-                assert!(big >= CAP / 2, "frame {frame}: 258-slot {big} entered lower half");
-                flight.push((big, 258));
+            for _ in 0..650 {
+                let big = seg.alloc(259).expect("259-slot table must never fragment");
+                assert!(big >= CAP / 4, "frame {frame}: 259-slot {big} entered lower quarter");
+                flight.push((big, 259));
             }
             seg.release_batch(flight);
         }
