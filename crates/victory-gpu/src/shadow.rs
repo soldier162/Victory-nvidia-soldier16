@@ -608,6 +608,24 @@ pub(crate) fn card_room_kept() -> u64 {
         .min(SEEN)
         .saturating_sub(CARD_BYTES[0].load(Ordering::Relaxed) + CARD_REFUSED[1].load(Ordering::Relaxed))
         .saturating_add(arena_room_kept())
+        .saturating_add(window_room_kept())
+}
+
+/// Under `VICTORY_PC_PIPELINE=1`: the card's memory the texture queue leaves
+/// for windows outside buffers that have no side on the card yet, up to the
+/// plan's room for windows ([`window_card_most`]). Windows hold the vertices,
+/// indices and constants of the title's own allocator, read by nearly every
+/// draw and compute pass each frame; a texture is sampled by a few. The
+/// textures' idle sweep (`resource::let_go_idle`) counts this as used too, so
+/// idle textures go to make the room. 0 without the plan.
+pub(crate) fn window_room_kept() -> u64 {
+    if !crate::pc_pipeline::on() || !cards() {
+        return 0;
+    }
+    // At most 1.5 GiB is kept: on a 12 GB card the render targets, the copies of title buffers
+    // and the rest held 4.8 GB in run 20261130-235705, which leaves about 4.6 GB under the
+    // plan's margin for textures and windows together (2.9 GB of textures by the plan).
+    window_card_most().min(1536 << 20).saturating_sub(WINDOW_CARD_BYTES.load(Ordering::Relaxed))
 }
 
 /// The copies in the card's memory, and with [`find_copied`] the same
@@ -1099,22 +1117,25 @@ fn window_room_for(size: u64) -> Option<ID3D12Resource> {
     // at `VICTORY_TEXTURE_ROOM_PERCENT` (80-86%) and spilling vertex/meshlet reads to PCIe.
     let memory = host.video_memory();
     if let Some([budget, used, ..]) = memory {
-        let percent = window_card_percent(budget);
-        let pc_cap = crate::pc_pipeline::vram_plan(Some(budget), rt_arenas_on())
-            .map(|plan| (budget / 100 * percent).min(budget.saturating_sub(plan.whole_card_margin_bytes)));
-        let cap = pc_cap.unwrap_or_else(|| crate::resource::room_line(budget));
-        let fits = match pc_cap {
-            Some(limit) => used.saturating_add(size) <= limit,
-            None => crate::resource::card_copy_fits(budget, used, size),
-        };
-        if used + size
+        // `VICTORY_PC_PIPELINE=1`: windows may use the card up to the plan's margin under the
+        // budget. Their room is kept from the textures ([`window_room_kept`]), so the line
+        // the textures stop at is no longer theirs to stop at too. Run 20261130-235705 held
+        // 166 MB of 5,386 MB of windows on the card at 9,110 of 9,818 MB used: every vertex,
+        // index and constant the title's compute passes read crossed the bus.
+        if let Some(plan) = crate::pc_pipeline::vram_plan(Some(budget), rt_arenas_on()) {
+            if used.saturating_add(size) > budget.saturating_sub(plan.whole_card_margin_bytes) {
+                WINDOW_ROOM_REFUSED[0].fetch_add(1, Ordering::Relaxed);
+                WINDOW_ROOM_REFUSED[1].fetch_add(size, Ordering::Relaxed);
+                return None;
+            }
+        } else if used + size
             > window_line(
                 budget,
-                percent,
+                window_card_percent(budget),
                 card_room_kept() + crate::resource::targets_room_kept(memory),
-                cap,
+                crate::resource::room_line(budget),
             )
-            || !fits
+            || !crate::resource::card_copy_fits(budget, used, size)
         {
             WINDOW_ROOM_REFUSED[0].fetch_add(1, Ordering::Relaxed);
             WINDOW_ROOM_REFUSED[1].fetch_add(size, Ordering::Relaxed);
@@ -7824,6 +7845,9 @@ impl Shadow {
             if known && refresh_split() {
                 sample_rewrites(self.data as *const u8, self.start as usize, from, to);
             }
+            if known && self.compares_pages() {
+                return self.copy_changed_pages(from, to);
+            }
             return self.copy(from, to);
         };
         let whole = !known && card.before.get().is_none();
@@ -7865,6 +7889,96 @@ impl Shadow {
                 SEND[3].fetch_add(runs.len() as u64, Ordering::Relaxed);
                 at += n;
             }
+        });
+        to - from
+    }
+
+    /// Whether a refresh of pages the copy held before compares them a 4 KiB
+    /// page at a time and puts in only those that differ
+    /// ([`Shadow::copy_changed_pages`]): `VICTORY_REFRESH_COMPARE` (on under
+    /// `VICTORY_PC_PIPELINE=1` unless `0`, else only with `1`), for a copy
+    /// whose CPU side holds what the title last had there: shaders never
+    /// declared a write to it, it is not the title's own memory, and its CPU
+    /// side is cached memory (not a card buffer the CPU maps, whose reads are
+    /// uncached).
+    ///
+    /// Why: the guards tell writes by 64 KiB block. In run 20261130-224617 a
+    /// refresh copied 65 to 100 MB a frame in 1,200 to 1,500 runs, and of the
+    /// rewritten pages sampled 75 to 87 % held what the copy held already;
+    /// each of those bytes was written again and sent up to the card again.
+    fn compares_pages(&self) -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let on = *ON.get_or_init(|| match std::env::var("VICTORY_REFRESH_COMPARE").ok().as_deref().map(str::trim) {
+            Some("1") => true,
+            Some("0") => false,
+            _ => crate::pc_pipeline::on(),
+        });
+        on && !self.written.load(Ordering::Relaxed)
+            && !self.mapped
+            && self.place.is_none()
+            && !self.data.is_null()
+            && !crate::host::upcheck::on()
+    }
+
+    /// [`Shadow::copy`] for pages the copy held before ([`Shadow::compares_pages`]).
+    /// Where the bytes are: title memory is read once, 64 KiB at a time, into a
+    /// buffer of this thread's (it stays in the cache); each 4 KiB page of it is
+    /// compared with the copy's CPU side, and only a page that differs is
+    /// written there and marked for the card. A page that is the same moves no
+    /// byte at all, to the copy or over the bus.
+    fn copy_changed_pages(&self, from: usize, to: usize) -> usize {
+        thread_local! {
+            static TITLE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+        let (from, to) = (from.max(start), to.min(end));
+        if from >= to {
+            return 0;
+        }
+        TITLE.with_borrow_mut(|title| {
+            title.resize(PAGE, 0);
+            let mut at = from;
+            // The run of changed pages not yet marked: (from, to) in offsets of the copy.
+            let mut run: Option<(usize, usize)> = None;
+            let mark = |run: &mut Option<(usize, usize)>| {
+                if let Some((a, b)) = run.take() {
+                    self.changed(a, b);
+                    self.card_changed(a, b);
+                }
+            };
+            while at < to {
+                let n = (PAGE - at % PAGE).min(to - at);
+                let chunk = &mut title[..n];
+                // (Pages that are not there read as zeros.)
+                crate::host::copy_mapped(chunk.as_mut_ptr(), at as *const u8, n, false);
+                let mut off = 0;
+                while off < n {
+                    let len = (KERNEL_PAGE - (at + off) % KERNEL_PAGE).min(n - off);
+                    let (a, b) = (at + off - start, at + off - start + len);
+                    // SAFETY: inside the mapping of the copy's CPU side (`from` and `to` are cut
+                    // to the buffer), which no shader writes (`written` is false) and which the
+                    // parts of a refresh share with no other thread.
+                    let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(a), len) };
+                    let title = &chunk[off..off + len];
+                    if title == held {
+                        ECHO[0].fetch_add(len as u64, Ordering::Relaxed);
+                        mark(&mut run);
+                    } else {
+                        ECHO[1].fetch_add(len as u64, Ordering::Relaxed);
+                        held.copy_from_slice(title);
+                        match run {
+                            Some((_, ref mut rb)) if *rb == a => *rb = b,
+                            _ => {
+                                mark(&mut run);
+                                run = Some((a, b));
+                            }
+                        }
+                    }
+                    off += len;
+                }
+                at += n;
+            }
+            mark(&mut run);
         });
         to - from
     }
