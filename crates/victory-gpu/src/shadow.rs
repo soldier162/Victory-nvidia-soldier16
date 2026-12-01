@@ -627,10 +627,9 @@ pub(crate) fn window_room_kept() -> u64 {
     if !crate::pc_pipeline::on() || !cards() {
         return 0;
     }
-    // At most 1.5 GiB is kept: on a 12 GB card the render targets, the copies of title buffers
-    // and the rest held 4.8 GB in run 20261130-235705, which leaves about 4.6 GB under the
-    // plan's margin for textures and windows together (2.9 GB of textures by the plan).
-    window_card_most().min(1536 << 20).saturating_sub(WINDOW_CARD_BYTES.load(Ordering::Relaxed))
+    // Keep at most 512 MiB ahead of active windows so startup reserves never
+    // crowd out bindless world and foliage textures on 12 GB cards.
+    window_card_most().min(512 << 20).saturating_sub(WINDOW_CARD_BYTES.load(Ordering::Relaxed))
 }
 
 /// The copies in the card's memory, and with [`find_copied`] the same
@@ -6703,17 +6702,6 @@ impl Shadow {
         }
     }
 
-    /// Whether no GPU write was ever declared inside title range `[from, to)`.
-    #[inline]
-    fn range_unwritten(&self, from: usize, to: usize) -> bool {
-        if !self.written.load(Ordering::Relaxed) || to <= from {
-            return true;
-        }
-        let off = from.saturating_sub(self.start as usize) as u64;
-        let mask = Self::blocks_mask(off, (to - from) as u64);
-        (self.written_blocks.load(Ordering::Relaxed) & mask) == 0
-    }
-
     /// Shaders of `list` may write `[address, address + len)` through an
     /// unordered-access view. Unlike [`Shadow::gpu_writes`] (which also serves
     /// explicit host-recorded `CopyBufferRegion` destinations), this subtracts
@@ -8090,7 +8078,7 @@ impl Shadow {
                     self.changed(at - start, at - start + n);
                     vec![(0, n)]
                 } else {
-                    let runs = if self.range_unwritten(at, at + n) && coalesce_card_runs() {
+                    let runs = if !self.written.load(Ordering::Relaxed) && coalesce_card_runs() {
                         word_runs_and_update_coalesced(at, title, held)
                     } else {
                         word_runs_and_update(at, title, held)
@@ -8129,7 +8117,7 @@ impl Shadow {
             Some("0") => false,
             _ => crate::pc_pipeline::on(),
         });
-        on && self.written_blocks.load(Ordering::Relaxed) != u64::MAX
+        on && !self.written.load(Ordering::Relaxed)
             && !self.mapped
             && self.place.is_none()
             && !self.data.is_null()
@@ -8164,12 +8152,6 @@ impl Shadow {
             };
             while at < to {
                 let n = (PAGE - at % PAGE).min(to - at);
-                if !self.range_unwritten(at, at + n) {
-                    mark(&mut run);
-                    self.copy(at, at + n);
-                    at += n;
-                    continue;
-                }
                 let chunk = &mut title[..n];
                 // (Pages that are not there read as zeros.)
                 crate::host::copy_mapped(chunk.as_mut_ptr(), at as *const u8, n, false);

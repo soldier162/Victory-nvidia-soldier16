@@ -2060,16 +2060,17 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
     if let Some([budget, used, ..]) = memory
         && let Some(plan) = crate::pc_pipeline::vram_plan(Some(budget), crate::shadow::rt_arenas_on())
     {
-        // Under `VICTORY_PC_PIPELINE=1`, active world windows (`WINDOW_CARD_BYTES`)
-        // intentionally occupy `DEFAULT` VRAM past legacy `room_line` (80-86%),
-        // while `texture_floor_bytes` (3 GiB) previously bypassed `used < budget`
-        // and pushed total card usage to 9,693 of 10,059 MB (run 20261201-005119).
-        // Admit new streamed textures up to `soft_texture_bytes + 384 MiB` so long
-        // as whole-card usage stays `whole_card_margin_bytes` below live `budget`.
-        let hard_cap = plan.soft_texture_bytes.saturating_add(384 << 20);
-        let effective_used = used.saturating_sub(crate::pool::texture_room().min(256 << 20));
-        return filled < hard_cap
-            && effective_used < budget.saturating_sub(plan.whole_card_margin_bytes)
+        // Under `VICTORY_PC_PIPELINE=1`, `soft_texture_bytes` is the idle-sweep
+        // target in `let_go_idle`, NOT a hard upload refusal wall: in run
+        // 20261201-171837, capping `filled` at `soft_texture_bytes + 384 MiB`
+        // (1,792 MiB) refused 21,532 bindless foliage and world textures once
+        // `filled` reached 2,036 MB even though whole-card VRAM was 8,251 MB of
+        // a 10,403 MB budget (2.15 GB free). Admit active textures whenever
+        // whole-card usage stays `whole_card_margin_bytes` below live `budget`.
+        let effective_used = used
+            .saturating_sub(crate::pool::texture_room().min(256 << 20))
+            .saturating_add(targets_room_kept(memory));
+        return effective_used < budget.saturating_sub(plan.whole_card_margin_bytes)
             && !real_budget_blocks(true, budget, used);
     }
     let mut floor = texture_floor_bytes(memory.map(|[budget, ..]| budget));
@@ -2272,15 +2273,13 @@ fn first_upload_decision(
     if allowance_mb == 0 {
         return FirstUpload::AllowanceOff;
     }
-    let mut ceiling = room_line(budget).saturating_add(allowance_mb << 20).min(budget / 100 * 80);
-    // `VICTORY_PC_PIPELINE=1`: first uploads stop 512 MiB past the plan's soft texture size, not at
-    // 80% of the card. Run 20261130-224617 admitted 29,152 first uploads past "no room" and grew the
-    // texture copies to 4,667 MB, which pushed the card to 10,037 MB over a 9,977 MB budget (WDDM
-    // paging, 48 ms to 82 ms of card time a frame while driving).
+    let ceiling = room_line(budget).saturating_add(allowance_mb << 20).min(budget / 100 * 80);
+    // Keep `ceiling` at 80% of `budget` (`let_go_idle` sweeps idle textures
+    // above `plan.soft_texture_bytes`), while `guard` below stops new heap
+    // blocks at `budget - plan.whole_card_margin_bytes`: clamping `ceiling` to
+    // `soft_texture_bytes + 512 MiB` refused 39,146 active bindless foliage
+    // textures in run 20261201-171837 with 2.15 GB of local VRAM still free.
     let plan = crate::pc_pipeline::vram_plan(Some(budget), crate::shadow::rt_arenas_on());
-    if let Some(plan) = plan {
-        ceiling = ceiling.min(plan.soft_texture_bytes.saturating_add(512 << 20));
-    }
     // The 80% ceiling is on bytes held by host copies of textures, not on
     // every byte the title has on the card. Using `used - free texture
     // blocks` here counted the title's render targets twice: at 22:41:23

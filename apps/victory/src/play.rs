@@ -186,7 +186,7 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_SWEEP_AHEAD", "1"),
     ("VICTORY_SUBMIT_SPLIT", "1"),
     ("VICTORY_OFF_LINE", "1"),
-    ("VICTORY_LATE_WAIT_LISTS", "384"),
+    ("VICTORY_LATE_WAIT_LISTS", "256"),
     ("VICTORY_LIBRARY_KEEP_MB", "0"),
     ("VICTORY_WARM_LIBRARY_ALL", "1"),
     ("VICTORY_TEXTURE_CACHE", "1"),
