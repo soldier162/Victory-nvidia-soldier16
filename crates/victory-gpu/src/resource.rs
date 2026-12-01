@@ -2195,11 +2195,20 @@ fn first_upload_allowance_mb() -> u64 {
 fn effective_first_upload_memory(memory: Option<[u64; 4]>) -> Option<[u64; 4]> {
     let mut mem = memory?;
     if let Some(plan) = crate::pc_pipeline::vram_plan(Some(mem[0]), crate::shadow::rt_arenas_on()) {
-        // Guard local GDDR VRAM against WDDM oversubscription and preserve any
-        // unallocated ray-tracing arena reserve when admitting new texture heaps.
+        // Guard local GDDR VRAM against WDDM oversubscription, preserve any
+        // unallocated ray-tracing arena reserve, and before world render targets
+        // exist (`world_since() < 5 s`, run 20261201-192024 where loading-screen
+        // texture heaps took 4,725 MB before 3440x1440 DLAA targets arrived)
+        // keep `targets_room_kept` free for the incoming scene render targets.
+        let startup_targets = if crate::world_since().is_some_and(|t| t.elapsed().as_secs() >= 5) {
+            0
+        } else {
+            targets_room_kept(memory)
+        };
         let keep = plan
             .whole_card_margin_bytes
-            .saturating_add(crate::shadow::arena_room_kept());
+            .saturating_add(crate::shadow::arena_room_kept())
+            .saturating_add(startup_targets);
         mem[0] = mem[0].saturating_sub(keep);
     }
     Some(mem)

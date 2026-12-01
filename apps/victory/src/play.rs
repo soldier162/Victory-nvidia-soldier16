@@ -187,6 +187,8 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_LIBRARY_KEEP_MB", "0"),
     ("VICTORY_WARM_LIBRARY_ALL", "1"),
     ("VICTORY_TEXTURE_CACHE", "1"),
+    ("VICTORY_ALIAS_TARGETS", "1"),
+    ("VICTORY_STREAMLINE_PRESENT", "1"),
     ("VICTORY_CARD_CPU_HEAP", "1"),
     ("VICTORY_REFRESH_SPANS", "1"),
     ("VICTORY_HEAP_HOOKS", "1"),
@@ -812,7 +814,7 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
         let heaps = if res == "wide" || res == "4k" {
             Some(("8000", "1600"))
         } else if res == "ultrawide" || wide_custom {
-            Some(("3328", "1088"))
+            Some(("2976", "960"))
         } else {
             None
         };
