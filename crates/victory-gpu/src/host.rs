@@ -736,11 +736,11 @@ pub(crate) fn ram_idle_ms(avail_phys: Option<u64>) -> u64 {
         // `ram_idle_for` still held idle windows for 2 to 10 s. Reclaim unreferenced
         // L0 windows faster under 8 GiB free so the OS never pages upload rings.
         const GIB: u64 = 1024 * 1024 * 1024;
-        if avail < 3 * GIB {
+        if avail < 4 * GIB {
             return 1_000;
         }
-        if avail < 8 * GIB {
-            return 3_000;
+        if avail < 10 * GIB {
+            return 2_500;
         }
     }
     ram_idle_for(effective, keep_freed() && !crate::residency::limited_host_ram())
@@ -3623,10 +3623,18 @@ static UPLOAD_SPARE: [Mutex<Spare<Chunk>>; 2] = [const { Mutex::new(Spare::new()
 fn upload_pool_most() -> u64 {
     static MB: OnceLock<u64> = OnceLock::new();
     *MB.get_or_init(|| {
+        let large = if crate::pc_pipeline::on() && crate::residency::limited_host_ram() {
+            // Run 20261202-154512: 2 x 1,024 MiB L0 upload spare pools helped push
+            // a 32 GiB host with native RT down to 279 MiB of free physical RAM;
+            // 2 x 256 MiB keeps 1.5 GiB of physical RAM free while reusing bursts.
+            256
+        } else {
+            1024
+        };
         crate::residency::scaled_default(
             std::env::var("VICTORY_UPLOAD_POOL_MB").ok().and_then(|v| v.trim().parse().ok()),
             128,
-            1024,
+            large,
         )
     }) << 20
 }

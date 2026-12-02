@@ -199,10 +199,15 @@ pub(super) fn give_back(slot: Slot) {
     if slot.bounce.as_ref().is_some_and(|b| b.1 > RETAINED_BYTES) {
         return; // Never pooled; release without holding the shared queue lock.
     }
+    let pool_cap = if crate::pc_pipeline::on() && crate::residency::limited_host_ram() {
+        64 << 20
+    } else {
+        RETAINED_BYTES
+    };
     let mut guard = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(Some(q)) = guard.as_mut() {
         q.free.push(slot);
-        while q.free.iter().map(|s| s.bounce.as_ref().map_or(0, |b| b.1)).sum::<u64>() > RETAINED_BYTES {
+        while q.free.iter().map(|s| s.bounce.as_ref().map_or(0, |b| b.1)).sum::<u64>() > pool_cap {
             q.free.pop();
         }
     }

@@ -492,6 +492,7 @@ pub(crate) mod card {
     pub(crate) struct NativeBinds {
         pub seals: u64,
         pub slot: u32,
+        pub strict_seal: bool,
     }
 
     /// The pass's source: [`BODY`] after the constants it shares with the
@@ -549,9 +550,10 @@ cbuffer Step : register(b0) {
     uint veto_lo;
     uint veto_hi;
 #if NATIVE
-    // The slot of the top level these records are for, and padding.
+    // The slot of the top level these records are for, and whether a missing
+    // active record zeroes the slot's seal word.
     uint slot;
-    uint spare;
+    uint strict_seal;
 #endif
 };
 // The lookup table.
@@ -705,13 +707,21 @@ void main(uint3 group : SV_GroupID, uint gi : SV_GroupIndex) {
                 }
             } else {
                 if (active) {
-                    // One that can be hit and is not ours: the slot is not
-                    // whole, and nothing is traced in it.
-                    seals.Store(slot * SLOT_BYTES, 0);
+                    // One that can be hit and is not ours: in strict mode (or
+                    // before any bottom level is in the table) the slot is not
+                    // whole; otherwise only this record becomes an inactive
+                    // null DXR instance so one unbuilt proxy does not veto a
+                    // whole world top level.
+                    if (strict_seal != 0 || rows == 0) {
+                        seals.Store(slot * SLOT_BYTES, 0);
+                    }
                     InterlockedAdd(counted[MISSING], 1);
                     InterlockedAdd(counted[BY + min(got, MISSING_CAUSES - 1)], 1);
                 } else {
                     InterlockedAdd(counted[INACTIVE], 1);
+                }
+                if (strict_seal == 0) {
+                    w[12] &= 0x00ffffffu;
                 }
                 // Never hit: no veto box in a build of this mode.
                 w[14] = 0;
@@ -940,6 +950,7 @@ void main(uint3 group : SV_GroupID, uint gi : SV_GroupIndex) {
                 let words = match native {
                     Some(native) => {
                         step[8] = native.slot;
+                        step[9] = u32::from(native.strict_seal);
                         step.len()
                     }
                     None => 8,
@@ -1697,10 +1708,10 @@ mod tests {
                 veto_bottom: 0x9_0000_0000,
             };
             // A slot the seal has no word for records nothing.
-            assert!(!card::dispatched_native(&list, (&root, &pso), &binds, &card::NativeBinds { seals, slot: SEAL_SLOTS }, &runs, |_: &u32| a));
+            assert!(!card::dispatched_native(&list, (&root, &pso), &binds, &card::NativeBinds { seals, slot: SEAL_SLOTS, strict_seal: true }, &runs, |_: &u32| a));
             // A seal off a dword records nothing either.
-            assert!(!card::dispatched_native(&list, (&root, &pso), &binds, &card::NativeBinds { seals: seals + 2, slot }, &runs, |_: &u32| a));
-            assert!(card::dispatched_native(&list, (&root, &pso), &binds, &card::NativeBinds { seals, slot }, &runs, |_: &u32| a));
+            assert!(!card::dispatched_native(&list, (&root, &pso), &binds, &card::NativeBinds { seals: seals + 2, slot, strict_seal: true }, &runs, |_: &u32| a));
+            assert!(card::dispatched_native(&list, (&root, &pso), &binds, &card::NativeBinds { seals, slot, strict_seal: true }, &runs, |_: &u32| a));
             for card in &cards[1..] {
                 list.ResourceBarrier(&[state(card, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
             }

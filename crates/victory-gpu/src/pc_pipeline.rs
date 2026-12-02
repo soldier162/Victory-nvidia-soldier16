@@ -124,21 +124,23 @@ impl VramPlan {
             //   and 20261201-205512 measured 1,240-1,262 MiB total >= 64 KiB title
             //   buffers (`card_buffers_max_mb >= 1,312` holds all of them in GDDR VRAM
             //   with 0.0 ms CPU snapshots).
-            // - run 20261202-150443 verified `VICTORY_POOL_SMALL=1` dropped steady-state
-            //   non-RT DXGI `used` to `7,299 / 11,175 MiB` (`3,876 MiB` free GDDR7), so
-            //   native RTX (`~1.5 GiB` for RT arenas + DXR pools) fits with all >= 64 KiB
-            //   buffers (`1,344 MiB`) and active 4 MiB world windows (`768 MiB`) kept on
-            //   the card instead of spilling back to CPU/PCIe copies.
+            // - run 20261202-154512 (`VICTORY_RT_HW=native-card`) measured 1,185 MiB in
+            //   card buffer copies, 512 MiB in window card sides, and 1,610 MiB in active
+            //   texture copies, while cumulative streamed textures (3,677 MiB) pushed
+            //   DXGI `used` to 10,143 / 10,634 MiB. Setting `whole_card_margin_bytes` to
+            //   1,024 MiB and `soft`/`max_texture_bytes` to 1,536 / 1,920 MiB keeps all
+            //   1,280 MiB of >= 64 KiB buffers + 640 MiB active windows + DXR structures
+            //   in GDDR7 VRAM with > 1 GiB of headroom so WDDM never spills to system RAM.
             VramTier::Mid12Gb => Self {
                 tier,
-                whole_card_margin_bytes: if rt_native { 640 * MIB } else { 768 * MIB },
-                soft_texture_bytes: if rt_native { 1_920 * MIB } else { 2_688 * MIB },
-                max_texture_bytes: if rt_native { 2_688 * MIB } else { 3_328 * MIB },
-                soft_idle_ms: 3_000,
+                whole_card_margin_bytes: if rt_native { 1_024 * MIB } else { 768 * MIB },
+                soft_texture_bytes: if rt_native { 1_536 * MIB } else { 2_688 * MIB },
+                max_texture_bytes: if rt_native { 1_920 * MIB } else { 3_328 * MIB },
+                soft_idle_ms: if rt_native { 2_000 } else { 3_000 },
                 card_buffers_min_kb: 64,
-                card_buffers_max_mb: if rt_native { 1_344 } else { 1_408 },
-                window_card_mb: if rt_native { 768 } else { 896 },
-                window_card_percent: if rt_native { 88 } else { 90 },
+                card_buffers_max_mb: if rt_native { 1_280 } else { 1_408 },
+                window_card_mb: if rt_native { 640 } else { 896 },
+                window_card_percent: if rt_native { 86 } else { 90 },
                 window_idle_ms: 5_000,
                 rt_arena_reserve_bytes: if rt_native { 1_152 * MIB } else { 0 },
             },
@@ -339,14 +341,14 @@ mod tests {
         // RTX 5070 / 4070 SUPER class (~10,180-11,200 MiB DXGI budget).
         let p12_rt = VramPlan::for_budget(10_437 * MIB, true);
         assert_eq!(p12_rt.tier, VramTier::Mid12Gb);
-        assert_eq!(p12_rt.whole_card_margin_bytes, 640 * MIB);
-        assert_eq!(p12_rt.soft_texture_bytes, 1_920 * MIB);
-        assert_eq!(p12_rt.max_texture_bytes, 2_688 * MIB);
-        assert_eq!(p12_rt.soft_idle_ms, 3_000);
+        assert_eq!(p12_rt.whole_card_margin_bytes, 1_024 * MIB);
+        assert_eq!(p12_rt.soft_texture_bytes, 1_536 * MIB);
+        assert_eq!(p12_rt.max_texture_bytes, 1_920 * MIB);
+        assert_eq!(p12_rt.soft_idle_ms, 2_000);
         assert_eq!(p12_rt.card_buffers_min_kb, 64);
-        assert_eq!(p12_rt.card_buffers_max_mb, 1_344);
-        assert_eq!(p12_rt.window_card_mb, 768);
-        assert_eq!(p12_rt.window_card_percent, 88);
+        assert_eq!(p12_rt.card_buffers_max_mb, 1_280);
+        assert_eq!(p12_rt.window_card_mb, 640);
+        assert_eq!(p12_rt.window_card_percent, 86);
         assert_eq!(p12_rt.window_idle_ms, 5_000);
         assert_eq!(p12_rt.rt_arena_reserve_bytes, 1_152 * MIB);
 

@@ -3300,14 +3300,15 @@ const SCRATCH_MOST: u64 = 1 << 30;
 /// a frame's builds: run F's rates would be some 5 MB a frame) to begin
 /// with; a region that runs out is made again twice as large, up to
 /// [`DECODE_MOST`].
-const DECODE_FIRST: u64 = 16 << 20;
+const DECODE_FIRST: u64 = 24 << 20;
 const DECODE_MOST: u64 = 256 << 20;
 /// What the decode pass's output is aligned to in its ring (DXR wants an
 /// index or a component's bytes; a dword store wants 4).
 const DECODE_ALIGN: u64 = 16;
-/// Bytes of one region of the instance ring: 65,536 records, two whole top
-/// levels of [`TOP_CAPACITY`] (run F: 4,768 instances a frame).
-const INSTANCES_BYTES: u64 = 4 << 20;
+/// Bytes of one region of the instance ring: 65,536 records plus per-frame
+/// decode, leaf, and lookup-table job lists (run 20261202-154512 overflowed
+/// 4 MiB + 16 MiB decode on world entry).
+const INSTANCES_BYTES: u64 = 8 << 20;
 /// What DXR wants instance records aligned to
 /// (`D3D12_RAYTRACING_INSTANCE_DESCS_BYTE_ALIGNMENT`).
 const INSTANCE_ALIGN: u64 = 16;
@@ -3886,6 +3887,19 @@ mod card {
             }
             Err(why) => tracing::warn!("host ray tracing: {why}; no top level is ever whole in the native modes, every walk runs as the console's"),
         }
+    }
+
+    /// Whether a single missing active instance in a card top level zeroes its
+    /// seal word (`VICTORY_RT_STRICT_SEAL=1`, always true in `CheckNative` and
+    /// when `VICTORY_PC_PIPELINE` is off). Under `VICTORY_PC_PIPELINE=1` in
+    /// `Native` and `NativeCard`, unset keeps the slot sealed once the table
+    /// holds built structures and marks only the missing instance inactive
+    /// (run 20261202-154512: 1 unbuilt proxy out of 1,169 world instances
+    /// otherwise vetoed all 1,168 built instances back to software walking).
+    fn strict_seal() -> bool {
+        super::mode() == super::Mode::CheckNative
+            || !crate::pc_pipeline::on()
+            || crate::asked_for!("VICTORY_RT_STRICT_SEAL")
     }
 
     /// Whether a call is recorded in the order of the native modes
@@ -5609,7 +5623,7 @@ mod card {
                     host.keep(&run.copy.buffer);
                 }
                 let binds = card_binds(*instances, *count, patch);
-                let native = records::card::NativeBinds { seals, slot: patch.slot };
+                let native = records::card::NativeBinds { seals, slot: patch.slot, strict_seal: strict_seal() };
                 // SAFETY: a list being recorded; our root signature and
                 // pipeline, the table, the card ring's region and the cell
                 // kept by the job, every copy kept just now, the seal's
@@ -6637,7 +6651,13 @@ mod mirror {
         // build is read from the host copies when tried, frames later, and the
         // title may have reused its vertex memory since; those would trace the
         // difference unseen, so there a refused build stays refused (veto).
-        let waits_ok = !matches!(super::mode(), super::Mode::On | super::Mode::Native | super::Mode::NativeCard);
+        // Under `VICTORY_PC_PIPELINE=1` (unless `VICTORY_RT_NO_BUILD_RETRY=1`),
+        // non-update builds refused transiently for room (before the worker is
+        // ready or while decode/scratch grows) also wait in `StaticRetry`
+        // instead of staying refused for the whole session (run 20261202-154512
+        // stranded 27 world bottom levels in `no room`).
+        let retry_builds = crate::pc_pipeline::on() && !crate::asked_for!("VICTORY_RT_NO_BUILD_RETRY");
+        let waits_ok = retry_builds || !matches!(super::mode(), super::Mode::On | super::Mode::Native | super::Mode::NativeCard);
         let owned = |b: BottomBuild| {
             (waits_ok && b.flags & PERFORM_UPDATE == 0)
                 .then_some(b)

@@ -50,11 +50,18 @@ fn first() -> usize {
     *N.get_or_init(|| {
         // A fraction on a small host: these are L0 buffers, and with under
         // 24 GiB of RAM the L0 caches of ours add up past the 8 GiB Windows
-        // gives the card (issue #1520). A switch decides as before.
+        // gives the card (issue #1520). On 32 GiB hosts under `VICTORY_PC_PIPELINE=1`
+        // (run 20261202-154512), cap the pre-warmed spare store at 1,024 so L0
+        // shared RAM stays well below physical exhaustion.
+        let large = if crate::pc_pipeline::on() && crate::residency::limited_host_ram() {
+            1024
+        } else {
+            4096
+        };
         crate::residency::scaled_default(
             std::env::var("VICTORY_BUFFERS_AHEAD").ok().and_then(|v| v.trim().parse::<u64>().ok()),
             512,
-            4096,
+            large,
         )
         .min(16384) as usize
     })
