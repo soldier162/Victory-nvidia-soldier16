@@ -195,13 +195,93 @@ thread_local! {
     /// Entries of tables not made afresh that the list of this epoch
     /// ([`HostList::epoch`]) brought up to date, and whether that read the
     /// tested depth target ([`table_same`]).
-    static SAME_ENTRIES: std::cell::RefCell<(u64, Vec<(SameEntry, bool)>)> =
-        const { std::cell::RefCell::new((0, Vec::new())) };
+    static SAME_ENTRIES: std::cell::RefCell<SameCache> =
+        const { std::cell::RefCell::new(SameCache::new()) };
 }
 
 /// A table entry as [`SAME_ENTRIES`] knows it: its handle, the heap, read as
 /// what, the record, the depth target the draw only tests.
 type SameEntry = (u64, usize, ResourceType, [u64; 4], usize);
+
+const SAME_SETS: usize = 256;
+
+#[derive(Clone, Copy)]
+struct SameSlot {
+    epoch: u64,
+    key: SameEntry,
+    depth: bool,
+}
+
+/// Two-way set-associative per-thread cache (`256 * 2 = 512` slots) for
+/// [`SAME_ENTRIES`]. Keyed by [`HostList::epoch`] (`>= 1`), so an epoch bump
+/// invalidates stale entries in O(1) without a `clear` walk, and each lookup
+/// inspects one 2-slot set in L1 cache instead of scanning up to 256 entries.
+///
+/// Byte movement: holds only CPU metadata (`SameEntry` read once in place from
+/// the title's descriptor heap); adds zero staging buffers or PCIe hops.
+struct SameCache {
+    slots: Vec<[SameSlot; 2]>,
+    hand: u8,
+}
+
+impl SameCache {
+    const fn new() -> Self {
+        Self { slots: Vec::new(), hand: 0 }
+    }
+
+    #[inline]
+    fn set_index(key: &SameEntry) -> usize {
+        let kind = match key.2 {
+            ResourceType::Cbv => 1u64,
+            ResourceType::Srv => 2,
+            _ => 3,
+        };
+        let mut h = key.0 ^ (key.1 as u64).rotate_left(17) ^ (key.4 as u64).rotate_left(33) ^ kind;
+        h ^= key.3[0].wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ key.3[2].rotate_left(29);
+        h = (h ^ (h >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        ((h ^ (h >> 27)) as usize) & (SAME_SETS - 1)
+    }
+
+    #[inline]
+    fn find(&self, epoch: u64, key: &SameEntry) -> Option<bool> {
+        if epoch == 0 || self.slots.is_empty() {
+            return None;
+        }
+        let pair = &self.slots[Self::set_index(key)];
+        if pair[0].epoch == epoch && pair[0].key == *key {
+            return Some(pair[0].depth);
+        }
+        if pair[1].epoch == epoch && pair[1].key == *key {
+            return Some(pair[1].depth);
+        }
+        None
+    }
+
+    #[inline]
+    fn insert(&mut self, epoch: u64, key: SameEntry, depth: bool) {
+        if epoch == 0 {
+            return;
+        }
+        if self.slots.is_empty() {
+            let empty = SameSlot {
+                epoch: 0,
+                key: (0, 0, ResourceType::Srv, [0; 4], 0),
+                depth: false,
+            };
+            self.slots = vec![[empty; 2]; SAME_SETS];
+        }
+        let pair = &mut self.slots[Self::set_index(&key)];
+        let way = if pair[0].epoch != epoch || pair[0].key == key {
+            0
+        } else if pair[1].epoch != epoch || pair[1].key == key {
+            1
+        } else {
+            self.hand ^= 1;
+            usize::from(self.hand & 1)
+        };
+        pair[way] = SameSlot { epoch, key, depth };
+    }
+}
 
 /// Resolves the synchronous full-heap texture pass budget before decoration
 /// bakes: when `VICTORY_BAKE_SOURCES` is enabled (the default) and
@@ -6366,13 +6446,7 @@ impl State {
         });
         if let Some(key) = &key {
             let epoch = list.epoch();
-            let known = SAME_ENTRIES.with_borrow_mut(|(at, seen)| {
-                if *at != epoch {
-                    *at = epoch;
-                    seen.clear();
-                }
-                seen.iter().find(|(k, _)| k == key).map(|&(_, depth)| depth)
-            });
+            let known = SAME_ENTRIES.with_borrow(|seen| seen.find(epoch, key));
             if let Some(depth) = known {
                 if depth {
                     TESTED_DEPTH.set((key.4, true));
@@ -6416,15 +6490,7 @@ impl State {
                 // (The epoch as it is now: what this entry changed itself it
                 // need not do again.)
                 let epoch = list.epoch();
-                SAME_ENTRIES.with_borrow_mut(|(at, seen)| {
-                    if *at != epoch {
-                        *at = epoch;
-                        seen.clear();
-                    }
-                    if seen.len() < 256 {
-                        seen.push((key, depth));
-                    }
-                });
+                SAME_ENTRIES.with_borrow_mut(|seen| seen.insert(epoch, key, depth));
             }
         } else if key.is_some() {
             TESTED_DEPTH.set(depth_before);
@@ -8764,15 +8830,21 @@ impl SharedTables {
 
 /// Whether an entry of a table not made afresh, read again in a list for the
 /// same reader with nothing changed in the list since, is left as it is
-/// (`VICTORY_TABLE_SAME=1`; off by default: every entry is gone through again
-/// at every draw). Not entries read as unordered access.
+/// (`VICTORY_TABLE_SAME=1`; on by default under `VICTORY_PC_PIPELINE=1` unless
+/// `VICTORY_TABLE_SAME=0`, off otherwise). Not entries read as unordered access.
 fn table_same() -> bool {
     #[cfg(feature = "diagnostics")]
     if let Some(on) = crate::ab::pick("VICTORY_TABLE_SAME") {
         return on;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| crate::switch::on("VICTORY_TABLE_SAME"))
+    *ON.get_or_init(|| {
+        if crate::pc_pipeline::on() {
+            crate::toggled!("VICTORY_TABLE_SAME")
+        } else {
+            crate::switch::on("VICTORY_TABLE_SAME")
+        }
+    })
 }
 
 /// A hash of records' words: 64 bits, two multiplications a record. (The
@@ -10368,5 +10440,36 @@ mod zero_alloc_tests {
             fast_ns / DRAWS as f64,
             base_ns / fast_ns
         );
+    }
+
+    #[test]
+    fn same_cache_hits_within_epoch_and_invalidates_on_epoch_or_record_change() {
+        use super::{ResourceType, SameCache, SameEntry};
+        let mut cache = SameCache::new();
+        let k1: SameEntry = (0x1000, 0x2000, ResourceType::Srv, [1, 2, 3, 4], 0);
+        let k1_mutated: SameEntry = (0x1000, 0x2000, ResourceType::Srv, [1, 2, 99, 4], 0);
+        let k1_depth: SameEntry = (0x1000, 0x2000, ResourceType::Srv, [1, 2, 3, 4], 0x5555);
+
+        // Epoch 0 is never cached.
+        cache.insert(0, k1, true);
+        assert_eq!(cache.find(0, &k1), None);
+
+        // Same epoch + identical record hits and preserves `depth`.
+        cache.insert(7, k1, false);
+        cache.insert(7, k1_depth, true);
+        assert_eq!(cache.find(7, &k1), Some(false));
+        assert_eq!(cache.find(7, &k1_depth), Some(true));
+
+        // Descriptor record mutation or epoch bump misses immediately without a clear pass.
+        assert_eq!(cache.find(7, &k1_mutated), None);
+        assert_eq!(cache.find(8, &k1), None);
+
+        // Lists touching > 256 descriptors continue caching hot recent entries.
+        for i in 0..400u64 {
+            let k: SameEntry = (0x4000 + i * 32, 0x2000, ResourceType::Srv, [i, 0, i ^ 0xaa, 1], 0);
+            cache.insert(9, k, (i & 1) != 0);
+        }
+        let last: SameEntry = (0x4000 + 399 * 32, 0x2000, ResourceType::Srv, [399, 0, 399 ^ 0xaa, 1], 0);
+        assert_eq!(cache.find(9, &last), Some(true));
     }
 }

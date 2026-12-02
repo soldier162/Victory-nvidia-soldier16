@@ -5,22 +5,44 @@
 use super::*;
 use std::sync::atomic::AtomicU64;
 
-/// The switch is a size gate, in MiB. Unset or `0` keeps every upload on the
-/// original path; `1` sends every non-empty upload through the copy queue (the
-/// behaviour of the first version); `N` above one only sends uploads of at least
-/// `N` MiB, so small handoffs keep their original position and the queue is only
-/// used where there is enough work to hide.
-fn threshold() -> Option<u64> {
-    static THRESHOLD: OnceLock<Option<u64>> = OnceLock::new();
-    *THRESHOLD.get_or_init(|| {
-        let asked = std::env::var("VICTORY_UPLOAD_QUEUE").ok()?;
-        match asked.trim().parse::<u64>().ok()? {
+/// Default copy-queue handoff gate under `VICTORY_PC_PIPELINE=1` (`512 KiB`):
+/// small per-submission uploads stay inline on `DIRECT` without extra queue
+/// `ExecuteCommandLists` / fence handoffs, while `>= 512 KiB` snapshot uploads
+/// DMA over PCIe on the `COPY` engine in parallel with prior `DIRECT` draws and
+/// then copy `bounce -> shadow.buffer` inside GDDR VRAM.
+///
+/// Byte movement (`VICTORY_SEND_OWN` immutable upload snapshot -> card):
+/// 1. Source bytes start in `own`'s PC `UPLOAD` buffer (`1` CPU fill already done).
+/// 2. `COPY` queue moves `total` bytes over PCIe once into pooled private `bounce`
+///    VRAM (`<= 256 MiB` pool), overlapped with `DIRECT` shader execution; `DIRECT`
+///    then copies `bounce` to `shadow.buffer` inside card VRAM (`0` bus hops).
+/// 3. Shaders on `DIRECT` read `shadow.buffer` on the card.
+const PC_DEFAULT_THRESHOLD_BYTES: u64 = 512 << 10;
+
+fn resolve_threshold(asked: Option<&str>, pc_pipeline: bool) -> Option<u64> {
+    match asked {
+        Some(raw) => match raw.trim().parse::<u64>().ok()? {
             0 => None,
             1 => Some(0),
             // A MiB count too large to represent is a mistake in the setting, not a threshold: it
             // takes the same path as an unreadable one rather than wrapping into a small gate.
             mebibytes => mebibytes.checked_mul(1 << 20),
-        }
+        },
+        None if pc_pipeline => Some(PC_DEFAULT_THRESHOLD_BYTES),
+        None => None,
+    }
+}
+
+/// The switch is a size gate, in MiB (`512 KiB` default under
+/// `VICTORY_PC_PIPELINE=1` when unset). Explicit `0` (or unset without
+/// `VICTORY_PC_PIPELINE`) keeps every upload on the original path; `1` sends
+/// every non-empty upload through the copy queue (the behaviour of the first
+/// version); `N` above one only sends uploads of at least `N` MiB.
+fn threshold() -> Option<u64> {
+    static THRESHOLD: OnceLock<Option<u64>> = OnceLock::new();
+    *THRESHOLD.get_or_init(|| {
+        let asked = std::env::var("VICTORY_UPLOAD_QUEUE").ok();
+        resolve_threshold(asked.as_deref(), crate::pc_pipeline::on())
     })
 }
 
@@ -198,6 +220,12 @@ pub(super) fn line(frames: f64) {
                 "VICTORY_UPLOAD_QUEUE: {sent:.1} uploads/frame, {:.1} MB/frame, {fallback:.1} fallbacks/frame",
                 bytes / 1048576.0
             );
+        } else if threshold < (1 << 20) {
+            tracing::info!(
+                "VICTORY_UPLOAD_QUEUE at {} KiB: {sent:.1} uploads/frame, {:.1} MB/frame, {fallback:.1} fallbacks/frame",
+                threshold >> 10,
+                bytes / 1048576.0
+            );
         } else {
             tracing::info!(
                 "VICTORY_UPLOAD_QUEUE at {} MiB: {sent:.1} uploads/frame, {:.1} MB/frame, {fallback:.1} fallbacks/frame",
@@ -242,6 +270,12 @@ mod tests {
         // A count that would wrap must not turn into a small gate.
         assert_eq!(from_mib(u64::MAX), None);
         assert_eq!(from_mib(u64::MAX / (1 << 20) + 1), None);
+        // PC pipeline default activates at 512 KiB only when unset, and respects explicit 0/1/N.
+        assert_eq!(resolve_threshold(None, false), None);
+        assert_eq!(resolve_threshold(None, true), Some(PC_DEFAULT_THRESHOLD_BYTES));
+        assert_eq!(resolve_threshold(Some("0"), true), None);
+        assert_eq!(resolve_threshold(Some("1"), true), Some(0));
+        assert_eq!(resolve_threshold(Some("2"), true), Some(2 << 20));
     }
 
     #[test]

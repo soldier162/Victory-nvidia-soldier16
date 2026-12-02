@@ -2814,7 +2814,12 @@ pub(crate) fn spin_for(most: u64, there: impl Fn() -> bool) {
 pub(crate) fn wait_spin() -> u64 {
     static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *MOST.get_or_init(|| {
-        let most = std::env::var("VICTORY_WAIT_SPIN").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0u64).min(2000);
+        let default_us = if crate::pc_pipeline::on() { 150 } else { 0 };
+        let most = std::env::var("VICTORY_WAIT_SPIN")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(default_us)
+            .min(2000);
         if most > 0 {
             tracing::info!(
                 micros = most,

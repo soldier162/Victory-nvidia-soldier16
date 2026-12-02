@@ -122,26 +122,25 @@ impl VramPlan {
             // - run 20261201-190622 vs 20261201-184621 proved `card_buffers_min_kb=64`
             //   saves ~35 ms on the GPU and ~25 ms on the CPU, and runs 20261201-193505
             //   and 20261201-205512 measured 1,240-1,262 MiB total >= 64 KiB title
-            //   buffers (`card_buffers_max_mb=1,312` holds all of them in GDDR VRAM
+            //   buffers (`card_buffers_max_mb >= 1,312` holds all of them in GDDR VRAM
             //   with 0.0 ms CPU snapshots).
-            // - run 20261201-214221 verified `VICTORY_POOL_SMALL=1` dropped 32k textures
-            //   to `2,716 MiB` and total DXGI `used` to `9,321 / 10,276 MiB` (~955 MiB
-            //   under budget), while `window_card_mb=512` spilled active 4 MiB world
-            //   windows back onto CPU copies (`18.4 ms / 75.9 MB/frame`). Restoring
-            //   `window_card_mb=896` and `card_buffers_max_mb=1,408` keeps all active
-            //   windows and >= 64 KiB buffers in GDDR VRAM under the budget.
+            // - run 20261202-150443 verified `VICTORY_POOL_SMALL=1` dropped steady-state
+            //   non-RT DXGI `used` to `7,299 / 11,175 MiB` (`3,876 MiB` free GDDR7), so
+            //   native RTX (`~1.5 GiB` for RT arenas + DXR pools) fits with all >= 64 KiB
+            //   buffers (`1,344 MiB`) and active 4 MiB world windows (`768 MiB`) kept on
+            //   the card instead of spilling back to CPU/PCIe copies.
             VramTier::Mid12Gb => Self {
                 tier,
-                whole_card_margin_bytes: 768 * MIB,
-                soft_texture_bytes: if rt_native { 1_792 * MIB } else { 2_688 * MIB },
-                max_texture_bytes: if rt_native { 3_200 * MIB } else { 3_328 * MIB },
+                whole_card_margin_bytes: if rt_native { 640 * MIB } else { 768 * MIB },
+                soft_texture_bytes: if rt_native { 1_920 * MIB } else { 2_688 * MIB },
+                max_texture_bytes: if rt_native { 2_688 * MIB } else { 3_328 * MIB },
                 soft_idle_ms: 3_000,
                 card_buffers_min_kb: 64,
-                card_buffers_max_mb: if rt_native { 768 } else { 1_408 },
-                window_card_mb: if rt_native { 384 } else { 896 },
-                window_card_percent: if rt_native { 84 } else { 90 },
+                card_buffers_max_mb: if rt_native { 1_344 } else { 1_408 },
+                window_card_mb: if rt_native { 768 } else { 896 },
+                window_card_percent: if rt_native { 88 } else { 90 },
                 window_idle_ms: 5_000,
-                rt_arena_reserve_bytes: if rt_native { 1_280 * MIB } else { 0 },
+                rt_arena_reserve_bytes: if rt_native { 1_152 * MIB } else { 0 },
             },
             VramTier::High16Gb => Self {
                 tier,
@@ -258,14 +257,16 @@ impl CpuPlan {
         } else {
             half
         };
-        // Scale parallel refresh helpers (`shadow::wide`) from fast threads less
-        // two (clamped to 4..=12, e.g. 10 on a 20-thread / 12-fast-thread hybrid
-        // CPU instead of the legacy cap of 7).
-        let wide_raw = fast_threads.saturating_sub(2);
+        // Scale parallel refresh helpers (`shadow::wide`) to one helper per
+        // physical fast core (`fast_threads / 2`, clamped to 4..=8; e.g. 6 on a
+        // 12-fast-thread i5-13600K): in run 20261202-150443, 10 helpers collided
+        // with 10 `victory-list-*` threads on 6 physical P-cores, causing 26.7 ms
+        // fork-join straggler waits on `victory-submit`.
+        let wide_raw = fast_threads / 2;
         let wide_threads = if wide_raw < 4 {
             4
-        } else if wide_raw > 12 {
-            12
+        } else if wide_raw > 8 {
+            8
         } else {
             wide_raw
         };
@@ -338,15 +339,16 @@ mod tests {
         // RTX 5070 / 4070 SUPER class (~10,180-11,200 MiB DXGI budget).
         let p12_rt = VramPlan::for_budget(10_437 * MIB, true);
         assert_eq!(p12_rt.tier, VramTier::Mid12Gb);
-        assert_eq!(p12_rt.whole_card_margin_bytes, 768 * MIB);
-        assert_eq!(p12_rt.soft_texture_bytes, 1_792 * MIB);
+        assert_eq!(p12_rt.whole_card_margin_bytes, 640 * MIB);
+        assert_eq!(p12_rt.soft_texture_bytes, 1_920 * MIB);
+        assert_eq!(p12_rt.max_texture_bytes, 2_688 * MIB);
         assert_eq!(p12_rt.soft_idle_ms, 3_000);
         assert_eq!(p12_rt.card_buffers_min_kb, 64);
-        assert_eq!(p12_rt.card_buffers_max_mb, 768);
-        assert_eq!(p12_rt.window_card_mb, 384);
-        assert_eq!(p12_rt.window_card_percent, 84);
+        assert_eq!(p12_rt.card_buffers_max_mb, 1_344);
+        assert_eq!(p12_rt.window_card_mb, 768);
+        assert_eq!(p12_rt.window_card_percent, 88);
         assert_eq!(p12_rt.window_idle_ms, 5_000);
-        assert_eq!(p12_rt.rt_arena_reserve_bytes, 1_280 * MIB);
+        assert_eq!(p12_rt.rt_arena_reserve_bytes, 1_152 * MIB);
 
         let p12_no_rt = VramPlan::for_budget(10_183 * MIB, false);
         assert_eq!(p12_no_rt.tier, VramTier::Mid12Gb);
@@ -386,7 +388,7 @@ mod tests {
         // 20-thread hybrid (6 P-cores / 12 threads + 8 E-cores / 8 threads).
         let hybrid = CpuPlan::for_topology(20, 12);
         assert!(hybrid.has_efficiency_cores);
-        assert_eq!(hybrid.wide_threads, 10);
+        assert_eq!(hybrid.wide_threads, 6);
         assert_eq!(hybrid.thin_threads, 10);
         assert_eq!(hybrid.thin_chunk_words, 4096);
         assert_eq!(hybrid.submit_poll_us, 250);
@@ -394,6 +396,7 @@ mod tests {
         // 16-thread uniform processor.
         let uniform = CpuPlan::for_topology(16, 16);
         assert!(!uniform.has_efficiency_cores);
+        assert_eq!(uniform.wide_threads, 8);
         assert_eq!(uniform.thin_threads, 8);
 
         // 8-thread quad-core clamps up to 6 workers; 32-thread clamps at 12.

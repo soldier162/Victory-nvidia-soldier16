@@ -119,7 +119,7 @@ impl DynamicSlots {
         if n == 0 || n > self.len {
             return None;
         }
-        if self.segregated && n >= 64 {
+        if self.segregated && n >= 128 {
             return self.alloc_top_down(n);
         }
         if self.free < n || n >= self.too_long {
@@ -159,13 +159,15 @@ impl DynamicSlots {
         Some(first)
     }
 
-    /// Segregated allocation for `1 <= n < 64` when `self.len >= 512`:
+    /// Segregated allocation for `1 <= n < 128` when `self.len >= 512`:
     /// - `n == 1` wraps inside `[0, len / 16)` (`16,384` slots) before spilling higher.
-    /// - `2 <= n < 64` wraps inside `[len / 16, len / 4)` (`49,152` slots) before
+    /// - `2 <= n < 128` wraps inside `[len / 16, len / 4)` (`49,152` slots) before
     ///   spilling to `[0, len / 16)` and finally higher.
     ///
     /// Keeps three quarters of the ring (`len / 4 .. len`, `196,608` slots = `759`
-    /// `259`-slot tables) clear for large constant-bearing tables (run 20261201-202453).
+    /// `259`-slot tables) clear of `64..127`-slot tables that previously left
+    /// `< 258`-slot holes between `258..259`-slot world tables (runs 20261201-202453
+    /// and 20261202-150443).
     fn alloc_segregated_small(&mut self, n: u32) -> Option<u32> {
         let len = self.len as usize;
         let one_end = len / 16;
@@ -224,7 +226,7 @@ impl DynamicSlots {
         Some(first)
     }
 
-    /// Top-down allocation for contiguous large descriptor tables (`n >= 64`):
+    /// Top-down allocation for contiguous large descriptor tables (`n >= 128`):
     /// wraps within `[len / 4, len)` (`196,608` slots) first so `hi_cursor` does
     /// not march down into the small-slot quarter while the upper three quarters
     /// are free, spilling into `[0, len / 4)` only when needed.

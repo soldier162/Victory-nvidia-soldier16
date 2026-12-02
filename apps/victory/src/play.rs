@@ -175,6 +175,8 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_SEND_THREAD", "1"),
     ("VICTORY_SHARED_TABLES", "1"),
     ("VICTORY_SAME_TABLES", "1"),
+    ("VICTORY_TABLE_SAME", "1"),
+    ("VICTORY_WAIT_SPIN", "150"),
     ("VICTORY_DUE_INDEX", "1"),
     ("VICTORY_CARD_COALESCE_RUNS", "1"),
     ("VICTORY_REFRESH_COMPARE", "1"),
