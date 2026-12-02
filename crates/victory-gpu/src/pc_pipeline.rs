@@ -133,13 +133,13 @@ impl VramPlan {
             //   in GDDR7 VRAM with > 1 GiB of headroom so WDDM never spills to system RAM.
             VramTier::Mid12Gb => Self {
                 tier,
-                whole_card_margin_bytes: if rt_native { 1_024 * MIB } else { 768 * MIB },
-                soft_texture_bytes: if rt_native { 1_536 * MIB } else { 2_688 * MIB },
-                max_texture_bytes: if rt_native { 1_920 * MIB } else { 3_328 * MIB },
+                whole_card_margin_bytes: if rt_native { 1_024 * MIB } else { 896 * MIB },
+                soft_texture_bytes: if rt_native { 1_536 * MIB } else { 2_048 * MIB },
+                max_texture_bytes: if rt_native { 1_920 * MIB } else { 2_688 * MIB },
                 soft_idle_ms: if rt_native { 2_000 } else { 3_000 },
                 card_buffers_min_kb: 64,
                 card_buffers_max_mb: if rt_native { 1_280 } else { 1_408 },
-                window_card_mb: if rt_native { 640 } else { 896 },
+                window_card_mb: if rt_native { 640 } else { 1_408 },
                 window_card_percent: if rt_native { 86 } else { 90 },
                 window_idle_ms: 5_000,
                 rt_arena_reserve_bytes: if rt_native { 1_152 * MIB } else { 0 },
@@ -355,13 +355,13 @@ mod tests {
         let p12_no_rt = VramPlan::for_budget(10_183 * MIB, false);
         assert_eq!(p12_no_rt.tier, VramTier::Mid12Gb);
         assert_eq!(p12_no_rt.rt_arena_reserve_bytes, 0);
-        assert_eq!(p12_no_rt.whole_card_margin_bytes, 768 * MIB);
-        assert_eq!(p12_no_rt.soft_texture_bytes, 2_688 * MIB);
-        assert_eq!(p12_no_rt.max_texture_bytes, 3_328 * MIB);
+        assert_eq!(p12_no_rt.whole_card_margin_bytes, 896 * MIB);
+        assert_eq!(p12_no_rt.soft_texture_bytes, 2_048 * MIB);
+        assert_eq!(p12_no_rt.max_texture_bytes, 2_688 * MIB);
         assert_eq!(p12_no_rt.soft_idle_ms, 3_000);
         assert_eq!(p12_no_rt.card_buffers_min_kb, 64);
         assert_eq!(p12_no_rt.card_buffers_max_mb, 1_408);
-        assert_eq!(p12_no_rt.window_card_mb, 896);
+        assert_eq!(p12_no_rt.window_card_mb, 1_408);
         assert_eq!(p12_no_rt.window_card_percent, 90);
         assert_eq!(p12_no_rt.window_idle_ms, 5_000);
 

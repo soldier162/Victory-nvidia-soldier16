@@ -3600,15 +3600,19 @@ void main() {
         );
         if shared_on {
             assert_eq!(refused, 0, "expected 0 refusals with VICTORY_SCRATCH_SHARED=1");
-            // Round 0 may allocate the first shared scratch buffer (~3.8 ms) while GDDR7
-            // finishes `flight` (~2.3 ms), needing GPU fills on the remaining in-flight rounds.
+            // Cold D3D12 buffer/list creation (~2.5-3.8 ms) on the first rounds can
+            // exceed the 24 x 64 MiB copy (~2.0-2.3 ms at GDDR7 boost clocks), so
+            // 1-2 rounds may already have landed before `execute_own(&pass)`.
             assert!(
-                fills_done >= ((ROUNDS - 1) * 2) as u64 && fills_done <= (ROUNDS * 2) as u64,
+                fills_done >= ((ROUNDS - 2) * 2) as u64 && fills_done <= (ROUNDS * 2) as u64,
                 "expected 2 GPU fills per in-flight round, got {fills_done}"
             );
             assert_eq!(read_wait_us, 0, "expected 0 us WHY_READ wait with VICTORY_SCRATCH_SHARED=1");
         } else {
-            assert_eq!(refused, ROUNDS as u64, "expected 1 refusal per round with VICTORY_SCRATCH_SHARED=0");
+            assert!(
+                refused >= (ROUNDS - 2) as u64 && refused <= ROUNDS as u64,
+                "expected 1 refusal per in-flight round with VICTORY_SCRATCH_SHARED=0, got {refused}"
+            );
             assert_eq!(fills_done, 0);
         }
     }

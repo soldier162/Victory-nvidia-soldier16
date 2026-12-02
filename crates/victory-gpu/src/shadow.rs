@@ -1065,17 +1065,20 @@ fn window_mapped_most() -> u64 {
     static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *MOST.get_or_init(|| {
         // Unset: 4096 when the shared budget is small and card memory can be
-        // mapped; else 3072 on a small host, by itself: Windows lets a card
-        // share at most half the RAM, and the windows filled that on a 16 GB
-        // PC (RTX 3060) about a minute into the world: `0x8007000E` on a host
-        // command list, then a driver fault (issue #1520; PR #6, the
-        // launcher's auto of 85a529b, lost when the script became a shim).
-        // An explicit `VICTORY_WINDOWS_BAR_MB` (0 included) decides as before.
-        // Bigger machines keep it off, as before.
+        // mapped; else 3072 on a small host (< 24 GiB RAM). Under
+        // `VICTORY_PC_PIPELINE=1` on <= 32 GiB RAM hosts (`limited_host_ram`),
+        // run 20261202-161555 measured 914 windows (5,630 MiB) filling L0 RAM
+        // down to 257 MiB free while 4,736 MiB of world windows crossed PCIe
+        // (`cardmeter = 33.3 ms`) and `GPU_UPLOAD` ReBAR was idle. Allocating up
+        // to 1,536 MiB (768 MiB with native RT arenas) of post-load world
+        // windows in `D3D12_HEAP_TYPE_GPU_UPLOAD` moves bytes once over WC BAR
+        // into GDDR VRAM with no duplicate L0 system-RAM buffer and no sync copy.
         let unset = if crate::residency::shared_is_small() {
             4096
         } else if crate::residency::small_host_ram() {
             3072
+        } else if crate::pc_pipeline::on() && crate::residency::limited_host_ram() {
+            if rt_arenas_on() { 768 } else { 1536 }
         } else {
             0
         };
@@ -1091,6 +1094,11 @@ static WINDOW_MAPPED_BYTES: AtomicU64 = AtomicU64::new(0);
 fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
     let most = window_mapped_most();
     if most == 0 {
+        return None;
+    }
+    // Under `VICTORY_PC_PIPELINE=1`, keep one-shot pre-world loading windows out
+    // of ReBAR VRAM so the budget goes to active 3D world geometry windows.
+    if crate::pc_pipeline::on() && crate::world_since().is_none() {
         return None;
     }
     let host = host()?;
@@ -1128,6 +1136,13 @@ fn window_room_for(size: u64) -> Option<ID3D12Resource> {
     }
     let host = host()?;
     if !host.card_ready() {
+        return None;
+    }
+    // Under `VICTORY_PC_PIPELINE=1`, hold `window_card_mb` for 3D world windows
+    // instead of letting pre-world loading windows permanently pin the cap
+    // through stale descriptor-slot `Arc`s (run 20261202-161555: 894 / 896 MiB
+    // pinned before gameplay while 4,736 MiB of world windows spilled to PCIe).
+    if crate::pc_pipeline::on() && crate::world_since().is_none() {
         return None;
     }
     // Windows stay under their line ([`window_line`]: a share of the budget by the card's

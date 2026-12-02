@@ -4300,7 +4300,13 @@ impl State {
             BAKED_MS.fetch_add(began.elapsed().as_millis() as u64, Ordering::Relaxed);
             return;
         }
-        let budget = if first && early_ms > 0 {
+        // Under `VICTORY_PC_PIPELINE=1`, stop running the extra `early` bindless
+        // pass once the world's own per-frame bindless pass has been active for
+        // 3 s: run 20261202-161555 spent 615 ms / 5 s in `early` on top of
+        // 564 ms / 5 s in the frame's own pass (`~14 ms/frame` duplicate scans).
+        let world_settled = crate::pc_pipeline::on()
+            && crate::world_since().is_some_and(|t| t.elapsed().as_secs() >= 3);
+        let budget = if first && early_ms > 0 && !world_settled {
             (early_ms, 64 << 20)
         } else {
             return;
