@@ -1096,16 +1096,28 @@ fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
     if most == 0 {
         return None;
     }
-    // Under `VICTORY_PC_PIPELINE=1`, keep one-shot pre-world loading windows out
-    // of ReBAR VRAM so the budget goes to active 3D world geometry windows.
-    if crate::pc_pipeline::on() && crate::world_since().is_none() {
+    let host = host()?;
+    if !host.card_ready() {
         return None;
     }
-    let host = host()?;
-    if let Some([budget, used, ..]) = host.video_memory()
-        && used + size > budget / 10 * 8
-    {
-        return None;
+    // Runs 20261202-172857 and 20261202-173141 showed boot/menus allocate 0-1
+    // window (0-6 MiB), whereas all 700-806 initial 3D world geometry windows
+    // (4,326-5,010 MiB) stream in before `world_since()` turns on. Allow them
+    // straight into `D3D12_HEAP_TYPE_GPU_UPLOAD` up to `whole_card_margin_bytes`
+    // (keeping `targets_room_kept` reserved for world render targets) instead of
+    // stopping at 80% of budget or waiting for `world_since()`.
+    let memory = host.video_memory();
+    if let Some([budget, used, ..]) = memory {
+        if let Some(plan) = crate::pc_pipeline::vram_plan(Some(budget), rt_arenas_on()) {
+            let reserved = crate::resource::targets_room_kept(memory);
+            if used.saturating_add(reserved).saturating_add(size)
+                > budget.saturating_sub(plan.whole_card_margin_bytes)
+            {
+                return None;
+            }
+        } else if used + size > budget / 10 * 8 {
+            return None;
+        }
     }
     if WINDOW_MAPPED_BYTES.fetch_add(size, Ordering::Relaxed) + size > most {
         WINDOW_MAPPED_BYTES.fetch_sub(size, Ordering::Relaxed);
@@ -1136,13 +1148,6 @@ fn window_room_for(size: u64) -> Option<ID3D12Resource> {
     }
     let host = host()?;
     if !host.card_ready() {
-        return None;
-    }
-    // Under `VICTORY_PC_PIPELINE=1`, hold `window_card_mb` for 3D world windows
-    // instead of letting pre-world loading windows permanently pin the cap
-    // through stale descriptor-slot `Arc`s (run 20261202-161555: 894 / 896 MiB
-    // pinned before gameplay while 4,736 MiB of world windows spilled to PCIe).
-    if crate::pc_pipeline::on() && crate::world_since().is_none() {
         return None;
     }
     // Windows stay under their line ([`window_line`]: a share of the budget by the card's
@@ -5447,7 +5452,7 @@ pub(crate) fn shared_bytes() -> [u64; 6] {
         WINDOWS[1].load(Ordering::Relaxed),
         LIVE[1].load(Ordering::Relaxed),
         CARD_BYTES[0].load(Ordering::Relaxed),
-        WINDOW_CARD_BYTES.load(Ordering::Relaxed),
+        WINDOW_CARD_BYTES.load(Ordering::Relaxed) + WINDOW_MAPPED_BYTES.load(Ordering::Relaxed),
         PRIVATE_CPU_BYTES.load(Ordering::Relaxed),
     ]
 }
