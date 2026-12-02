@@ -7273,12 +7273,16 @@ impl State {
         // each pipeline taken is named once, with where it draws, so that a
         // run says which draws this took for the interface
         self.name_taken(pipeline, stock, w, h);
-        // the composite is ours; if its viewport is not the whole output the
-        // interface stays stretched, and the log says why once
+        // the composite is ours; accept either the full output viewport or the
+        // legacy 3840x2160 canvas viewport the frontend uses on some screens
+        // (such as the pause menu and map); otherwise the interface stays
+        // stretched and the log says why once
         let placed = match (self.viewports.as_slice(), self.scissors.first()) {
             ([viewport], Some(title))
                 if (viewport.TopLeftX, viewport.TopLeftY, viewport.Width, viewport.Height)
-                    == (0.0, 0.0, w as f32, h as f32) =>
+                    == (0.0, 0.0, w as f32, h as f32)
+                    || (viewport.TopLeftX, viewport.TopLeftY, viewport.Width, viewport.Height)
+                        == (0.0, 0.0, 3840.0, 2160.0) =>
             {
                 Some(title)
             }
@@ -7373,62 +7377,24 @@ impl State {
     /// whole 16:9 interface in the band, whichever canvas (the legacy
     /// 3840x2160 one or the output) the projection used; for the canvas
     /// viewport the factor band / output width keeps the mapping, scaled into
-    /// the band. The scissor keeps the oversized triangle out of the bars,
-    /// which keep the world.
-    /// Maps an `INTERFACE_COMPOSITE` draw whose viewport is the legacy `3840x2160`
-    /// UI size onto an `(out_w, out_h)` output target (`VICTORY_NATIVE_1440P=1`,
-    /// run 20261202-181330: `width=3840.0 height=2160.0 output=(3440, 1440)` cut
-    /// off the right 400 px and bottom 720 px of the pause menu and map).
-    fn legacy_composite_place(&self) -> Option<(D3D12_VIEWPORT, Option<RECT>)> {
-        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if !*ENABLED.get_or_init(|| std::env::var("VICTORY_NATIVE_1440P").as_deref() == Ok("1"))
-            || self.depth != 0
-        {
-            return None;
-        }
-        let [viewport] = self.viewports.as_slice() else {
-            return None;
-        };
-        if (viewport.TopLeftX, viewport.TopLeftY, viewport.Width, viewport.Height)
-            != (0.0, 0.0, 3840.0, 2160.0)
-        {
-            return None;
-        }
-        let output = crate::dxgi::display_size();
-        if output == (3840, 2160) || !output_sized(self.single_target_kind(), output) {
-            return None;
-        }
-        let pipeline = crate::pipeline::host_pipeline(self.pipeline as This)?;
-        let stock = self.interface_composite(pipeline)?;
-        let band = crate::compose::ui_band(output.0, output.1);
-        if band.is_some() {
-            self.name_taken(pipeline, stock, output.0, output.1);
-        }
-        let placed = place_legacy_composite(*viewport, self.scissors.first().copied(), output, band);
-        static FIRST: std::sync::Once = std::sync::Once::new();
-        FIRST.call_once(|| {
-            tracing::info!(
-                output = ?output,
-                band = ?band,
-                viewport = ?(placed.0.TopLeftX, placed.0.TopLeftY, placed.0.Width, placed.0.Height),
-                scissor = ?placed.1.map(|r| [r.left, r.top, r.right, r.bottom]),
-                "the 3840x2160 interface composite is scaled to the output target"
-            );
-        });
-        Some(placed)
-    }
-
+    /// the band. When the title already sets a 3840x2160 viewport for a
+    /// legacy-projected screen (pause menu / map), leaving it untouched when
+    /// `VICTORY_UI_LETTERBOX=0` lets `(0..out_w, 0..out_h)` vertices land on
+    /// the full output target (shrinking it to `(out_w, out_h)` cropped the
+    /// pause UI to `3082x960` on `3440x1440` in run 20261202-201742).
     fn frontend_place(&self) -> Option<(D3D12_VIEWPORT, Option<RECT>)> {
-        if let Some(placed) = self.legacy_composite_place() {
-            return Some(placed);
-        }
         let hacked = self.native_frontend_viewport();
         let Some((left, band, scissor)) = self.interface_band() else {
             return hacked.map(|v| (v, None));
         };
         let (w, _) = crate::dxgi::display_size();
         // interface_band saw exactly one viewport, so indexing is safe
-        let (base, width) = match hacked {
+        let vp = self.viewports[0];
+        let canvas = hacked.or_else(|| {
+            ((vp.TopLeftX, vp.TopLeftY, vp.Width, vp.Height) == (0.0, 0.0, 3840.0, 2160.0))
+                .then_some(vp)
+        });
+        let (base, width) = match canvas {
             // the legacy projection clips everything past x = 3840, so on a
             // wider output the canvas viewport would show only the left part
             // of the interface; the plain viewport is used and the band
@@ -7436,10 +7402,10 @@ impl State {
             Some(_) if w > 3840 => {
                 static WIDE: std::sync::Once = std::sync::Once::new();
                 WIDE.call_once(|| tracing::info!(w, "the legacy 4K projection on a wider output: drawn without the canvas viewport"));
-                (self.viewports[0], band as f32)
+                (vp, band as f32)
             }
             Some(canvas) => (canvas, canvas.Width * band as f32 / w as f32),
-            None => (self.viewports[0], band as f32),
+            None => (vp, band as f32),
         };
         Some((D3D12_VIEWPORT { TopLeftX: left as f32, Width: width, ..base }, Some(scissor)))
     }
@@ -8176,41 +8142,6 @@ fn output_sized(kind: Option<(u64, u32, u32)>, output: (u32, u32)) -> bool {
     kind.is_some_and(|(w, h, _)| w == u64::from(output.0) && h == output.1)
 }
 
-/// Scales a `3840x2160` interface-composite viewport (and optional scissor) onto
-/// an `output` target, either filling `output` (`band = None`, `VICTORY_UI_LETTERBOX=0`)
-/// or placing it inside `band = Some((left, width))`.
-fn place_legacy_composite(
-    viewport: D3D12_VIEWPORT,
-    scissor: Option<RECT>,
-    output: (u32, u32),
-    band: Option<(u32, u32)>,
-) -> (D3D12_VIEWPORT, Option<RECT>) {
-    let (out_w, out_h) = output;
-    let (dst_left, dst_w) = band.unwrap_or((0, out_w));
-    let vp = D3D12_VIEWPORT {
-        TopLeftX: dst_left as f32,
-        TopLeftY: 0.0,
-        Width: dst_w as f32,
-        Height: out_h as f32,
-        ..viewport
-    };
-    let rect = scissor.map(|title| {
-        let (raw_l, raw_t, raw_r, raw_b) = if title.right > out_w as i32 || title.bottom > out_h as i32 {
-            let map_x = |x: i32| dst_left as i32 + ((i64::from(x.clamp(0, 3840)) * i64::from(dst_w) + 1920) / 3840) as i32;
-            let map_y = |y: i32| ((i64::from(y.clamp(0, 2160)) * i64::from(out_h) + 1080) / 2160) as i32;
-            (map_x(title.left), map_y(title.top), map_x(title.right), map_y(title.bottom))
-        } else {
-            (title.left, title.top, title.right, title.bottom)
-        };
-        let left = raw_l.max(dst_left as i32);
-        let top = raw_t.max(0);
-        let right = raw_r.min((dst_left + dst_w) as i32).max(left);
-        let bottom = raw_b.min(out_h as i32).max(top);
-        RECT { left, top, right, bottom }
-    });
-    (vp, rect)
-}
-
 #[cfg(test)]
 mod interface_tests {
     use super::*;
@@ -8221,29 +8152,6 @@ mod interface_tests {
         assert!(!output_sized(Some((3840, 2160, 28)), (5120, 1440)));
         assert!(!output_sized(Some((5120, 1080, 28)), (5120, 1440)));
         assert!(!output_sized(None, (5120, 1440)));
-    }
-
-    #[test]
-    fn legacy_4k_composite_scales_to_uwqhd_full_and_banded() {
-        let vp_4k = D3D12_VIEWPORT {
-            TopLeftX: 0.0,
-            TopLeftY: 0.0,
-            Width: 3840.0,
-            Height: 2160.0,
-            MinDepth: 0.0,
-            MaxDepth: 1.0,
-        };
-        let sc_4k = RECT { left: 0, top: 0, right: 3840, bottom: 2160 };
-
-        let (full_vp, full_sc) = place_legacy_composite(vp_4k, Some(sc_4k), (3440, 1440), None);
-        assert_eq!((full_vp.TopLeftX, full_vp.TopLeftY, full_vp.Width, full_vp.Height), (0.0, 0.0, 3440.0, 1440.0));
-        let full_sc = full_sc.unwrap();
-        assert_eq!([full_sc.left, full_sc.top, full_sc.right, full_sc.bottom], [0, 0, 3440, 1440]);
-
-        let (band_vp, band_sc) = place_legacy_composite(vp_4k, Some(sc_4k), (3440, 1440), Some((440, 2560)));
-        assert_eq!((band_vp.TopLeftX, band_vp.TopLeftY, band_vp.Width, band_vp.Height), (440.0, 0.0, 2560.0, 1440.0));
-        let band_sc = band_sc.unwrap();
-        assert_eq!([band_sc.left, band_sc.top, band_sc.right, band_sc.bottom], [440, 0, 3000, 1440]);
     }
 }
 
