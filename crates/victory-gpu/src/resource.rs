@@ -2651,13 +2651,24 @@ fn face_headroom_bytes() -> u64 {
 #[cfg(windows)]
 pub(crate) fn room_line(budget: u64) -> u64 {
     static SET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let percent = if *SET.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_ROOM_PERCENT").is_some()) {
+    let framegen_reserve = std::env::var_os("VICTORY_FRAMEGEN_ROOM_RESERVE").is_some();
+    let framegen_available = crate::streamline::framegen_available();
+    // Run 20261202-181330: with DLSS Multi Frame Generation already allocated inside
+    // DXGI `used` (8,936 / 10,383 MiB, 1,447 MiB free), `play.rs`'s automatic
+    // `VICTORY_TEXTURE_ROOM_PERCENT=80` (`VICTORY_FRAMEGEN_ROOM_RESERVE=1`) double-
+    // charged MFG and locked `room_line` at 8,306 MiB (8,050 MiB after face headroom),
+    // stalling 2,249 bindless textures including pause-map landmass tiles (blue map).
+    // When `VICTORY_PC_PIPELINE=1` and `framegen_available` are both active, ignore
+    // the automatic pre-reserve percentage and use `line_for(budget)` (~92.6%), while
+    // explicit user `VICTORY_TEXTURE_ROOM_PERCENT` values (`!framegen_reserve`) win.
+    let percent = if crate::pc_pipeline::on() && framegen_reserve && framegen_available {
+        None
+    } else if *SET.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_ROOM_PERCENT").is_some()) {
         Some(room_percent())
     } else {
         None
     };
-    let framegen_reserve = std::env::var_os("VICTORY_FRAMEGEN_ROOM_RESERVE").is_some();
-    room_line_for(budget, percent, framegen_reserve, crate::streamline::framegen_available())
+    room_line_for(budget, percent, framegen_reserve, framegen_available)
 }
 
 #[cfg(any(windows, test))]
