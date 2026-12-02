@@ -915,13 +915,26 @@ fn window_card_most() -> u64 {
         };
         // On <= 12 GiB cards with native ray tracing on, `ARENA_CARD_BYTES` holds ~1 GiB of
         // card memory; capping windows at 512 MiB leaves local VRAM for the arenas and
-        // shader-written title buffers without crossing the adapter budget.
-        if asked.is_none() && rt_arenas_on() && vram.is_some_and(|b| (b >> 20) <= 12 * 1024) {
-            mb = mb.min(512);
+        // shader-written title buffers without crossing the adapter budget. When DLSS Frame
+        // Generation is active without native RT (run 20261202-175121: 2,912 MiB windows +
+        // ~950 MiB MFG pushed 10,378 / 10,622 MiB and triggered 185 texture-eviction scans),
+        // capping `DEFAULT` windows at 960 MiB alongside 1,024 MiB ReBAR keeps 1,984 MiB of
+        // world windows in GDDR VRAM while leaving ~1 GiB headroom for Frame Generation.
+        if asked.is_none() && vram.is_some_and(|b| (b >> 20) <= 12_800) {
+            if rt_arenas_on() {
+                mb = mb.min(512);
+            } else if framegen_on() {
+                mb = mb.min(960);
+            }
         }
         tracing::info!(window_card_mb = mb, asked = asked.is_some(), "card room for windows");
         mb << 20
     })
+}
+
+fn framegen_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_FRAMEGEN").is_some_and(|v| v == "1"))
 }
 
 /// The default of [`window_card_most`], in MiB, from the card's budget in
@@ -1078,7 +1091,13 @@ fn window_mapped_most() -> u64 {
         } else if crate::residency::small_host_ram() {
             3072
         } else if crate::pc_pipeline::on() && crate::residency::limited_host_ram() {
-            if rt_arenas_on() { 768 } else { 1536 }
+            if rt_arenas_on() {
+                768
+            } else if framegen_on() {
+                1024
+            } else {
+                1536
+            }
         } else {
             0
         };

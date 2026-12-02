@@ -293,13 +293,23 @@ struct Ticket {
     at: usize,
     end: usize,
     valid: AtomicBool,
+    /// Reader-held while `land_inner` copies into `at..end`; writer-held by
+    /// `invalidate` before clearing `valid`, replacing a single global lock
+    /// across all concurrent texture read-back landings.
+    guard: RwLock<()>,
 }
 
 static TICKETS: Mutex<Vec<Weak<Ticket>>> = Mutex::new(Vec::new());
 static TRACKING: AtomicBool = AtomicBool::new(false);
 
 fn track(owner: usize, at: usize, end: usize) -> Arc<Ticket> {
-    let ticket = Arc::new(Ticket { owner, at, end, valid: AtomicBool::new(true) });
+    let ticket = Arc::new(Ticket {
+        owner,
+        at,
+        end,
+        valid: AtomicBool::new(true),
+        guard: RwLock::new(()),
+    });
     let mut tickets = TICKETS.lock().unwrap_or_else(|e| e.into_inner());
     tickets.retain(|weak| weak.strong_count() != 0);
     tickets.push(Arc::downgrade(&ticket));
@@ -314,6 +324,7 @@ fn invalidate(matches: impl Fn(&Ticket) -> bool) {
     TICKETS.lock().unwrap_or_else(|e| e.into_inner()).retain(|weak| {
         let Some(ticket) = weak.upgrade() else { return false };
         if matches(&ticket) {
+            let _write = ticket.guard.write().unwrap_or_else(|e| e.into_inner());
             ticket.valid.store(false, Ordering::Release);
         }
         true
@@ -544,11 +555,80 @@ fn with_tiled_scratch<R>(size: usize, f: impl FnOnce(&mut [u8]) -> R) -> R {
 }
 
 /// Once the list has run, tile its texels back into the same title allocation.
+///
+/// Know your copies:
+/// 1. Input texels lie in persistently mapped `D3D12_HEAP_TYPE_READBACK` PC
+///    memory (`back.buffer`), and uncovered tail bytes lie in title memory.
+/// 2. [`land_many`] drops earlier superseded read-backs to the same
+///    `(owner, at, end, total)` within one landed flight (saving `N - 1`
+///    512 KiB swizzle + write hops per flight, ~9-10 ms/frame in run
+///    20261202-175121) and tiles disjoint surviving textures in parallel across
+///    `victory-land` (`READBACK` -> thread-local `TILED` -> title memory once).
+/// 3. Read by the title's CPU ocean/wave sampling code.
 pub(crate) fn land(back: &Back) {
+    let _mapping = crate::watch::title_memory_reading();
+    land_inner(back);
+}
+
+/// Drops earlier `backs` superseded by a later identical `(owner, at, end, total)`
+/// write in the same flight and reports whether surviving `(at, end)` ranges are
+/// pairwise disjoint for parallel tiling.
+fn dedup_plan(backs: &[&Back]) -> (Vec<usize>, bool) {
+    let mut kept_rev: Vec<usize> = Vec::with_capacity(backs.len());
+    for (idx, back) in backs.iter().enumerate().rev() {
+        let key = (back.ticket.owner, back.ticket.at, back.ticket.end, back.footprints.total);
+        let superseded = kept_rev.iter().any(|&later_idx| {
+            let later = backs[later_idx];
+            (later.ticket.owner, later.ticket.at, later.ticket.end, later.footprints.total) == key
+        });
+        if !superseded {
+            kept_rev.push(idx);
+        }
+    }
+    kept_rev.reverse();
+    let mut disjoint = true;
+    'pairs: for (pos, &i) in kept_rev.iter().enumerate() {
+        let (a_start, a_end) = backs[i].range();
+        for &j in &kept_rev[pos + 1..] {
+            let (b_start, b_end) = backs[j].range();
+            if a_start < b_end && b_start < a_end {
+                disjoint = false;
+                break 'pairs;
+            }
+        }
+    }
+    (kept_rev, disjoint)
+}
+
+/// Lands a flight's texture read-backs, skipping superseded writes to the same
+/// target and tiling disjoint targets in parallel under `VICTORY_PC_PIPELINE=1`.
+pub(crate) fn land_many(backs: &[&Back]) {
+    if backs.is_empty() {
+        return;
+    }
+    if !crate::pc_pipeline::on() || backs.len() == 1 {
+        for &back in backs {
+            land(back);
+        }
+        return;
+    }
+    let (indices, disjoint) = dedup_plan(backs);
+    let _mapping = crate::watch::title_memory_reading();
+    if indices.len() >= 2 && disjoint {
+        crate::land::each(indices.len(), &|slot| {
+            land_inner(backs[indices[slot]]);
+        });
+    } else {
+        for idx in indices {
+            land_inner(backs[idx]);
+        }
+    }
+}
+
+fn land_inner(back: &Back) {
     static COPIED: AtomicU64 = AtomicU64::new(0);
     static STALE: AtomicU64 = AtomicU64::new(0);
-    let _mapping = crate::watch::title_memory_reading();
-    let _ticket_guard = TICKETS.lock().unwrap_or_else(|e| e.into_inner());
+    let _ticket_guard = back.ticket.guard.read().unwrap_or_else(|e| e.into_inner());
     if !back.ticket.valid.load(Ordering::Acquire) {
         let skipped = STALE.fetch_add(1, Ordering::Relaxed) + 1;
         if skipped.is_power_of_two() {
@@ -713,6 +793,21 @@ mod tests {
         released(93);
         assert!(!far.valid.load(Ordering::Acquire));
         assert!(track(94, 0x2000, 0x3000).valid.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn dedup_plan_drops_superseded_same_target_and_detects_overlap() {
+        let a1 = Back::test_range(0x10_000, 0x90_000);
+        let b1 = Back::test_range(0x90_000, 0xd0_000);
+        let a2 = Back::test_range(0x10_000, 0x90_000);
+        let (indices, disjoint) = dedup_plan(&[&a1, &b1, &a2]);
+        assert_eq!(indices, vec![1, 2]);
+        assert!(disjoint);
+
+        let overlap = Back::test_range(0x50_000, 0xa0_000);
+        let (indices2, disjoint2) = dedup_plan(&[&a2, &overlap]);
+        assert_eq!(indices2, vec![0, 1]);
+        assert!(!disjoint2);
     }
 
     #[test]

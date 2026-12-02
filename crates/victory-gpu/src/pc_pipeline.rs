@@ -259,16 +259,16 @@ impl CpuPlan {
         } else {
             half
         };
-        // Scale parallel refresh helpers (`shadow::wide`) to one helper per
-        // physical fast core (`fast_threads / 2`, clamped to 4..=8; e.g. 6 on a
-        // 12-fast-thread i5-13600K): in run 20261202-150443, 10 helpers collided
-        // with 10 `victory-list-*` threads on 6 physical P-cores, causing 26.7 ms
-        // fork-join straggler waits on `victory-submit`.
-        let wide_raw = fast_threads / 2;
+        // With `VICTORY_WAIT_SPIN=150` keeping fork-join straggler waits at
+        // ~2.5 ms (run 20261202-175121), using 3/4 of fast threads (clamped to
+        // 4..=12; e.g. 9 of 12 P-core threads on i5-13600K) gives 50% more
+        // parallel throughput for the 61.5 ms/frame of `shadow::wide` buffer
+        // refreshes while leaving 3 P-core threads + E-cores free.
+        let wide_raw = fast_threads * 3 / 4;
         let wide_threads = if wide_raw < 4 {
             4
-        } else if wide_raw > 8 {
-            8
+        } else if wide_raw > 12 {
+            12
         } else {
             wide_raw
         };
@@ -390,7 +390,7 @@ mod tests {
         // 20-thread hybrid (6 P-cores / 12 threads + 8 E-cores / 8 threads).
         let hybrid = CpuPlan::for_topology(20, 12);
         assert!(hybrid.has_efficiency_cores);
-        assert_eq!(hybrid.wide_threads, 6);
+        assert_eq!(hybrid.wide_threads, 9);
         assert_eq!(hybrid.thin_threads, 10);
         assert_eq!(hybrid.thin_chunk_words, 4096);
         assert_eq!(hybrid.submit_poll_us, 250);
@@ -398,7 +398,7 @@ mod tests {
         // 16-thread uniform processor.
         let uniform = CpuPlan::for_topology(16, 16);
         assert!(!uniform.has_efficiency_cores);
-        assert_eq!(uniform.wide_threads, 8);
+        assert_eq!(uniform.wide_threads, 12);
         assert_eq!(uniform.thin_threads, 8);
 
         // 8-thread quad-core clamps up to 6 workers; 32-thread clamps at 12.
