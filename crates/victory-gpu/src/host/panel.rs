@@ -226,7 +226,7 @@ impl Counters {
             get(&COPY_BACK[0]),
             get(&COPY_BACK[1]),
             get(&crate::shadow::CARD_STATS[0]),
-            crate::draw::dropped_now(),
+            crate::draw::unbuilt_dropped_all(),
             recording,
             crate::draw::drawn(),
         ])
@@ -777,29 +777,45 @@ struct Sample {
     /// Video memory in use and the budget, in GB.
     vram: f64,
     budget: f64,
-    /// The frame rate cap (0: none), ray tracing, the upscaler's mode, frame generation's factor.
+    /// The frame rate cap (0: none), ray tracing, the upscaler's mode, frame generation's factor
+    /// and whether frame generation is enabled in F1 (even while warming up).
     cap: f64,
     rays: bool,
     dlss: Option<&'static str>,
     framegen: u32,
+    framegen_on: bool,
 }
 
 /// The explainer's lines for `s`: a headline, then each cause with what helps.
 fn advice(s: &Sample) -> Vec<String> {
-    let mut out = vec![format!("{:.0} FPS  ({:.1} MS PER FRAME)", s.fps, s.ms)];
+    let shown_fps = if s.framegen >= 2 {
+        s.fps * f64::from(s.framegen)
+    } else {
+        s.fps
+    };
+    let headline = if s.framegen >= 2 {
+        format!(
+            "{shown_fps:.0} FPS WITH {}X FG  ({:.0} BASE FPS, {:.1} MS)",
+            s.framegen, s.fps, s.ms
+        )
+    } else {
+        format!("{:.0} FPS  ({:.1} MS PER FRAME)", s.fps, s.ms)
+    };
+    let mut out = vec![headline];
     let mut add = |what: String, help: &str| {
         if out.len() + 2 <= ADVICE_LINES {
             out.push(what);
             out.push(format!("  TRY: {help}"));
         }
     };
-    let capped = s.cap > 0.0 && s.fps >= s.cap * 0.95;
+    let fg_off = !s.framegen_on && s.framegen < 2;
+    let capped = s.cap > 0.0 && shown_fps >= s.cap * 0.95;
     let gpu = s.gpu_ms >= s.ms * 0.85 || s.wait_ms >= s.ms * 0.25;
     let gpu_help = if s.rays {
         "TURN OFF RAY TRACING IN F1, OR PICK A LOWER DLSS MODE"
     } else if matches!(s.dlss, Some("quality" | "dlaa") | None) {
         "SET DLSS TO BALANCED OR PERFORMANCE IN F1"
-    } else if s.framegen < 2 {
+    } else if fg_off {
         "TURN ON FRAME GENERATION IN F1"
     } else {
         "PICK A LOWER DLSS MODE OR A SMALLER RESOLUTION"
@@ -819,7 +835,7 @@ fn advice(s: &Sample) -> Vec<String> {
     } else if gpu {
         add(gpu_line("LIMIT"), gpu_help);
     } else {
-        let help = if s.framegen < 2 {
+        let help = if fg_off {
             "TURN ON FRAME GENERATION IN F1. LOWER GRAPHICS WILL NOT HELP"
         } else {
             "CLOSE BACKGROUND APPS. LOWER GRAPHICS WILL NOT HELP"
@@ -931,6 +947,10 @@ impl Advisor {
             rays: std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1"),
             dlss,
             framegen: crate::streamline::shown_per_frame(),
+            framegen_on: !matches!(
+                crate::streamline::framegen_reading(),
+                crate::streamline::FramegenReading::Off
+            ),
         };
         self.lines = advice(&sample);
         self.changed = true;
@@ -1145,8 +1165,12 @@ mod tests {
         assert!(capped[1].contains("CAP"), "{capped:?}");
         let compiling = advice(&Sample { making: 247, gpu_ms: 39.0, ..base });
         assert!(compiling[1].starts_with("LIMIT: 247 SHADERS") && !compiling.iter().any(|l| l.contains("CPU")), "{compiling:?}");
+        let mfg = advice(&Sample { gpu_ms: 20.0, framegen: 6, framegen_on: true, ..base });
+        assert!(mfg[0].starts_with("120 FPS WITH 6X FG") && !mfg[2].contains("TURN ON FRAME GENERATION"), "{mfg:?}");
+        let fg_warming = advice(&Sample { gpu_ms: 20.0, framegen: 1, framegen_on: true, ..base });
+        assert!(!fg_warming[2].contains("TURN ON FRAME GENERATION"), "{fg_warming:?}");
         let first = FIRST_START.map(str::to_owned);
-        for line in lines.iter().chain(&cpu).chain(&busy).chain(&skipped).chain(&capped).chain(&compiling).chain(&first) {
+        for line in lines.iter().chain(&cpu).chain(&busy).chain(&skipped).chain(&capped).chain(&compiling).chain(&mfg).chain(&fg_warming).chain(&first) {
             assert!(line.len() <= ADVISOR.columns as usize, "{line}");
             assert!(line.bytes().all(|b| b == b' ' || glyph(b) != glyph(b'~')), "{line}");
         }

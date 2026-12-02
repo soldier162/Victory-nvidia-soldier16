@@ -55,17 +55,54 @@ pub fn rect_list_gs(vs: &[u8], ps: Option<&[u8]>) -> Result<Vec<u8>, ShaderError
             None => Ok(Vec::new()),
         }
     };
-    let outputs = sig(vs, FourCC::OSG1)?;
+    let vs_container = Container::parse(vs)?;
+    let (outputs, written) = match vs_container.part(FourCC::OSG1) {
+        Some(part) => (super::signature(part.data)?, Some(written_masks(part.data)?)),
+        None => (Vec::new(), None),
+    };
     let wanted = match ps {
         Some(ps) => sig(ps, FourCC::ISG1)?,
         None => Vec::new(),
     };
-    build(outputs, &wanted)
+    build(outputs, written.as_deref(), &wanted)
+}
+
+/// Written component masks (shifted down to `col`) for each row in `OSG1`.
+/// Pieces vertex containers declare 4-wide `TEXCOORD` masks while only writing
+/// the channels the shader exports (`part[at + 25]` marks unwritten lanes);
+/// reading unwritten lanes in the geometry stage breaks D3D12 stage linkage.
+fn written_masks(part: &[u8]) -> Result<Vec<u8>, ShaderError> {
+    const MALFORMED: ShaderError = ShaderError::Malformed("OSG1 signature truncated");
+    if part.len() < 8 {
+        return Err(MALFORMED);
+    }
+    let count = u32::from_le_bytes(part[..4].try_into().unwrap()) as usize;
+    let offset = u32::from_le_bytes(part[4..8].try_into().unwrap()) as usize;
+    let end = count
+        .checked_mul(32)
+        .and_then(|n| offset.checked_add(n))
+        .ok_or(MALFORMED)?;
+    if end > part.len() {
+        return Err(MALFORMED);
+    }
+    let mut out = Vec::with_capacity(count);
+    for i in 0..count {
+        let at = offset + 32 * i;
+        let mask = part[at + 24] & 0xf;
+        let unwritten = part[at + 25] & 0xf;
+        let col = mask.trailing_zeros().min(3) as u8;
+        out.push((mask & !unwritten) >> col);
+    }
+    Ok(out)
 }
 
 /// [`rect_list_gs`] from the vertex shader's outputs and the pixel
 /// shader's inputs.
-fn build(mut outputs: Vec<SigElement>, ps_inputs: &[SigElement]) -> Result<Vec<u8>, ShaderError> {
+fn build(
+    mut outputs: Vec<SigElement>,
+    written: Option<&[u8]>,
+    ps_inputs: &[SigElement],
+) -> Result<Vec<u8>, ShaderError> {
     let unsupported = |what| ShaderError::Unsupported { offset: 0, what };
     if outputs.iter().any(|e| e.row.is_none()) {
         return Err(unsupported("a rectangle list output without a register"));
@@ -76,7 +113,7 @@ fn build(mut outputs: Vec<SigElement>, ps_inputs: &[SigElement]) -> Result<Vec<u
     else {
         return Err(unsupported("a rectangle list without a four-component position"));
     };
-    for e in &mut outputs {
+    for (i, e) in outputs.iter_mut().enumerate() {
         // Interpolation as `emit_program` declares a vertex shader's
         // outputs; a geometry shader's inputs carry the same modes.
         e.interp = match (e.kind, e.comp) {
@@ -85,7 +122,13 @@ fn build(mut outputs: Vec<SigElement>, ps_inputs: &[SigElement]) -> Result<Vec<u
             (0, _) => 1,
             _ => 0,
         };
-        e.usage = (1 << e.cols) - 1;
+        let full = (1 << e.cols) - 1;
+        e.usage = written
+            .and_then(|w| w.get(i).copied())
+            .map_or(full, |u| u & full);
+    }
+    if outputs[position].usage != 0xf {
+        return Err(unsupported("a rectangle list without a four-component position"));
     }
     let mut s = Shader::new(false);
     s.geometry = Some(Geometry {
@@ -127,21 +170,24 @@ fn build(mut outputs: Vec<SigElement>, ps_inputs: &[SigElement]) -> Result<Vec<u
     s.outputs = outputs;
     let b = s.entry;
 
-    // Every input of the three vertices: [element][column][vertex].
-    let mut corners: Vec<Vec<[V; 3]>> = Vec::new();
+    // Written inputs of the three vertices: [element][column][vertex].
+    let mut corners: Vec<Vec<Option<[V; 3]>>> = Vec::new();
     for id in 0..s.inputs.len() {
+        let usage = s.inputs[id].usage;
         let mut columns = Vec::new();
         for col in 0..s.inputs[id].cols {
-            columns.push([0, 1, 2].map(|vertex| load(&mut s, id, col, vertex)));
+            let loaded = (usage >> col & 1 != 0)
+                .then(|| [0, 1, 2].map(|vertex| load(&mut s, id, col, vertex)));
+            columns.push(loaded);
         }
         corners.push(columns);
     }
 
     // One positive w, and no two vertices in one place.
     let (x, y, w) = (
-        corners[position][0],
-        corners[position][1],
-        corners[position][3],
+        corners[position][0].unwrap(),
+        corners[position][1].unwrap(),
+        corners[position][3].unwrap(),
     );
     let zero = s.m.f32(0);
     let mut plain = s.m.cmp(b, pred::OGT, w[0], zero);
@@ -173,11 +219,15 @@ fn build(mut outputs: Vec<SigElement>, ps_inputs: &[SigElement]) -> Result<Vec<u
     }
 
     // What the six emitted vertices carry: [element][column][vertex].
-    let mut emitted: Vec<Vec<[V; 6]>> = Vec::new();
+    let mut emitted: Vec<Vec<Option<[V; 6]>>> = Vec::new();
     for (id, columns) in corners.iter().enumerate() {
         let float = s.inputs[id].comp == 9;
         let mut out = Vec::new();
-        for &[p0, p1, p2] in columns {
+        for column in columns {
+            let Some([p0, p1, p2]) = *column else {
+                out.push(None);
+                continue;
+            };
             // The fourth vertex: `a + b - corner`. Integers (flat), and
             // three vertices without a corner, keep the first vertex's
             // value; the second triangle of the latter is then empty.
@@ -198,7 +248,7 @@ fn build(mut outputs: Vec<SigElement>, ps_inputs: &[SigElement]) -> Result<Vec<u
             let fifth = s.m.select(b, corner[1], p2, fourth);
             let sixth = s.m.select(b, corner[0], p2, p1);
             let sixth = s.m.select(b, corner[1], fourth, sixth);
-            out.push([p0, p1, third, p0, fifth, sixth]);
+            out.push(Some([p0, p1, third, p0, fifth, sixth]));
         }
         emitted.push(out);
     }
@@ -218,6 +268,7 @@ fn build(mut outputs: Vec<SigElement>, ps_inputs: &[SigElement]) -> Result<Vec<u
                 "storeOutput.i32"
             };
             for (col, values) in columns.iter().enumerate() {
+                let Some(values) = values else { continue };
                 let args = [
                     s.m.i32(id as u32),
                     s.m.i32(0),
@@ -314,7 +365,7 @@ mod tests {
     #[test]
     fn the_rectangle_stage_is_a_geometry_shader() {
         let wanted = [element("SV_PrimitiveID", 0, 10, 5, 3, 1)];
-        let gs = build(outputs(), &wanted).unwrap();
+        let gs = build(outputs(), None, &wanted).unwrap();
         let c = Container::parse(&gs).unwrap();
         // Program version: geometry (2), shader model 6.6.
         assert_eq!(c.part(FourCC::DXIL).unwrap().data[..4], [0x66, 0, 2, 0]);
@@ -337,7 +388,7 @@ mod tests {
             super::super::validator::Validator::default_path().as_deref(),
         ) {
             v.validate(&mut gs.clone()).unwrap();
-            let plain = build(outputs(), &[]).unwrap();
+            let plain = build(outputs(), None, &[]).unwrap();
             v.validate(&mut plain.clone()).unwrap();
         }
     }
@@ -346,12 +397,106 @@ mod tests {
     /// vertex output has, more components than six vertices may carry.
     #[test]
     fn rectangle_stages_that_cannot_be_made_are_refused() {
-        assert!(build(outputs()[1..].to_vec(), &[]).is_err());
+        assert!(build(outputs()[1..].to_vec(), None, &[]).is_err());
         let taken = [element("SV_PrimitiveID", 0, 10, 5, 1, 1)];
-        assert!(build(outputs(), &taken).is_err());
+        assert!(build(outputs(), None, &taken).is_err());
         let mut many = vec![element("SV_Position", 0, 3, 9, 0, 4)];
         many.extend((1..=43).map(|row| element("TEXCOORD", row - 1, 0, 9, row, 4)));
-        assert!(build(many, &[]).is_err());
+        assert!(build(many, None, &[]).is_err());
+        assert!(build(outputs(), Some(&[0x7, 0xf, 0x3]), &[]).is_err());
+    }
+
+    /// Pieces vertex programs declare four-wide `TEXCOORD` outputs while
+    /// writing only a prefix (`.xy` of `.xyzw`); the geometry stage must
+    /// read and emit only the written lanes so D3D12 stage linkage succeeds.
+    #[test]
+    #[cfg(windows)]
+    fn partial_vertex_outputs_link_through_the_rectangle_stage() {
+        use super::super::host::Host;
+        let position = SigElement {
+            interp: 4,
+            usage: 15,
+            ..element("SV_Position", 0, 3, 9, 1, 4)
+        };
+        let coord = SigElement {
+            interp: 2,
+            usage: 3,
+            ..element("TEXCOORD", 0, 0, 9, 0, 4)
+        };
+        let mut vs = Shader::new(false);
+        vs.inputs = vec![SigElement {
+            usage: 15,
+            ..element("POSITION", 0, 0, 9, 0, 4)
+        }];
+        vs.outputs = vec![coord.clone(), position.clone()];
+        let b = vs.entry;
+        for col in 0..4 {
+            let args = [vs.m.i32(0), vs.m.i32(0), vs.m.i8(col), vs.m.undef(vs.t.i32)];
+            let v = vs.op(b, "loadInput.f32", Attr::ReadNone, vs.t.f32, 4, &args);
+            let pos = [vs.m.i32(1), vs.m.i32(0), vs.m.i8(col), v];
+            vs.op(b, "storeOutput.f32", Attr::NoUnwind, vs.t.void, 5, &pos);
+            if col < 2 {
+                let uv = [vs.m.i32(0), vs.m.i32(0), vs.m.i8(col), v];
+                vs.op(b, "storeOutput.f32", Attr::NoUnwind, vs.t.void, 5, &uv);
+            }
+        }
+        vs.m.terminate(b, Term::Ret);
+
+        let mut ps = Shader::new(true);
+        ps.inputs = vec![coord];
+        ps.outputs = vec![SigElement {
+            usage: 15,
+            ..element("SV_Target", 0, 16, 9, 0, 4)
+        }];
+        let b = ps.entry;
+        let zero = ps.m.f32(0);
+        let one = ps.m.f32(1.0f32.to_bits());
+        for col in 0..4 {
+            let v = if col < 2 {
+                let args = [ps.m.i32(0), ps.m.i32(0), ps.m.i8(col), ps.m.undef(ps.t.i32)];
+                ps.op(b, "loadInput.f32", Attr::ReadNone, ps.t.f32, 4, &args)
+            } else if col == 2 {
+                zero
+            } else {
+                one
+            };
+            let out = [ps.m.i32(0), ps.m.i32(0), ps.m.i8(col), v];
+            ps.op(b, "storeOutput.f32", Attr::NoUnwind, ps.t.void, 5, &out);
+        }
+        ps.m.terminate(b, Term::Ret);
+
+        let host_shader = |stage, s: Shader| super::super::HostShader {
+            stage,
+            dxil: s.finish(),
+            user_data: Vec::new(),
+            samplers: Vec::new(),
+            static_samplers: Vec::new(),
+            root_cbvs: Vec::new(),
+            root_srvs: Vec::new(),
+            root_uavs: Vec::new(),
+            root_indexed_views: Vec::new(),
+            ray_tracing: Default::default(),
+        };
+        let (vs, ps) = (
+            host_shader(crate::native::HwStage::Vs, vs),
+            host_shader(crate::native::HwStage::Ps, ps),
+        );
+        let gs = rect_list_gs(&vs.dxil, Some(&ps.dxil[..])).unwrap();
+        let gs_c = Container::parse(&gs).unwrap();
+        assert_eq!(written_masks(gs_c.part(FourCC::OSG1).unwrap().data).unwrap(), vec![0x3, 0xf]);
+        if let Ok(mut v) = super::super::validator::Validator::load(
+            super::super::validator::Validator::default_path().as_deref(),
+        ) {
+            v.validate(&mut vs.dxil.clone()).unwrap();
+            v.validate(&mut gs.clone()).unwrap();
+            v.validate(&mut ps.dxil.clone()).unwrap();
+        }
+        let Ok(host) = Host::new(false) else {
+            return;
+        };
+        let root = host.root_signature(&vs, &ps).unwrap();
+        host.pipeline_with_gs(&root, &vs.dxil, Some(&gs[..]), &ps.dxil)
+            .unwrap();
     }
 
     /// A vertex shader that passes a position and a float4 through, and a

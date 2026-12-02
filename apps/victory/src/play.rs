@@ -193,7 +193,6 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_LIBRARY_KEEP_MB", "0"),
     ("VICTORY_WARM_LIBRARY_ALL", "1"),
     ("VICTORY_TEXTURE_CACHE", "1"),
-    ("VICTORY_ALIAS_TARGETS", "1"),
     ("VICTORY_STREAMLINE_PRESENT", "1"),
     ("VICTORY_CARD_CPU_HEAP", "1"),
     ("VICTORY_REFRESH_SPANS", "1"),

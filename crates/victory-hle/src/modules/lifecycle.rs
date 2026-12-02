@@ -208,31 +208,55 @@ fn spawn_backdrop(hwnd: HWND, screen_w: i32, screen_h: i32) {
     }
 }
 
-fn fullscreen(hwnd: HWND, orig_w: i32, orig_h: i32) {
+fn fullscreen_target(orig_w: i32, orig_h: i32, fallback_client: Option<(i32, i32)>) -> (i32, i32, (i32, i32, i32, i32), bool, (i32, i32)) {
+    let stretch = std::env::var_os("VICTORY_FULLSCREEN").is_some_and(|v| v == "stretch");
+    let (cw, ch) = if orig_w > 0 && orig_h > 0 {
+        (orig_w, orig_h)
+    } else {
+        fallback_client.unwrap_or((0, 0))
+    };
+    // SAFETY: plain screen metric queries when `VICTORY_FULLSCREEN_RES` is unset.
+    let (sw, sh) = std::env::var("VICTORY_FULLSCREEN_RES")
+        .ok()
+        .as_deref()
+        .and_then(parse_window_limit)
+        .unwrap_or_else(|| unsafe {
+            (wm::GetSystemMetrics(wm::SM_CXSCREEN), wm::GetSystemMetrics(wm::SM_CYSCREEN))
+        });
+    let placed = fullscreen_box(sw, sh, cw, ch, stretch);
+    (sw, sh, placed, stretch, (cw, ch))
+}
+
+fn fullscreen(hwnd: HWND, orig_w: i32, orig_h: i32, created_borderless: Option<(u32, u32, RECT)>) {
     if !enabled("VICTORY_FULLSCREEN") {
         return;
     }
     ensure_dpi_aware();
-    let stretch = std::env::var_os("VICTORY_FULLSCREEN").is_some_and(|v| v == "stretch");
     // SAFETY: this thread owns the newly created top-level window.
     unsafe {
-        let (cw, ch) = if orig_w > 0 && orig_h > 0 {
-            (orig_w, orig_h)
-        } else {
+        let fallback = (orig_w <= 0 || orig_h <= 0).then(|| {
             let mut client = RECT::default();
             if wm::GetClientRect(hwnd, &mut client) != 0 {
                 (client.right - client.left, client.bottom - client.top)
             } else {
                 (0, 0)
             }
-        };
-        let (sw, sh) = std::env::var("VICTORY_FULLSCREEN_RES")
-            .ok()
-            .as_deref()
-            .and_then(parse_window_limit)
-            .unwrap_or_else(|| (wm::GetSystemMetrics(wm::SM_CXSCREEN), wm::GetSystemMetrics(wm::SM_CYSCREEN)));
-        let (x, y, width, height) = fullscreen_box(sw, sh, cw, ch, stretch);
-        enter_borderless(hwnd, RECT { left: x, top: y, right: x + width, bottom: y + height });
+        });
+        let (sw, sh, (x, y, width, height), stretch, (cw, ch)) =
+            fullscreen_target(orig_w, orig_h, fallback);
+        if let Some((style, ex, rect)) = created_borderless {
+            // The window was already created borderless at `placed` so `WM_CREATE` and the
+            // initial `WM_SIZE` gave the title the full screen client size instead of the
+            // taskbar-shrunk work area; save the fitted windowed state for `Alt+Enter`.
+            *WINDOWED.lock().unwrap_or_else(|e| e.into_inner()) = Some(Windowed {
+                window: hwnd as usize,
+                style,
+                ex,
+                rect,
+            });
+        } else {
+            enter_borderless(hwnd, RECT { left: x, top: y, right: x + width, bottom: y + height });
+        }
         let bars = std::env::var_os("VICTORY_FULLSCREEN_BARS").is_none_or(|v| v != "0");
         if bars && cw >= 320 && ch >= 200 && (width < sw || height < sh) {
             spawn_backdrop(hwnd, sw, sh);
@@ -441,6 +465,39 @@ fn mouse_motion(reference: &mut Option<(i32, i32)>, point: (i32, i32), warped: O
     delta
 }
 
+/// Computes creation style, extended style, and rectangle for `CreateWindowExW` /
+/// `CreateWindowExA`. When borderless fullscreen is active on a top-level visible
+/// window, creates it directly at its fullscreen placement (`3440x1440` etc.) so
+/// `WM_CREATE` and the initial `WM_SIZE` see the full screen client size instead
+/// of the taskbar-shrunk work area, returning the fitted windowed state for `Alt+Enter`.
+fn creation_window(
+    parent: HWND,
+    ex_style: u32,
+    style: u32,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+) -> (u32, u32, i32, i32, i32, i32, Option<(u32, u32, RECT)>) {
+    let (wx, wy, ww, wh) = fit(parent, x, y, width, height);
+    if offscreen() || !parent.is_null() {
+        let (ex_style, wx, wy) = offscreen_at_creation(parent, ex_style, wx, wy);
+        return (ex_style, style, wx, wy, ww, wh, None);
+    }
+    if enabled("VICTORY_FULLSCREEN") && width > 0 && height > 0 {
+        ensure_dpi_aware();
+        let (_, _, (fx, fy, fw, fh), _, _) = fullscreen_target(width, height, None);
+        let (b_style, b_ex) = borderless_style(style, ex_style);
+        let saved = (
+            style,
+            ex_style,
+            RECT { left: wx, top: wy, right: wx + ww, bottom: wy + wh },
+        );
+        return (b_ex, b_style, fx, fy, fw, fh, Some(saved));
+    }
+    (ex_style, style, wx, wy, ww, wh, None)
+}
+
 pub extern "system" fn CreateWindowExW(
     ex_style: u32,
     class: PCWSTR,
@@ -456,15 +513,15 @@ pub extern "system" fn CreateWindowExW(
     param: *const c_void,
 ) -> HWND {
     let (orig_w, orig_h) = (width, height);
-    let (x, y, width, height) = fit(parent, x, y, width, height);
-    let (ex_style, x, y) = offscreen_at_creation(parent, ex_style, x, y);
-    // SAFETY: the title's own arguments, forwarded (the size fitted).
+    let (ex_style, style, x, y, width, height, created_borderless) =
+        creation_window(parent, ex_style, style, x, y, width, height);
+    // SAFETY: the title's own arguments, forwarded (the size fitted or borderless).
     let hwnd = unsafe {
         wm::CreateWindowExW(
             ex_style, class, name, style, x, y, width, height, parent, menu, instance, param,
         )
     };
-    hook(hwnd, orig_w, orig_h);
+    hook(hwnd, orig_w, orig_h, created_borderless);
     hwnd
 }
 
@@ -484,15 +541,15 @@ pub extern "system" fn CreateWindowExA(
     param: *const c_void,
 ) -> HWND {
     let (orig_w, orig_h) = (width, height);
-    let (x, y, width, height) = fit(parent, x, y, width, height);
-    let (ex_style, x, y) = offscreen_at_creation(parent, ex_style, x, y);
-    // SAFETY: the title's own arguments, forwarded (the size fitted).
+    let (ex_style, style, x, y, width, height, created_borderless) =
+        creation_window(parent, ex_style, style, x, y, width, height);
+    // SAFETY: the title's own arguments, forwarded (the size fitted or borderless).
     let hwnd = unsafe {
         wm::CreateWindowExA(
             ex_style, class, name, style, x, y, width, height, parent, menu, instance, param,
         )
     };
-    hook(hwnd, orig_w, orig_h);
+    hook(hwnd, orig_w, orig_h, created_borderless);
     hwnd
 }
 
@@ -776,7 +833,7 @@ fn log_window_message(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) 
 }
 
 /// Puts our procedure in front of the title's.
-fn hook(hwnd: HWND, orig_w: i32, orig_h: i32) {
+fn hook(hwnd: HWND, orig_w: i32, orig_h: i32, created_borderless: Option<(u32, u32, RECT)>) {
     if hwnd.is_null() {
         return;
     }
@@ -805,7 +862,7 @@ fn hook(hwnd: HWND, orig_w: i32, orig_h: i32) {
             )
         });
         if wm::GetParent(hwnd).is_null() && !offscreen() {
-            fullscreen(hwnd, orig_w, orig_h);
+            fullscreen(hwnd, orig_w, orig_h, created_borderless);
             english_input();
             super::icon::start(hwnd);
             super::theme::apply(hwnd);

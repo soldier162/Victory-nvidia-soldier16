@@ -1007,6 +1007,14 @@ pub(crate) fn take_dropped() -> u64 {
 pub(crate) fn dropped_all() -> u64 {
     DROPPED.load(Ordering::Relaxed)
 }
+
+/// Draws, mesh dispatches and dispatches dropped for want of a host pipeline
+/// since the start, excluding pipelines intentionally left out (`left_out`).
+pub(crate) fn unbuilt_dropped_all() -> u64 {
+    DROPPED
+        .load(Ordering::Relaxed)
+        .saturating_sub(crate::pipeline::left_out_all())
+}
 /// A root SRV's dynamic slot in a list, and the host copy it shows.
 type RootSlot = (u32, Option<std::sync::Arc<crate::shadow::Shadow>>);
 

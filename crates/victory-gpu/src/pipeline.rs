@@ -903,6 +903,12 @@ pub(crate) fn take_left_out() -> u64 {
     make::take_left_out()
 }
 
+/// Draws and dispatches asked of pipelines left out on purpose since the start.
+#[cfg(windows)]
+pub(crate) fn left_out_all() -> u64 {
+    make::left_out_all()
+}
+
 /// Draws and dispatches dropped since the last [`take_drops`], by reason
 /// (diagnostics).
 #[cfg(all(windows, feature = "diagnostics"))]

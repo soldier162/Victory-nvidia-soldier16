@@ -462,20 +462,23 @@ pub(crate) fn shown_elsewhere_in(spans: impl IntoIterator<Item = (usize, usize)>
     out
 }
 
-/// If `[start, start + len)` (rounded up to 64 KiB pages) is completely mapped
-/// from one physical `Section` and at least one of its pages is currently
-/// aliased at another virtual address (`shown.len() >= 2`), returns
-/// `(section_handle, section_bytes, page_indices)`.
+/// If `[start, start + len)` lies on whole 64 KiB pages, is completely mapped
+/// from one physical `Section`, and at least one of its pages is currently
+/// aliased at another virtual address in the same aperture (`shown.len() >= 2`
+/// within the GPU or CPU half, excluding the title's 1:1 CPU/GPU section mirror),
+/// returns `(section_handle, section_bytes, page_indices)`.
 pub(crate) fn aliased_section_pages(start: usize, len: usize) -> Option<(usize, u64, Vec<u32>)> {
-    if len == 0 {
+    if len == 0 || !start.is_multiple_of(K64) || !len.is_multiple_of(K64) {
         return None;
     }
     let v = views();
     if v.pages_twice == 0 {
         return None;
     }
-    let page_start = start & !(K64 - 1);
-    let page_end = start.checked_add(len)?.next_multiple_of(K64);
+    const GPU_APERTURE: usize = 0x7_0000_0000;
+    let in_gpu = start >= GPU_APERTURE;
+    let page_start = start;
+    let page_end = start.checked_add(len)?;
     let count = (page_end - page_start) / K64;
     let mut pages = Vec::with_capacity(count);
     let mut section_id: Option<usize> = None;
@@ -492,7 +495,11 @@ pub(crate) fn aliased_section_pages(start: usize, len: usize) -> Option<(usize, 
             Some(_) => {}
         }
         let page_off = offset + (at - base) as u64;
-        if !any_aliased && v.pages.get(&(section, page_off)).is_some_and(|shown| shown.len() >= 2) {
+        if !any_aliased
+            && v.pages.get(&(section, page_off)).is_some_and(|shown| {
+                shown.iter().filter(|&&a| (a >= GPU_APERTURE) == in_gpu).count() >= 2
+            })
+        {
             any_aliased = true;
         }
         pages.push((page_off / K64 as u64) as u32);

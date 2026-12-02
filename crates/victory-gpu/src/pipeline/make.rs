@@ -710,12 +710,20 @@ fn screen_early() -> bool {
 static WAITING: AtomicU64 = AtomicU64::new(0);
 
 /// Draws and dispatches (direct and indirect) asked of a pipeline left out on
-/// purpose ([`left_out`]), since the last [`take_left_out`].
+/// purpose ([`left_out`]), since the start; [`LEFT_OUT_TAKEN`] tracks what
+/// [`take_left_out`] has already reported on the frame line.
 static LEFT_OUT: AtomicU64 = AtomicU64::new(0);
+static LEFT_OUT_TAKEN: AtomicU64 = AtomicU64::new(0);
 
 /// See [`LEFT_OUT`] (for the frame line).
 pub(crate) fn take_left_out() -> u64 {
-    LEFT_OUT.swap(0, Ordering::Relaxed)
+    let all = LEFT_OUT.load(Ordering::Relaxed);
+    all.saturating_sub(LEFT_OUT_TAKEN.swap(all, Ordering::Relaxed))
+}
+
+/// Draws and dispatches asked of a pipeline left out on purpose since the start.
+pub(crate) fn left_out_all() -> u64 {
+    LEFT_OUT.load(Ordering::Relaxed)
 }
 
 /// Pipelines queued and not made yet (for the frame line).
