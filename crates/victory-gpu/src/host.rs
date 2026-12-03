@@ -2417,6 +2417,198 @@ fn prelude_pool() -> bool {
 /// Preludes alive (held by a list or kept), for the memory line.
 pub(crate) static PRELUDES_ALIVE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+struct PreludePlan {
+    syncs: Vec<(std::sync::Arc<crate::resource::HostTexture>, std::sync::Arc<crate::resource::Twin>, bool)>,
+    aliasing: Vec<D3D12_RESOURCE_BARRIER>,
+    to_copy: Vec<D3D12_RESOURCE_BARRIER>,
+    barriers: Vec<D3D12_RESOURCE_BARRIER>,
+    uploads: Vec<(crate::texture::PreludeUpload, bool)>,
+    detiles: Vec<std::sync::Arc<crate::texture::Staging>>,
+    _aliased: Vec<(std::sync::Arc<crate::resource::HostTexture>, u32)>,
+    discards: Vec<(std::sync::Arc<crate::resource::HostTexture>, u32)>,
+    submission: u64,
+}
+
+struct PreludeJob {
+    list: *const HostList,
+    plan: PreludePlan,
+}
+
+// SAFETY: D3D12 allocators, lists, resources and barriers are free-threaded;
+// parallel recording only runs when every `list` pointer in the slice is
+// unique, and every referenced `HostList` and texture stays alive until
+// `Host::submit` finishes (enforced by `AsyncPreludes::join` and `Drop`).
+unsafe impl Send for PreludeJob {}
+unsafe impl Sync for PreludeJob {}
+
+struct PreludeSlots(Vec<std::cell::UnsafeCell<Option<ID3D12CommandList>>>);
+
+// SAFETY: each worker writes exclusively to its own index `i`.
+unsafe impl Sync for PreludeSlots {}
+
+impl PreludeSlots {
+    /// # Safety
+    /// Caller must ensure `index` is in bounds and not accessed concurrently.
+    unsafe fn write(&self, index: usize, value: Option<ID3D12CommandList>) {
+        // SAFETY: caller guarantees exclusive access to `index`.
+        unsafe { *self.0[index].get() = value };
+    }
+}
+
+fn all_unique_ptrs(ptrs: &[usize]) -> bool {
+    if ptrs.len() < 2 {
+        return true;
+    }
+    let mut sorted = ptrs.to_vec();
+    sorted.sort_unstable();
+    sorted.windows(2).all(|w| w[0] != w[1])
+}
+
+/// Whether prelude recording runs on a dedicated worker thread overlapped with
+/// `batch.fill`/`batch.flush`/snapshots/`card_take` and parallelizes at >= 2
+/// preludes (`VICTORY_ASYNC_PRELUDES=0` disables).
+fn async_preludes_on() -> bool {
+    crate::toggled!("VICTORY_ASYNC_PRELUDES")
+}
+
+struct PreludeWorkerState {
+    pending: Option<Vec<(usize, PreludeJob)>>,
+    done: Option<Vec<Option<ID3D12CommandList>>>,
+}
+
+// SAFETY: `PreludeJob` is `Send`, and `ID3D12CommandList` is free-threaded.
+unsafe impl Send for PreludeWorkerState {}
+
+struct PreludeWorker {
+    state: Mutex<PreludeWorkerState>,
+    wake: std::sync::Condvar,
+    finished: std::sync::Condvar,
+}
+
+fn prelude_worker() -> &'static PreludeWorker {
+    static WORKER: OnceLock<PreludeWorker> = OnceLock::new();
+    WORKER.get_or_init(|| PreludeWorker {
+        state: Mutex::new(PreludeWorkerState { pending: None, done: None }),
+        wake: std::sync::Condvar::new(),
+        finished: std::sync::Condvar::new(),
+    })
+}
+
+fn prelude_worker_started() -> &'static PreludeWorker {
+    static STARTED: OnceLock<()> = OnceLock::new();
+    let w = prelude_worker();
+    STARTED.get_or_init(|| {
+        std::thread::Builder::new()
+            .name("victory-prelude".into())
+            .spawn(move || {
+                let mut guard = w.state.lock().unwrap_or_else(|e| e.into_inner());
+                loop {
+                    while guard.pending.is_none() {
+                        guard = w.wake.wait(guard).unwrap_or_else(|e| e.into_inner());
+                    }
+                    let jobs = guard.pending.take().unwrap();
+                    drop(guard);
+                    let res = record_preludes(&jobs);
+                    guard = w.state.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.done = Some(res);
+                    w.finished.notify_one();
+                }
+            })
+            .expect("spawn victory-prelude thread");
+    });
+    w
+}
+
+struct AsyncPreludes {
+    slots: Vec<usize>,
+    joined: bool,
+}
+
+impl AsyncPreludes {
+    fn start(jobs: Vec<(usize, PreludeJob)>, slots: Vec<usize>) -> Self {
+        let w = prelude_worker_started();
+        let mut guard = w.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.done = None;
+        guard.pending = Some(jobs);
+        w.wake.notify_one();
+        Self { slots, joined: false }
+    }
+
+    fn join(mut self, lists: &mut [Option<ID3D12CommandList>]) {
+        let w = prelude_worker_started();
+        let mut guard = w.state.lock().unwrap_or_else(|e| e.into_inner());
+        while guard.done.is_none() {
+            guard = w.finished.wait(guard).unwrap_or_else(|e| e.into_inner());
+        }
+        let recorded = guard.done.take().unwrap();
+        self.joined = true;
+        drop(guard);
+        for (slot, cmd) in self.slots.iter().copied().zip(recorded) {
+            lists[slot] = cmd;
+        }
+    }
+}
+
+impl Drop for AsyncPreludes {
+    fn drop(&mut self) {
+        if !self.joined {
+            let w = prelude_worker_started();
+            let mut guard = w.state.lock().unwrap_or_else(|e| e.into_inner());
+            while guard.done.is_none() {
+                guard = w.finished.wait(guard).unwrap_or_else(|e| e.into_inner());
+            }
+            let _ = guard.done.take();
+            self.joined = true;
+        }
+    }
+}
+
+/// Records all non-empty prelude plans of a submission, in parallel across
+/// `each_under` when there are at least 2 distinct `HostList`s (4 if `VICTORY_ASYNC_PRELUDES=0`).
+fn record_preludes(jobs: &[(usize, PreludeJob)]) -> Vec<Option<ID3D12CommandList>> {
+    if jobs.is_empty() {
+        return Vec::new();
+    }
+    let min_parallel = if async_preludes_on() { 2 } else { 4 };
+    let detiles_serial = crate::gpudetile::detiler().is_some()
+        && jobs.iter().any(|(_, j)| !j.plan.detiles.is_empty() || !j.plan.uploads.is_empty());
+    let parallel = jobs.len() >= min_parallel && !detiles_serial && {
+        let ptrs: Vec<usize> = jobs.iter().map(|(_, j)| j.list as usize).collect();
+        all_unique_ptrs(&ptrs)
+    };
+    if !parallel {
+        return jobs
+            .iter()
+            .map(|(_, job)| {
+                // SAFETY: `job.list` borrows a live `HostList` from `runs`.
+                unsafe { (*job.list).record_prelude(&job.plan) }
+            })
+            .collect();
+    }
+    let slots = PreludeSlots((0..jobs.len()).map(|_| std::cell::UnsafeCell::new(None)).collect());
+    crate::land::each_under(jobs.len(), &|i| {
+        let job = &jobs[i].1;
+        // SAFETY: every `job.list` pointer is unique and alive across `each_under`.
+        let cmd = unsafe { (*job.list).record_prelude(&job.plan) };
+        // SAFETY: index `i` is written exclusively by this worker.
+        unsafe { slots.write(i, cmd) };
+    });
+    slots.0.into_iter().map(std::cell::UnsafeCell::into_inner).collect()
+}
+
+#[cfg(test)]
+mod prelude_tests {
+    use super::all_unique_ptrs;
+
+    #[test]
+    fn unique_ptr_check_guards_parallel_prelude_recording() {
+        assert!(all_unique_ptrs(&[]));
+        assert!(all_unique_ptrs(&[1]));
+        assert!(all_unique_ptrs(&[30, 10, 20, 40]));
+        assert!(!all_unique_ptrs(&[10, 20, 10, 30]));
+    }
+}
+
 /// Whether the new host list each of the title's lists gets when it is
 /// submitted is left open for the title's next reset ([`HostList::leave_open`];
 /// `VICTORY_FRESH_OPEN=0`: closed at once and reset again, as before). What
@@ -10081,18 +10273,44 @@ impl Host {
         }
         next("submit: the lists' steps");
         batch.forwards = place::forwards(&air, runs);
+        let mut pending_preludes: Vec<(usize, PreludeJob)> = Vec::new();
         for (n, list) in runs.iter().enumerate() {
             list.run_deferred(&mut batch, &air, n, |i| {
                 own.as_ref().is_some_and(|own| own.takes(list, i)) || beside::has(&put_beside, list, i)
             });
-            firsts.push(lists.len());
             // (None unless `VICTORY_PRELUDE_UPLOADS=1`.)
             let uploads = list.prelude_uploads(&mut batch);
-            if let Some(prelude) = list.prelude(&uploads, this_submission) {
-                lists.push(Some(prelude));
+            if let Some(plan) = list.prepare_prelude(uploads, this_submission) {
+                pending_preludes.push((n, PreludeJob { list: std::ptr::from_ref(*list), plan }));
             }
-            lists.push(list.list.cast().ok());
         }
+        let async_preludes = if async_preludes_on() && !pending_preludes.is_empty() {
+            let mut prelude_slots = Vec::with_capacity(pending_preludes.len());
+            let mut pend_idx = 0usize;
+            for (run_idx, list) in runs.iter().enumerate() {
+                firsts.push(lists.len());
+                if pend_idx < pending_preludes.len() && pending_preludes[pend_idx].0 == run_idx {
+                    prelude_slots.push(lists.len());
+                    lists.push(None);
+                    pend_idx += 1;
+                }
+                lists.push(list.list.cast().ok());
+            }
+            Some(AsyncPreludes::start(pending_preludes, prelude_slots))
+        } else {
+            let recorded = record_preludes(&pending_preludes);
+            let mut recorded_iter = pending_preludes.into_iter().zip(recorded).peekable();
+            for (run_idx, list) in runs.iter().enumerate() {
+                firsts.push(lists.len());
+                if let Some((_, prelude)) = recorded_iter.next_if(|((idx, _), _)| *idx == run_idx)
+                    && let Some(prelude) = prelude
+                {
+                    lists.push(Some(prelude));
+                }
+                lists.push(list.list.cast().ok());
+            }
+            None
+        };
         batch.fill();
         next("submit: the last refreshes");
         batch.flush(lean::Cause::End);
@@ -10217,6 +10435,9 @@ impl Host {
         // copies in the lists put.
         for (shadow, at, bytes) in batch.placed.drain(..) {
             shadow.placed_copy(at, &bytes);
+        }
+        if let Some(ap) = async_preludes {
+            ap.join(&mut lists);
         }
         if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
             lists.push(Some(check));
@@ -11760,7 +11981,15 @@ impl HostList {
     /// `crate::texture::prelude_uploads`) are copied into their host copies
     /// here, right before the list runs (Belobug/VIctory-Belobug-AMD
     /// 5d6bd84).
-    fn prelude(&self, uploads: &[(crate::texture::PreludeUpload, bool)], submission: u64) -> Option<ID3D12CommandList> {
+    /// Plans the prelude work for this list in submission order, updating
+    /// shared twin/texture state so the D3D12 command list recording itself
+    /// ([`HostList::record_prelude`]) can run on a worker thread overlapped
+    /// with `batch.fill`/`batch.flush`/snapshots/`card_take`.
+    fn prepare_prelude(
+        &self,
+        uploads: Vec<(crate::texture::PreludeUpload, bool)>,
+        submission: u64,
+    ) -> Option<PreludePlan> {
         const COPY_DEST: u32 = 0x400;
         const COPY_SOURCE: u32 = 0x800;
         let host_state = |state: u32| D3D12_RESOURCE_STATES(state as i32);
@@ -11823,7 +12052,7 @@ impl HostList {
         // destination state, and from there to the state the list starts
         // with (back to its real state if the list does not use it).
         let mut aliasing = Vec::new();
-        for (upload, first_upload) in uploads {
+        for (upload, first_upload) in &uploads {
             let copy = &upload.copy;
             let key = std::sync::Arc::as_ptr(copy) as usize;
             // A texture cut from a block may lie where another did: what the
@@ -11855,8 +12084,19 @@ impl HostList {
             let tracker = self.alias_tracker.lock().unwrap_or_else(|e| e.into_inner());
             crate::alias_rt::resolve_prelude(&tracker)
         };
-        for (copy, _) in &aliased_prelude {
+        let mut discards = Vec::new();
+        for (copy, first) in &aliased_prelude {
             aliasing.push(crate::alias_rt::aliasing_barrier(&copy.texture));
+            // Each aliased texture whose first write took over pages is in
+            // that state after the prelude's barriers, if those barriers
+            // brought it to the state of its first use (a copy to a twin may
+            // have used it first): it is discarded, so the card drops what the
+            // pages' previous owner left in the compression metadata.
+            // (One an upload just filled is left alone.)
+            let key = std::sync::Arc::as_ptr(copy) as usize;
+            if !copying.contains_key(&key) && states.get(&key).is_some_and(|s| s.0 == *first) {
+                discards.push((copy.clone(), *first));
+            }
         }
         barriers.extend(states.iter().filter_map(|(key, (first, last, copy))| {
             let real = copy.state.swap(*last, Ordering::Relaxed);
@@ -11867,6 +12107,22 @@ impl HostList {
         if barriers.is_empty() && syncs.is_empty() && uploads.is_empty() && detiles.is_empty() && aliasing.is_empty() {
             return None;
         }
+        Some(PreludePlan {
+            syncs,
+            aliasing,
+            to_copy,
+            barriers,
+            uploads,
+            detiles,
+            _aliased: aliased_prelude,
+            discards,
+            submission,
+        })
+    }
+
+    /// Records `plan` (from [`HostList::prepare_prelude`]) into this list's
+    /// prelude command allocator and list.
+    fn record_prelude(&self, plan: &PreludePlan) -> Option<ID3D12CommandList> {
         let mut held = self.prelude.lock().unwrap_or_else(|e| e.into_inner());
         if held.is_none() {
             // A list that cannot be made is waited for: the flights in the line land and
@@ -11909,40 +12165,31 @@ impl HostList {
         let recorded = unsafe {
             (if fresh { Ok(()) } else { allocator.Reset() }).and_then(|()| {
                 list.Reset(allocator, None)?;
-                if !aliasing.is_empty() {
-                    crate::barstat::rb(list, &aliasing);
+                if !plan.aliasing.is_empty() {
+                    crate::barstat::rb(list, &plan.aliasing);
                 }
-                if !to_copy.is_empty() {
-                    crate::barstat::rb(list, &to_copy);
+                if !plan.to_copy.is_empty() {
+                    crate::barstat::rb(list, &plan.to_copy);
                 }
-                for (depth, twin, colour) in &syncs {
+                for (depth, twin, colour) in &plan.syncs {
                     record_twin_copy(list, &depth.texture, twin, *colour);
                 }
                 // Buffers only: detile before any prelude texture copy reads them.
-                for (upload, _) in uploads {
-                    upload.staging().record_detile(list, submission);
+                for (upload, _) in &plan.uploads {
+                    upload.staging().record_detile(list, plan.submission);
                 }
-                for (upload, _) in uploads {
+                for (upload, _) in &plan.uploads {
                     upload.record(list);
                 }
-                if !barriers.is_empty() {
-                    crate::barstat::rb(list, &barriers);
+                if !plan.barriers.is_empty() {
+                    crate::barstat::rb(list, &plan.barriers);
                 }
-                // Each aliased texture whose first write took over pages is in
-                // that state now, if the barriers above brought it to the
-                // state of its first use (a copy to a twin may have used it
-                // first): it is discarded, so the card drops what the pages'
-                // previous owner left in the compression metadata.
-                // (One an upload just filled is left alone.)
-                for (copy, first) in &aliased_prelude {
-                    let key = std::sync::Arc::as_ptr(copy) as usize;
-                    if !copying.contains_key(&key) && states.get(&key).is_some_and(|s| s.0 == *first) {
-                        crate::alias_rt::record_discard(list, &copy.texture, copy.flags(), *first);
-                    }
+                for (copy, first) in &plan.discards {
+                    crate::alias_rt::record_discard(list, &copy.texture, copy.flags(), *first);
                 }
                 // Buffers only: the textures' states above are not touched.
-                for staging in &detiles {
-                    staging.record_detile(list, submission);
+                for staging in &plan.detiles {
+                    staging.record_detile(list, plan.submission);
                 }
                 list.Close()
             })
@@ -15436,6 +15683,41 @@ fn frame_times_line(intervals: &mut Vec<f32>) {
         over(100.0)
     );
     intervals.clear();
+    exit_after_world();
+}
+
+/// `VICTORY_EXIT_AFTER_WORLD_S=<n>` (a bench aid, off by default): the process
+/// ends `n` seconds after the world was first drawn (`crate::world_since`),
+/// so that an unattended run's capture or PGO profile run can stop cleanly.
+/// Checked with each frame-times line.
+fn exit_after_world() {
+    static AFTER_S: OnceLock<Option<u64>> = OnceLock::new();
+    let Some(after_s) = *AFTER_S.get_or_init(|| std::env::var("VICTORY_EXIT_AFTER_WORLD_S").ok().and_then(|v| v.trim().parse().ok())) else {
+        return;
+    };
+    let Some(since) = crate::world_since() else { return };
+    if since.elapsed().as_secs() >= after_s {
+        tracing::info!(after_s, "ending the process {after_s} s after the world was first drawn (VICTORY_EXIT_AFTER_WORLD_S)");
+        // The instrumented build of profile-guided optimisation (`scripts\pgo.ps1 instrument`:
+        // `-Cprofile-generate --cfg victory_pgo_gen`) writes its profile here: the profile
+        // runtime writes it from an atexit handler, and `std::process::exit` is ExitProcess
+        // on Windows, which runs none. A cfg and not a cargo feature, as a feature changes
+        // the crates' symbol names and the profile is matched by them. Without
+        // `-Cprofile-generate` a build with the cfg does not link (the writer is not there).
+        #[cfg(victory_pgo_gen)]
+        {
+            unsafe extern "C" {
+                fn __llvm_profile_write_file() -> i32;
+            }
+            // SAFETY: the profile runtime's own writer, which takes no arguments and may be
+            // called at any time.
+            let failed = unsafe { __llvm_profile_write_file() };
+            tracing::info!(failed, "instrumented build: the profile was written (0) or not (anything else)");
+        }
+        // (The log writer drains and flushes in this time.)
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        std::process::exit(0);
+    }
 }
 
 struct Meter {

@@ -1735,6 +1735,20 @@ static PUBLISHED: Bits = Bits::new();
 /// no view.
 static PROTECTED: Bits = Bits::new();
 
+/// Lock-free mirror of `Guards::clean`: set under the guards' lock after a
+/// block and all of its aliases are read-only, cleared under it whenever
+/// `Guards::clean` loses the block (before the block becomes writable or is
+/// unmapped). Lets [`guard`] return `Some(Vec::new())` without taking the
+/// guards' lock when every block in a range is clean, settled and not
+/// `BESIDE` (`VICTORY_FAST_GUARD`).
+static CLEAN: Bits = Bits::new();
+
+/// `VICTORY_FAST_GUARD=0` disables the lock-free clean fast path in [`guard`].
+#[inline]
+fn fast_guard() -> bool {
+    crate::toggled!("VICTORY_FAST_GUARD")
+}
+
 /// The blocks the title's bytes were put in beside their guards
 /// ([`put_beside`]) and that no asking has told as written since. Such a
 /// block is as it was else: read-only, clean, and an asking that finds its
@@ -2050,10 +2064,12 @@ fn settle(g: &mut Guards) {
         }
         for &other in &others {
             g.clean.remove(other);
+            CLEAN.clear(other);
             PUBLISHED.clear(other);
         }
         if g.protected.remove(block) {
             g.clean.remove(block);
+            CLEAN.clear(block);
             PUBLISHED.clear(block);
             PROTECTED.clear(block);
         }
@@ -2941,6 +2957,16 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
     // `VICTORY_GUARD_ASK=1` asks every time, as before.
     static ASK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let (first, last) = (start / BLOCK, end.div_ceil(BLOCK));
+    if fast_guard()
+        && !unsettled(first, last)
+        && CLEAN.all(first, last)
+        && !unsettled(first, last)
+        && !BESIDE.any(first, last)
+    {
+        #[cfg(feature = "diagnostics")]
+        tally(3, 1);
+        return Some(Vec::new());
+    }
     let known = !*ASK.get_or_init(|| std::env::var_os("VICTORY_GUARD_ASK").is_some_and(|v| v == "1"))
         && (PROTECTED.any(first, first + 1) || {
             let g = guards_timed();
@@ -3043,6 +3069,7 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
             }
             if cover(&mut g, block, block + 1) {
                 g.clean.insert(block);
+                CLEAN.set(block);
             }
         } else {
             // Foreign or left alone is asked once: under the guards' lock,
@@ -3134,6 +3161,9 @@ fn protect(g: &mut Guards, from: usize, to: usize, soft: &[(usize, usize)]) {
     crate::faultbook::note(crate::faultbook::What::Taken, from, to, 0);
     protect_here(g, from, to, soft);
     cover(g, from, to);
+    for block in g.clean.range(from..to) {
+        CLEAN.set(block);
+    }
 }
 
 /// Views of one page past which its views are not guarded together.
@@ -3174,6 +3204,7 @@ fn cover(g: &mut Guards, from: usize, to: usize) -> bool {
         if !covered {
             all = false;
             g.clean.remove(block);
+            CLEAN.clear(block);
         }
     }
     all
@@ -3356,6 +3387,7 @@ fn open(g: &mut Guards, start: usize, end: usize) -> usize {
                 if one {
                     // Before the first can be written.
                     g.clean.remove(other);
+                    CLEAN.clear(other);
                     PUBLISHED.clear(other);
                     continue;
                 }
@@ -3382,6 +3414,7 @@ fn unguard(g: &mut Guards, blocks: &[usize]) {
     for &block in blocks {
         g.protected.remove(block);
         g.clean.remove(block);
+        CLEAN.clear(block);
         PUBLISHED.clear(block);
     }
     for &block in blocks {
@@ -3588,6 +3621,7 @@ pub fn title_memory_splitting(at: usize, len: usize) {
     // all of them told as written before the first is writable.)
     for &other in &others {
         g.clean.remove(other / BLOCK);
+        CLEAN.clear(other / BLOCK);
         PUBLISHED.clear(other / BLOCK);
     }
     open(&mut g, at, at.saturating_add(len));
@@ -3927,6 +3961,7 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
     for block in blocks {
         g.protected.remove(block);
         g.clean.remove(block);
+        CLEAN.clear(block);
         PUBLISHED.clear(block);
         PROTECTED.clear(block);
     }

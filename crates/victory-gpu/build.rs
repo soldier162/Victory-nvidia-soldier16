@@ -23,6 +23,9 @@ fn files(dir: &Path, out: &mut Vec<PathBuf>) {
 }
 
 fn main() {
+    // `--cfg victory_pgo_gen`: passed by scripts\pgo.ps1 for the instrumented build only
+    // (`exit_after_world` in src/host.rs says what it does).
+    println!("cargo:rustc-check-cfg=cfg(victory_pgo_gen)");
     let here = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap_or_default());
     let crates = here.join("..");
     let root = crates.join("..");
