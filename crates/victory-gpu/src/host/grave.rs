@@ -402,13 +402,12 @@ mod tests {
             let seen = Arc::new((AtomicUsize::new(0), Mutex::new(None)));
             let grave = Grave::new("test-grave", MOST).unwrap();
             // Two shards, as the threads' own: odd numbers in one, even in the other.
-            let retired: [Mutex<std::collections::VecDeque<(u64, Body)>>; 2] = [0, 1].map(|odd| {
-                Mutex::new(
+            let retired = [0, 1].map(|odd| {
+                Mutex::new(super::super::RetirementQueue::from_entries(
                     (1..=10)
                         .filter(|at| at % 2 == odd)
-                        .map(|at| (at, Body(seen.clone())))
-                        .collect(),
-                )
+                        .map(|at| (at, Body(seen.clone()))),
+                ))
             });
             // Submission 9 finished, lag 4: those of 1-5 are due.
             super::super::bury_from(&retired, 9, 4, aside.then_some(&grave));
@@ -433,7 +432,7 @@ mod tests {
             );
             let left: Vec<Option<u64>> = retired
                 .iter()
-                .map(|r| r.lock().unwrap().front().map(|(at, _)| *at))
+                .map(|r| r.lock().unwrap().entries.front().map(|(at, _)| *at))
                 .collect();
             assert_eq!(
                 left,
@@ -468,23 +467,20 @@ mod tests {
         let held = gate.lock().unwrap();
         assert!(grave.hand(vec![Box::new(Gate(gate.clone()))]));
         assert!(grave.hand(vec![Box::new(1u8), Box::new(2u8), Box::new(3u8)]));
-        let retired: [Mutex<std::collections::VecDeque<(u64, Box<dyn std::any::Any + Send>)>>; 1] =
-            [Mutex::new(
-                (1..=10)
-                    .map(|at| {
-                        (
-                            at,
-                            Box::new(Held(Body(seen.clone()))) as Box<dyn std::any::Any + Send>,
-                        )
-                    })
-                    .collect(),
-            )];
+        let retired = [Mutex::new(super::super::RetirementQueue::from_entries(
+            (1..=10).map(|at| {
+                (
+                    at,
+                    Box::new(Held(Body(seen.clone()))) as Box<dyn std::any::Any + Send>,
+                )
+            }),
+        ))];
         // Six are due; the grave is full: all six go here, now.
         super::super::bury_from(&retired, 6, 0, Some(&grave));
         assert_eq!(seen.0.load(Ordering::SeqCst), 6);
         assert_eq!(*seen.1.lock().unwrap(), Some(here));
         assert_eq!(grave.counts().behind.load(Ordering::Relaxed), 6);
-        assert_eq!(retired[0].lock().unwrap().len(), 4, "what is not due stays");
+        assert_eq!(retired[0].lock().unwrap().entries.len(), 4, "what is not due stays");
         drop(held);
         assert!(grave.drained(Duration::from_secs(10)));
     }

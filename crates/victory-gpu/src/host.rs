@@ -86,10 +86,10 @@ unsafe impl Sync for Host {}
 /// runs a submission: freeing there is a GPU page fault on the freed
 /// texture (a device hang).
 const RETIRED_SHARDS: usize = 16;
-static RETIRED: [Mutex<std::collections::VecDeque<(u64, Retired)>>; RETIRED_SHARDS] =
-    [const { Mutex::new(std::collections::VecDeque::new()) }; RETIRED_SHARDS];
+static RETIRED: [Mutex<RetirementQueue<Retired>>; RETIRED_SHARDS] =
+    [const { Mutex::new(RetirementQueue::new()) }; RETIRED_SHARDS];
 
-fn retired_shard() -> &'static Mutex<std::collections::VecDeque<(u64, Retired)>> {
+fn retired_shard() -> &'static Mutex<RetirementQueue<Retired>> {
     static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     thread_local! {
         static INDEX: usize = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) & (RETIRED_SHARDS - 1);
@@ -1003,9 +1003,67 @@ fn bury_lag() -> u64 {
     })
 }
 
+/// Producers sample the submission number before locking a shard, so arrival
+/// order can differ from submission order. Keep the prefix drain for ordered
+/// queues, and only scan the whole queue when an inversion has been observed
+/// (ported from TrustNo1/Darner 412a0ec, ALeCs1080).
+pub(super) struct RetirementQueue<T> {
+    pub(super) entries: std::collections::VecDeque<(u64, T)>,
+    ordered: bool,
+}
+
+impl<T> RetirementQueue<T> {
+    const fn new() -> Self {
+        Self { entries: std::collections::VecDeque::new(), ordered: true }
+    }
+
+    fn push_back(&mut self, entry: (u64, T)) {
+        if self.entries.back().is_some_and(|(at, _)| *at > entry.0) {
+            self.ordered = false;
+        }
+        self.entries.push_back(entry);
+    }
+
+    #[cfg(test)]
+    pub(super) fn from_entries(iter: impl IntoIterator<Item = (u64, T)>) -> Self {
+        let mut q = Self::new();
+        for entry in iter {
+            q.push_back(entry);
+        }
+        q
+    }
+
+    /// Moves eligible entries (`at <= finished`) into `done` without dropping
+    /// them under the lock, preserving arrival order and recovering the ordered
+    /// prefix fast path once the remaining entries are in order again.
+    fn select_ready(&mut self, finished: u64, done: &mut Vec<T>) {
+        if self.ordered {
+            let n = self.entries.iter().take_while(|(at, _)| *at <= finished).count();
+            if n > 0 {
+                done.extend(self.entries.drain(..n).map(|(_, object)| object));
+            }
+            return;
+        }
+        self.ordered = true;
+        let mut last_kept = None;
+        for _ in 0..self.entries.len() {
+            let Some(entry) = self.entries.pop_front() else { break };
+            if entry.0 <= finished {
+                done.push(entry.1);
+            } else {
+                if last_kept.is_some_and(|at| at > entry.0) {
+                    self.ordered = false;
+                }
+                last_kept = Some(entry.0);
+                self.entries.push_back(entry);
+            }
+        }
+    }
+}
+
 /// Drops what waited for submissions up to `finished` ([`bury_lag`]): on
 /// the thread that only drops ([`grave`]), or with `VICTORY_BURY_ASIDE=0`
-/// here. The numbers come in order within each thread's shard.
+/// here.
 fn bury(finished: u64) {
     uav_pool::drain_retired_uavs(finished);
     bury_from(&RETIRED, finished, bury_lag(), bury_aside().then(grave).flatten());
@@ -1016,7 +1074,7 @@ fn bury(finished: u64) {
 /// `grave` in one piece, or without one (or when it is behind) is dropped
 /// here, now.
 fn bury_from<T: Send + 'static>(
-    shards: &[Mutex<std::collections::VecDeque<(u64, T)>>],
+    shards: &[Mutex<RetirementQueue<T>>],
     finished: u64,
     lag: u64,
     grave: Option<&grave::Grave<T>>,
@@ -1031,7 +1089,7 @@ fn bury_from<T: Send + 'static>(
         if let (Some(asked), Some(total)) = (asked, lock_time.as_mut()) {
             *total += asked.elapsed();
         }
-        due_into(&mut retired, finished, &mut done);
+        retired.select_ready(finished, &mut done);
     }
     if done.is_empty() && timing.is_none() {
         return;
@@ -1076,9 +1134,42 @@ fn due<T>(retired: &mut std::collections::VecDeque<(u64, T)>, finished: u64) -> 
 
 /// [`due`], appended to `done` without a collect of its own (the shards'
 /// locks are held meanwhile).
+#[cfg(test)]
 fn due_into<T>(retired: &mut std::collections::VecDeque<(u64, T)>, finished: u64, done: &mut Vec<T>) {
     let n = retired.iter().take_while(|(at, _)| *at <= finished).count();
     done.extend(retired.drain(..n).map(|(_, object)| object));
+}
+
+#[cfg(test)]
+mod retirement_queue_tests {
+    use super::RetirementQueue;
+    use std::collections::VecDeque;
+
+    #[test]
+    fn retirement_queue_preserves_order_and_recovers_fast_path() {
+        let mut retired = RetirementQueue::new();
+        for entry in [(120, 'a'), (100, 'b'), (140, 'c'), (110, 'd'), (130, 'e'), (110, 'f')] {
+            retired.push_back(entry);
+        }
+        let mut done = Vec::new();
+        assert!(!retired.ordered);
+        retired.select_ready(99, &mut done);
+        assert!(done.is_empty());
+        assert!(!retired.ordered);
+        retired.select_ready(110, &mut done);
+        assert_eq!(done, vec!['b', 'd', 'f']);
+        assert_eq!(retired.entries, VecDeque::from([(120, 'a'), (140, 'c'), (130, 'e')]));
+        assert!(!retired.ordered);
+        retired.select_ready(130, &mut done);
+        assert_eq!(done, vec!['b', 'd', 'f', 'a', 'e']);
+        assert!(retired.ordered);
+        retired.push_back((139, 'g'));
+        assert!(!retired.ordered);
+        retired.select_ready(140, &mut done);
+        assert_eq!(&done[5..], &['c', 'g']);
+        assert!(retired.entries.is_empty());
+        assert!(retired.ordered);
+    }
 }
 
 /// The end of a landing whose last flight was `last` (0: none), the
@@ -15907,6 +15998,9 @@ impl Meter {
                         crate::descriptor::host::HOST_TEXTURES_LEFT_OUT.load(Ordering::Relaxed),
                     );
                 }
+            }
+            if let Some(line) = crate::resource::superseded_line() {
+                tracing::info!("{line}");
             }
             if crate::resource::held_only() {
                 let [copies, bytes, grown, whole] = [0, 1, 2, 3].map(|i| crate::resource::HELD[i].load(Ordering::Relaxed));

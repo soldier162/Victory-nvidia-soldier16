@@ -1383,6 +1383,13 @@ struct Hosted {
     refused: std::sync::atomic::AtomicBool,
     /// Its host copy was let go as idle once.
     gone: std::sync::atomic::AtomicBool,
+    /// A texture of another shape was placed at its address since it was
+    /// last asked for ([`supersede_at`], `VICTORY_TEXTURE_SUPERSEDED`): the
+    /// title keeps another texture there now.
+    superseded: std::sync::atomic::AtomicBool,
+    /// When [`let_go_superseded`] last let its host copy go
+    /// (`crate::host::moment`; 0: not since it was made again).
+    superseded_gone: std::sync::atomic::AtomicU64,
     /// A texture of [`PLACED_TEXTURES`].
     placed: std::sync::atomic::AtomicBool,
     /// The lowest level a view asked for since it had no host copy
@@ -1965,6 +1972,16 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         if r.host.gone.load(Relaxed) {
             KINDS[4].fetch_add(1, Relaxed);
             KINDS[5].fetch_add(host.bytes, Relaxed);
+        }
+        // Let go as superseded and made again: in use after all, so its own
+        // again ([`let_go_superseded`]); back soon, let go too soon.
+        r.host.superseded.store(false, Relaxed);
+        let superseded_gone = r.host.superseded_gone.swap(0, Relaxed);
+        if superseded_gone != 0 {
+            PLACED_SUPERSEDED[4].fetch_add(1, Relaxed);
+            if !crate::host::long_ago(superseded_gone, SUPERSEDED_BACK_MS, 0) {
+                PLACED_SUPERSEDED[3].fetch_add(1, Relaxed);
+            }
         }
         KINDS[6].fetch_add(1, Relaxed);
         *made = Some((std::sync::Arc::new(host), None));
@@ -3197,6 +3214,14 @@ pub(crate) fn let_go_idle() {
         );
         FROM.store(next, Relaxed);
     }
+    // Then, whatever the card's use and the PC's: copies of placed textures
+    // a texture of another shape took the address of, once nothing holds
+    // them (`VICTORY_TEXTURE_SUPERSEDED`).
+    if superseded_on() {
+        let (gone, gone_bytes) = let_go_superseded();
+        went += gone;
+        bytes += gone_bytes;
+    }
     // With a limit, the longest idle first.
     let mut by_age: Vec<(u64, usize)> = Vec::new();
     if most != u64::MAX {
@@ -4017,6 +4042,169 @@ fn streamed_out_candidate(placed: bool, fills: bool, used: u64, idle: bool, host
     placed && fills && used != 0 && idle && !host_wrote
 }
 
+/// `VICTORY_TEXTURE_SUPERSEDED=1` (off unless set): when the title places a
+/// texture of another shape at an address that already held one, the older
+/// copy is marked superseded and let go once idle and unreferenced, rather
+/// than staying up to ten minutes (ported from TrustNo1/Darner 02e7d72).
+#[cfg(windows)]
+fn superseded_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_TEXTURE_SUPERSEDED"))
+}
+
+const SUPERSEDED_IDLE_GONE_MS: u64 = 2_000;
+const SUPERSEDED_BACK_MS: u64 = 10_000;
+
+#[cfg(windows)]
+static SUPERSEDED_DUE: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+
+/// Since the start: marked superseded, host copies let go, their bytes,
+/// made again within `SUPERSEDED_BACK_MS`, and made again in all.
+pub(crate) static PLACED_SUPERSEDED: [std::sync::atomic::AtomicU64; 5] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+
+static SUPERSEDED_WAITING: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn other_shape(a: &[u32; 14], b: &[u32; 14]) -> bool {
+    (a[4], a[5], a[6], a[7] & 0xFFFF) != (b[4], b[5], b[6], b[7] & 0xFFFF)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SupersededLook {
+    Now,
+    Later,
+    Out,
+}
+
+fn superseded_look(superseded: bool, used: u64, fills: bool, host_wrote: bool, idle: bool) -> SupersededLook {
+    if !superseded || used == 0 || !fills || host_wrote {
+        SupersededLook::Out
+    } else if idle {
+        SupersededLook::Now
+    } else {
+        SupersededLook::Later
+    }
+}
+
+#[cfg(windows)]
+fn supersede_at(
+    map: &std::collections::BTreeMap<(u64, [u32; 14]), usize>,
+    address: u64,
+    desc: &[u32; 14],
+    current: usize,
+) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let marked: Vec<usize> = map
+        .range((address, [0; 14])..=(address, [u32::MAX; 14]))
+        .filter(|&((_, k), &r)| r != current && other_shape(k, desc))
+        .map(|(_, &r)| r)
+        .filter(|&r| !resource(r as This).host.superseded.swap(true, Relaxed))
+        .collect();
+    if !marked.is_empty() {
+        PLACED_SUPERSEDED[0].fetch_add(marked.len() as u64, Relaxed);
+        SUPERSEDED_DUE.lock().unwrap_or_else(|e| e.into_inner()).extend(marked);
+    }
+}
+
+#[cfg(windows)]
+fn let_go_superseded() -> (u64, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    const IDLE_FRAMES: u64 = 4;
+    let mut due = std::mem::take(&mut *SUPERSEDED_DUE.lock().unwrap_or_else(|e| e.into_inner()));
+    if due.is_empty() {
+        SUPERSEDED_WAITING.store(0, Relaxed);
+        return (0, 0);
+    }
+    due.sort_unstable();
+    due.dedup();
+    let (mut went, mut bytes) = (0u64, 0u64);
+    let mut later = Vec::new();
+    let mut to_retire = Vec::new();
+    {
+        let all = TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
+        for at in due {
+            if !all.contains(&at) {
+                continue;
+            }
+            // SAFETY: in `TEXTURES`, whose lock is held for this lookup (`Drop for Resource`).
+            let r = unsafe { &*(at as *const Resource) };
+            let used = r.host.used.load(Relaxed);
+            match superseded_look(
+                r.host.superseded.load(Relaxed),
+                used,
+                fills(&r.desc),
+                crate::texture::host_wrote(at),
+                crate::host::long_ago(used, SUPERSEDED_IDLE_GONE_MS, IDLE_FRAMES),
+            ) {
+                SupersededLook::Out => continue,
+                SupersededLook::Later => {
+                    later.push(at);
+                    continue;
+                }
+                SupersededLook::Now => {}
+            }
+            let gone = {
+                let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+                let free = made.as_ref().is_some_and(|(host, _)| {
+                    crate::host::long_ago(r.host.used.load(Relaxed), SUPERSEDED_IDLE_GONE_MS, IDLE_FRAMES)
+                        && std::sync::Arc::strong_count(host) == 1
+                        && crate::host::references(&host.texture) == 1
+                });
+                if free {
+                    let staged = crate::texture::unstage(at as This);
+                    r.host.wanted.store(u32::MAX, Relaxed);
+                    r.host.used.store(0, Relaxed);
+                    made.take().map(|(host, _)| (host, staged))
+                } else {
+                    None
+                }
+            };
+            let Some((host, staged)) = gone else {
+                later.push(at);
+                continue;
+            };
+            r.host.gone.store(true, Relaxed);
+            r.host.superseded_gone.store(crate::host::moment().max(1), Relaxed);
+            KINDS[2].fetch_add(1, Relaxed);
+            KINDS[3].fetch_add(host.bytes, Relaxed);
+            PLACED_SUPERSEDED[1].fetch_add(1, Relaxed);
+            PLACED_SUPERSEDED[2].fetch_add(host.bytes, Relaxed);
+            went += 1;
+            bytes += host.bytes;
+            to_retire.push((host, staged));
+        }
+    }
+    for (host, staged) in to_retire {
+        crate::host::retire(host);
+        if let Some(staged) = staged {
+            crate::host::retire(staged);
+        }
+    }
+    SUPERSEDED_WAITING.store(later.len() as u64, Relaxed);
+    if !later.is_empty() {
+        SUPERSEDED_DUE.lock().unwrap_or_else(|e| e.into_inner()).extend(later);
+    }
+    (went, bytes)
+}
+
+#[cfg(windows)]
+pub(crate) fn superseded_line() -> Option<String> {
+    use std::sync::atomic::Ordering::Relaxed;
+    if !superseded_on() {
+        return None;
+    }
+    let [marked, gone, bytes, back_soon, back] = PLACED_SUPERSEDED.each_ref().map(|n| n.load(Relaxed));
+    Some(format!(
+        "placed textures superseded at their address by a texture of another shape (VICTORY_TEXTURE_SUPERSEDED), since the \
+         start: {marked} marked, {gone} host copies let go ({} MB), {back_soon} of them made again within {} s ({back} in all); \
+         {} superseded copies waiting now (a list or a slot holds them, or they were used within {} s)",
+        bytes >> 20,
+        SUPERSEDED_BACK_MS / 1000,
+        SUPERSEDED_WAITING.load(Relaxed),
+        SUPERSEDED_IDLE_GONE_MS / 1000,
+    ))
+}
+
 /// Since the start, of the sweeps that had a limit (the card over its
 /// line, [`crate::host::vram_keep_below`]): how many, the bytes they were to
 /// let go, the bytes they let go, and the copies old enough they looked at.
@@ -4726,6 +4914,8 @@ fn hand_out_resource(
             used: std::sync::atomic::AtomicU64::new(0),
             refused: std::sync::atomic::AtomicBool::new(false),
             gone: std::sync::atomic::AtomicBool::new(false),
+            superseded: std::sync::atomic::AtomicBool::new(false),
+            superseded_gone: std::sync::atomic::AtomicU64::new(0),
             placed: std::sync::atomic::AtomicBool::new(false),
             wanted: std::sync::atomic::AtomicU32::new(u32::MAX),
             grown: std::sync::atomic::AtomicBool::new(false),
@@ -5201,6 +5391,9 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
         }
     }
     if let Some(&r) = map.get(&(address, *desc)) {
+        if superseded_on() && resource(r as This).host.superseded.swap(false, std::sync::atomic::Ordering::Relaxed) {
+            supersede_at(&map, address, desc, r);
+        }
         return Some(r as This);
     }
     // SAFETY: 56 bytes in the description's layout.
@@ -5222,6 +5415,9 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
         return None;
     }
     map.insert((address, *desc), out as usize);
+    if superseded_on() {
+        supersede_at(&map, address, desc, out as usize);
+    }
     tracing::debug!(
         address = format_args!("{address:#x}"),
         width = d.width,
