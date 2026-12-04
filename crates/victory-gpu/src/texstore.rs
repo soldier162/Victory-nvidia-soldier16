@@ -553,13 +553,35 @@ fn warm_file_sequential(path: &Path, limit: u64) -> u64 {
     total
 }
 
-/// Preloads up to 2 GiB of `textures-data.bin` into the Windows standby cache.
+/// Optional override for how many GiB of `textures-data.bin` are warmed into
+/// Windows standby RAM (`VICTORY_TEXTURE_PRELOAD_GB`, unset = 2 GiB at startup /
+/// 4 GiB offline; `0` disables preloading).
+fn preload_limit_from(var: Option<&str>, default: u64) -> u64 {
+    match var.and_then(|v| v.trim().parse::<u64>().ok()) {
+        Some(gb) => gb.saturating_mul(1 << 30),
+        None => default,
+    }
+}
+
+fn preload_limit(default: u64) -> u64 {
+    static OVERRIDE: OnceLock<Option<String>> = OnceLock::new();
+    let var = OVERRIDE.get_or_init(|| std::env::var("VICTORY_TEXTURE_PRELOAD_GB").ok());
+    preload_limit_from(var.as_deref(), default)
+}
+
+/// Preloads up to `STARTUP_PRELOAD_LIMIT` (or `VICTORY_TEXTURE_PRELOAD_GB`) of
+/// `textures-data.bin` into the Windows standby cache.
 pub fn preload_cache(cache_dir: &Path) -> PreloadStats {
     let dir = resolve_textures_dir(cache_dir);
     let (entries, valid_bytes) = load_index_entries(&dir).unwrap_or_default();
+    let mut limit = preload_limit(STARTUP_PRELOAD_LIMIT);
+    if let Some(free) = crate::host::available_physical_ram() {
+        // Leave at least 6 GiB free so standby warming never crowds the title's heap.
+        limit = limit.min(free.saturating_sub(6 << 30));
+    }
     let preloaded_bytes = warm_file_sequential(
         &dir.join(DATA_FILE),
-        valid_bytes.min(STARTUP_PRELOAD_LIMIT),
+        valid_bytes.min(limit),
     );
     PreloadStats {
         entries: entries.len(),
@@ -594,9 +616,10 @@ pub fn prepare_and_warm(textures_dir: &Path, game_dir: &Path) -> std::io::Result
         }
     }
 
-    let mut preloaded = warm_file_sequential(&data_path, valid_bytes.min(OFFLINE_PRELOAD_LIMIT));
-    if game_dir.is_dir() && preloaded < OFFLINE_PRELOAD_LIMIT {
-        preloaded += warm_loose_textures(game_dir, OFFLINE_PRELOAD_LIMIT - preloaded);
+    let limit = preload_limit(OFFLINE_PRELOAD_LIMIT);
+    let mut preloaded = warm_file_sequential(&data_path, valid_bytes.min(limit));
+    if game_dir.is_dir() && preloaded < limit {
+        preloaded += warm_loose_textures(game_dir, limit - preloaded);
     }
     Ok((entries.len(), preloaded))
 }
@@ -962,6 +985,14 @@ mod tests {
         assert_eq!(warmed, aligned_len as u64);
         // Torn 19-byte tail was trimmed to a clean 48-byte multiple.
         assert_eq!(std::fs::metadata(dir.join(INDEX_FILE)).unwrap().len() % 48, 0);
+    }
+
+    #[test]
+    fn preload_limit_respects_override_and_default() {
+        assert_eq!(preload_limit_from(None, 2 << 30), 2 << 30);
+        assert_eq!(preload_limit_from(Some("0"), 2 << 30), 0);
+        assert_eq!(preload_limit_from(Some("16"), 2 << 30), 16 << 30);
+        assert_eq!(preload_limit_from(Some("invalid"), 4 << 30), 4 << 30);
     }
 
     #[test]
